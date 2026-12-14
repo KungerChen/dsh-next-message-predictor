@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.7.0-4d6bfe" alt="version 0.7.0">
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.3.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.3.0">
+  <img src="https://img.shields.io/badge/version-0.8.0-4d6bfe" alt="version 0.8.0">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.4.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.4.0">
   <img src="https://img.shields.io/badge/langues-9-8250df" alt="langues 9">
   <img src="https://img.shields.io/badge/d%C3%A9pendances%20tierces-0-2ea44f" alt="dépendances tierces 0">
   <a href="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml"><img src="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -39,7 +39,7 @@
 
 ## Démarrage rapide
 
-Installez le module sur DeepSeek Harness `>=0.2.2-rc.1 <0.3.0`. Le paquet GitHub est prêt à l’emploi, sans compilation.
+Installez le module sur DeepSeek Harness `>=0.2.2-rc.1 <0.4.0`. Le paquet GitHub est prêt à l’emploi, sans compilation.
 
 ```powershell
 dsh plugin --profile desktop add github:KungerChen/dsh-next-message-predictor
@@ -207,7 +207,7 @@ Le coût dépend du fournisseur sollicité et des jetons consommés. Parcourir l
 
 ## Documentation
 
-La compatibilité et la validation de la version 0.7.0 figurent dans [Publication et configuration](docs/RELEASE.md#release-validation-070). La documentation détaillée est rédigée en chinois.
+La compatibilité et la validation de la version 0.8.0 figurent dans [Publication et configuration](docs/RELEASE.md#release-validation-080). La documentation détaillée est rédigée en chinois.
 
 | Document | Contenu |
 |---|---|

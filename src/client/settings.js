@@ -270,6 +270,7 @@ export function createSettingsComponent(react, runtime, t) {
     const [recording, setRecording] = useState(false)
     const [confirmSend, setConfirmSend] = useState(false)
     const [confirmRedact, setConfirmRedact] = useState(false)
+    const [confirmLedgerReset, setConfirmLedgerReset] = useState(false)
     const [advancedOpen, setAdvancedOpen] = useState(nmpReadAdvancedOpen)
     // Pinned phrases: edited as a whole and written with one Save (every config
     // write restarts the plugin and withdraws the suggestion on screen).
@@ -317,6 +318,15 @@ export function createSettingsComponent(react, runtime, t) {
           : { ok: false, text: `${t('settings.saveFailed')}${t('settings.colon')}${nmpSaveError(t, result.error)}`, undo: null },
       )
       return result
+    }
+
+    const recoverLedger = async (mode, confirm = false) => {
+      setBusy(true)
+      setConfirmLedgerReset(false)
+      setMessage(null)
+      const result = await runtime.recoverLedger(mode, confirm)
+      setBusy(false)
+      setMessage({ scope: 'ledger', ok: result.ok, text: result.ok ? t('settings.ledgerRecovered') : nmpCodeLabel(t, 'reason', result.error) })
     }
 
     // A success note leaves by itself (later when it offers "undo"); a failure
@@ -586,6 +596,8 @@ export function createSettingsComponent(react, runtime, t) {
         : checkBuild ? 'localUpdateRefresh'
           : build?.state === 'legacy' && !versionMismatch ? 'localUpdateLegacy'
             : build?.state === 'unknown' ? 'localUpdateUnknown' : ''
+    const buildReason = buildNote === 'localUpdateUnknown' && typeof build?.reason === 'string' && build.reason !== ''
+      ? nmpCodeLabel(t, 'reason', build.reason) : ''
     const updateNote = update.phase === 'checking' ? 'localUpdateChecking'
       : update.phase === 'applied' ? 'localUpdateApplied'
         : update.phase === 'verified' ? 'localUpdateVerified'
@@ -669,7 +681,7 @@ export function createSettingsComponent(react, runtime, t) {
         buildNote !== '' && update.phase !== 'checking' ? h('div', {
           'data-nmp-setting': 'localBuild', style: { ...NMP_HINT_STYLE, display: 'flex', flexDirection: 'column', gap: '6px' },
         },
-          h('div', { role: 'status' }, t(`settings.${buildNote}`)),
+          h('div', { role: 'status' }, `${t(`settings.${buildNote}`)}${buildReason === '' ? '' : nmpBracket(t.language(), buildReason)}`),
           build.canApply ? h('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '5px' } },
             h('div', { id: 'nmp-local-update-instructions' }, t('settings.localUpdateInstructions')),
             h('button', {
@@ -697,8 +709,8 @@ export function createSettingsComponent(react, runtime, t) {
       )
     }
 
-    // Save feedback sits right under the header so it is visible from every card.
-    if (message !== null) {
+    // Ledger recovery reports its outcome next to the recovery controls.
+    if (message !== null && message.scope !== 'ledger') {
       rows.push(
         h(
           'div',
@@ -1261,7 +1273,17 @@ export function createSettingsComponent(react, runtime, t) {
     } else {
       resultNote = t('settings.resultLoading')
     }
+    // 缺失或读不到请求记录时也必须提示，不能把不完整统计显示成正常空记录。
+    if (summary !== null && (summary.incomplete === true || summary.partial === true || Number(summary.unreadableFiles) > 0 || summary.rotationFailing === true || Number(summary.orphanEvents) > 0)) {
+      resultNote = t('settings.resultIncomplete')
+        .split('{t}').join(nmpNumber(summary.droppedLines ?? 0))
+        .split('{f}').join(nmpNumber(summary.unreadableFiles ?? 0))
+        .split('{o}').join(nmpNumber(summary.orphanEvents ?? 0))
+        .split('{r}').join(summary.rotationFailing === true ? t('settings.resultIncompleteYes') : nmpNumber(0))
+    }
     const budget = configState.budget
+    const ledgerActionsStyle = { display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '8px' }
+    const ledgerButtonStyle = { ...buttonStyle(busy), height: 'auto', minHeight: '30px', maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' }
     if (budget !== null && budget !== undefined) {
       // The daily limit counts three things: usage the provider reported, an
       // estimate for finished calls whose usage was not (fully) reported, and the
@@ -1275,6 +1297,10 @@ export function createSettingsComponent(react, runtime, t) {
         t('settings.budgetToday'),
         `${nmpNumber(budget.requests)} / ${nmpNumber(budget.dailyRequestLimit)}${t('settings.unitTimes')}${t('settings.listSeparator')}${nmpNumber(usedTokens)} / ${nmpNumber(budget.dailyTokenBudget)} token${notes}`,
       ])
+      // 损坏/读失败暂停模型并显示恢复入口；正常结算未落盘仍按原机制重试。
+      if (budget.ledgerState === 'corrupt') resultRows.push([t('settings.budgetLedger'), t('settings.budgetLedgerCorrupt')])
+      else if (budget.ledgerState === 'read-error') resultRows.push([t('settings.budgetLedger'), t('settings.budgetLedgerReadError')])
+      if (budget.persistPending === true) resultRows.push([t('settings.budgetLedger'), t('settings.budgetPersistPending')])
     }
     rows.push(
       h(
@@ -1295,6 +1321,31 @@ export function createSettingsComponent(react, runtime, t) {
           }, t('settings.refresh')),
         ),
         resultNote !== '' ? h('div', { style: NMP_HINT_STYLE }, resultNote) : null,
+        summary?.recordingPaused === true ? h('div', { style: { ...NMP_HINT_STYLE, color: NMP_WARNING } }, t('settings.recordingPaused')) : null,
+        summary?.recordingGaps === true ? h('div', { style: { ...NMP_HINT_STYLE, color: NMP_WARNING } }, t('settings.recordingGaps')) : null,
+        budget?.modelPaused === true ? h('div', { style: NMP_HINT_STYLE },
+          h('div', { style: { color: NMP_WARNING } }, t('settings.ledgerPaused')),
+          h('div', { style: ledgerActionsStyle },
+            h('button', { type: 'button', 'data-nmp-setting': 'ledgerReload', disabled: busy, style: ledgerButtonStyle, onClick: () => void recoverLedger('reload') }, t('settings.ledgerReload')),
+            h('button', {
+              type: 'button', 'data-nmp-setting': 'ledgerReset', 'aria-expanded': confirmLedgerReset, disabled: busy, style: ledgerButtonStyle,
+              onClick: () => {
+                if (message?.scope === 'ledger') setMessage(null)
+                setConfirmLedgerReset(!confirmLedgerReset)
+              },
+            }, t('settings.ledgerReset')),
+          ),
+          confirmLedgerReset ? h('div', { role: 'group', 'aria-label': t('settings.ledgerReset'), style: { marginTop: '8px' } },
+            h('div', { role: 'alert' }, t('settings.ledgerResetConfirm')),
+            h('div', { style: ledgerActionsStyle },
+              h('button', { type: 'button', 'data-nmp-setting': 'ledgerResetCancel', disabled: busy, style: ledgerButtonStyle, onClick: () => setConfirmLedgerReset(false) }, t('settings.cancel')),
+              h('button', { type: 'button', 'data-nmp-setting': 'ledgerResetConfirm', disabled: busy, style: ledgerButtonStyle, onClick: () => void recoverLedger('reset', true) }, t('settings.ledgerResetConfirmButton')),
+            ),
+          ) : null,
+        ) : null,
+        message?.scope === 'ledger' ? h('div', {
+          role: 'status', style: { ...NMP_HINT_STYLE, overflowWrap: 'anywhere', color: message.ok ? 'var(--dsw-alias-label-primary)' : NMP_DANGER },
+        }, message.text) : null,
         resultRows.length > 0
           ? h(
               'div',
@@ -1333,7 +1384,7 @@ export function createSettingsComponent(react, runtime, t) {
     }
     if (budget !== null && budget !== undefined) {
       diagLines.push(
-        `${t('settings.diagnosticBudget')}: ${budget.day} requests=${budget.requests}/${budget.dailyRequestLimit} measured=${(Number(budget.inputTokens) || 0) + (Number(budget.outputTokens) || 0) + (Number(budget.reasoningTokens) || 0)} estimated=${Number(budget.estimatedTokens) || 0} reserved=${Number(budget.reservedTokens) || 0} limit=${budget.dailyTokenBudget} unknownCalls=${Number(budget.unknownUsage) || 0} orphaned=${Number(budget.orphanedCalls) || 0}`,
+        `${t('settings.diagnosticBudget')}: ${budget.day} requests=${budget.requests}/${budget.dailyRequestLimit} measured=${(Number(budget.inputTokens) || 0) + (Number(budget.outputTokens) || 0) + (Number(budget.reasoningTokens) || 0)} estimated=${Number(budget.estimatedTokens) || 0} reserved=${Number(budget.reservedTokens) || 0} limit=${budget.dailyTokenBudget} unknownCalls=${Number(budget.unknownUsage) || 0} orphaned=${Number(budget.orphanedCalls) || 0} ledger=${budget.ledgerState ?? 'ok'}${budget.persistPending === true ? ' persist=pending' : ''}`,
       )
     }
     const capabilities = configState.capabilities ?? {}

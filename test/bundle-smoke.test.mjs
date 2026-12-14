@@ -536,6 +536,21 @@ test('local update reports missing capability from an old Host on the same versi
   }
 })
 
+test('local update says why an unverifiable build could not be checked', async () => {
+  const app = await boot({
+    localBuild: () => ({ runningId: PLUGIN_BUILD_ID, installedId: null, state: 'unknown', canApply: false, reason: 'manifest-missing' }),
+  })
+  try {
+    const text = textOf(app.render('settings.section'))
+    assert.ok(text.includes('无法核实本地更新状态'), 'the generic note stays')
+    assert.ok(text.includes('缺少本地构建清单'), 'the localized Host reason is shown')
+    assert.equal(text.includes('manifest-missing'), false, 'a known reason is not shown as a raw code')
+    assert.equal(find(app.render('settings.section'), 'data-nmp-setting', 'applyLocalUpdate'), null)
+  } finally {
+    app.dispose()
+  }
+})
+
 test('settings page: a Host on another version is called out', async () => {
   const app = await boot()
   try {
@@ -810,5 +825,135 @@ test('settings page: the results card names how many accepted suggestions were t
     assert.ok(text.includes('1, acceptance rate of model suggestions 25%'), text)
   } finally {
     app.dispose()
+  }
+})
+
+test('settings page: incomplete results stay visible even with zero requests', async () => {
+  const zh = NMP_DICTIONARIES.zh
+  for (const damage of [
+    { orphanEvents: 1 },
+    { partial: true, droppedLines: 4 },
+    { unreadableFiles: 1 },
+    { rotationFailing: true },
+    {},
+  ]) {
+    const summary = { requests: 0, tokenDays: [], ...damage }
+    const results = { recordRequest() {}, recordOutcome: async () => {}, summary: async () => summary }
+    const app = await boot({ stateful: true, results, config: { language: 'zh' } })
+    try {
+      app.render('settings.section', undefined, { effects: true })
+      await tick(10)
+      const text = readableStrings(app.render('settings.section')).join('\n')
+      const incomplete = Object.keys(damage).length > 0
+      const expected = zh['settings.resultIncomplete']
+        .split('{t}').join(String(damage.droppedLines ?? 0))
+        .split('{f}').join(String(damage.unreadableFiles ?? 0))
+        .split('{o}').join(String(damage.orphanEvents ?? 0))
+        .split('{r}').join(damage.rotationFailing ? zh['settings.resultIncompleteYes'] : '0')
+      assert.equal(text.includes(expected), incomplete, JSON.stringify(damage) + ': ' + text)
+      assert.equal(text.includes(zh['settings.resultEmpty']), !incomplete, text)
+    } finally {
+      app.dispose()
+    }
+  }
+})
+
+test('settings page: a damaged ledger is visible with its consequence', async () => {
+  const ledger = {
+    async ensureLoaded() {},
+    async reserve() { return { ok: true, reservedTokens: 1 } },
+    async settle() { return true },
+    async markShown() { return true },
+    hasDispatch: () => false,
+    snapshot: () => ({
+      day: '2026-11-17', requests: 0, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, estimatedTokens: 0,
+      reservedTokens: 0, unknownUsage: 0, orphanedCalls: 0, dailyRequestLimit: 200, dailyTokenBudget: 500000,
+      ledgerState: 'corrupt', ledgerError: 'invalid-structure', persistPending: false,
+    }),
+  }
+  const app = await boot({ stateful: true, ledger })
+  try {
+    app.render('settings.section', undefined, { effects: true })
+    await tick(10)
+    const strings = readableStrings(app.render('settings.section')).join('\n')
+    assert.ok(strings.includes('账本文件损坏'), strings)
+    assert.ok(strings.includes('当日数字可能偏少'), strings)
+  } finally {
+    app.dispose()
+  }
+})
+
+test('settings page: ledger recovery requires reset confirmation and keeps failures visible', async () => {
+  const calls = []
+  let paused = true, fail = true
+  const ledger = {
+    async ensureLoaded() {}, hasDispatch: () => false,
+    snapshot: () => ({ day: '2026-11-17', modelPaused: paused, ledgerState: paused ? 'corrupt' : 'ok', requests: 0, dailyRequestLimit: 200, dailyTokenBudget: 500000 }),
+    async recover(input) {
+      calls.push(input)
+      if (input.mode === 'reload') return { ok: false, reason: 'ledger-still-damaged' }
+      if (fail) return { ok: false, reason: 'ledger-recovery-failed' }
+      paused = false
+      return { ok: true }
+    },
+  }
+  const app = await boot({ stateful: true, ledger, config: { language: 'zh' } })
+  const statsCard = (page) => page[0].children.find((card) => find([card], 'data-nmp-setting', 'refreshResults'))
+  const feedback = (page) => find([statsCard(page)], 'role', 'status')
+  try {
+    app.render('settings.section', undefined, { effects: true })
+    await tick(10)
+    let page = app.render('settings.section')
+    assert.ok(readableStrings(page).join('\n').includes('模型预测已暂停'))
+    find(page, 'data-nmp-setting', 'ledgerReset').props.onClick()
+    page = app.render('settings.section')
+    assert.ok(readableStrings(page).join('\n').includes('历史用量无法补回'))
+    assert.equal(calls.length, 0, 'opening the confirmation must not reset anything')
+    find(page, 'data-nmp-setting', 'ledgerResetCancel').props.onClick()
+    page = app.render('settings.section')
+    assert.equal(find(page, 'data-nmp-setting', 'ledgerResetConfirm'), null)
+    assert.equal(calls.length, 0, 'cancelling must not send a recovery request')
+    await find(page, 'data-nmp-setting', 'ledgerReload').props.onClick()
+    await tick(10)
+    page = app.render('settings.section')
+    assert.equal(calls.at(-1).mode, 'reload')
+    assert.ok(feedback(page), 'recheck feedback must appear inside the statistics card')
+    assert.match(textOf([feedback(page)]), /账本仍损坏/)
+    find(page, 'data-nmp-setting', 'ledgerReset').props.onClick()
+    page = app.render('settings.section')
+    assert.equal(feedback(page), null, 'a new confirmation clears the previous recovery error')
+    const confirmReset = find(page, 'data-nmp-setting', 'ledgerResetConfirm')
+    assert.equal(textOf([confirmReset]), '确认重建')
+    assert.notEqual(textOf([confirmReset]), textOf([find(page, 'data-nmp-setting', 'ledgerReset')]))
+    confirmReset.props.onClick()
+    await tick(10)
+    assert.equal(paused, true, 'a failed recovery must not hide the pause')
+    assert.deepEqual(calls.at(-1), { mode: 'reset', confirm: true })
+    fail = false
+    page = app.render('settings.section')
+    assert.match(textOf([feedback(page)]), /恢复失败/)
+    find(page, 'data-nmp-setting', 'ledgerReset').props.onClick()
+    find(app.render('settings.section'), 'data-nmp-setting', 'ledgerResetConfirm').props.onClick()
+    await tick(10)
+    page = app.render('settings.section')
+    assert.equal(find(page, 'data-nmp-setting', 'ledgerReset'), null)
+    assert.match(textOf([feedback(page)]), /账本已恢复/)
+    assert.equal(readableStrings(page).filter((text) => text.includes('账本已恢复')).length, 1)
+  } finally { app.dispose() }
+})
+
+test('settings page: paused recording and recovered gaps remain explicit at zero requests', async () => {
+  for (const recordingPaused of [true, false]) {
+    const results = { recordRequest() {}, recordOutcome: async () => {}, summary: async () => ({ requests: 0, incomplete: true, recordingPaused, recordingGaps: true }) }
+    const app = await boot({ stateful: true, results, config: { language: 'zh' } })
+    try {
+      app.render('settings.section', undefined, { effects: true })
+      await tick(10)
+      const text = readableStrings(app.render('settings.section')).join('\n')
+      assert.ok(text.includes('统计不完整'))
+      assert.ok(text.includes('未记录时段'))
+      assert.equal(text.includes('结果记录已暂停'), recordingPaused)
+      assert.equal(text.includes('近 7 天没有预测记录'), false)
+    } finally { app.dispose() }
   }
 })

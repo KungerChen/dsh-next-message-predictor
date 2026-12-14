@@ -80,7 +80,7 @@ q1: Por que não apareceu nenhuma sugestão?
 a1: Veja o estado atual nas configurações. Uma conversa pausada, janela inativa, rascunho não vazio, menu aberto ou composição por IME podem impedir a exibição. O modelo também pode não retornar uma sugestão válida. Em uma conversa elegível, tente a previsão manual com a caixa vazia e em foco.
 q2: Quando uma solicitação é cobrada?
 a2: O custo depende do provedor chamado e dos tokens usados. Alternar entre opções existentes e montar uma alternativa local não adicionam solicitações ao modelo. Use o modo economia para pedir previsões quando precisar.
-docs_note: A compatibilidade e os testes da versão 0.7.0 estão em [Publicação e configuração](docs/RELEASE.md#release-validation-070). A documentação detalhada está escrita em chinês.
+docs_note: A compatibilidade e os testes da versão 0.8.0 estão em [Publicação e configuração](docs/RELEASE.md#release-validation-080). A documentação detalhada está escrita em chinês.
 d_th1: Documento
 d_th2: Conteúdo
 d1: Guia de uso

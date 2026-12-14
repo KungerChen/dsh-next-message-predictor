@@ -42,7 +42,6 @@ export function createHostAdapter(ctx) {
   const connection = tryGetService(ctx, 'connection')
   const configEditor = tryGetService(ctx, 'configEditor')
   const sessions = tryGetService(ctx, 'sessions')
-  const agents = tryGetService(ctx, 'agents')
 
   const localBuild = () => {
     const hmr = tryGetService(ctx, 'hmr')
@@ -207,6 +206,10 @@ export function createHostAdapter(ctx) {
     registerRoute,
     /** Capability report for status/diagnostics; never a permission proof. */
     capabilities() {
+      // Resolve the optional agent registry on demand: DSH 0.3.0 may start the
+      // `agents` service after this plugin's apply(), and this report is only
+      // read later by status/diagnostics.
+      const agents = tryGetService(ctx, 'agents')
       return {
         connectionFetch: connection !== undefined && connection.fetch !== undefined,
         configEditor: configEditor !== undefined && typeof configEditor.edit === 'function',

@@ -31,6 +31,7 @@ import {
   OPERATION_SESSION_STATE,
   OPERATION_STATUS,
   OPERATION_UPDATE_APPLY,
+  OPERATION_LEDGER_RECOVER,
   SOURCE_MODEL,
   offerRing,
   sameSessionVersion,
@@ -92,6 +93,9 @@ function nmpLocalBuildStatus(raw, clientBuildId) {
   return {
     state: raw == null ? 'legacy' : different && raw.state === 'update-available' ? 'update-available' :
       runningId !== '' && installedId === runningId && raw.state === 'current' ? 'current' : 'unknown',
+    // The Host's actionable reason for an unverifiable build (missing folder,
+    // invalid manifest, incomplete build …); kept so Settings can say why.
+    reason: typeof raw?.reason === 'string' ? raw.reason.slice(0, 64) : '',
     runningId,
     installedId,
     clientBuildId,
@@ -634,6 +638,18 @@ export function createClientRuntime(options) {
     } catch (error) {
       if (disposed || generation !== statusGeneration) return { ok: false, error: 'stale-status' }
       return statusFailed(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  async function recoverLedger(mode, confirm = false) {
+    try {
+      const body = await rpc(OPERATION_LEDGER_RECOVER, { mode, confirm }, undefined, RPC_TIMEOUT_SAVE_MS)
+      await loadStatus(RPC_TIMEOUT_STATUS_MS, true)
+      return body?.ok === true ? { ok: true } : { ok: false, error: body?.error?.code || 'ledger-recovery-failed' }
+    } catch {
+      // A lost response may follow a successful write; refresh the authoritative state.
+      void loadStatus(RPC_TIMEOUT_STATUS_MS, true)
+      return { ok: false, error: 'ledger-recovery-failed' }
     }
   }
 
@@ -1669,6 +1685,7 @@ export function createClientRuntime(options) {
     shellStore,
     updateStore,
     applyLocalUpdate,
+    recoverLedger,
     clearNotice,
     loadStatus,
     saveConfig,

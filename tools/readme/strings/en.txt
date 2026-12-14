@@ -80,7 +80,7 @@ q1: Why did no suggestion appear?
 a1: Check the current status in the settings. A paused conversation, an inactive window, a nonempty draft, a menu or active IME composition can block display. The model can also return no usable suggestion. Try manual prediction from the focused, empty input when the conversation is eligible.
 q2: When are requests charged?
 a2: Usage depends on the model provider and the tokens used in each dispatched request. Cycling through existing choices and building a local fallback add no model request. Use Saver mode to request predictions only when you need one.
-docs_note: Compatibility and validation for 0.7.0 are listed in [Release and setup](docs/RELEASE.md#release-validation-070). The detailed documentation is written in Chinese.
+docs_note: Compatibility and validation for 0.8.0 are listed in [Release and setup](docs/RELEASE.md#release-validation-080). The detailed documentation is written in Chinese.
 d_th1: Document
 d_th2: Contents
 d1: User guide

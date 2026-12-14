@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { createClientRuntime } from '../src/client/controller.js'
-import { nmpAdoptSuggestion, nmpClaimAndAdopt } from '../src/client/overlay.js'
+import { nmpAdoptSuggestion, nmpClaimAndAdopt, nmpFallbackToDraft } from '../src/client/overlay.js'
 import { popupChangedDuringSend } from '../src/client/dom.js'
 import { DEFAULT_CONFIG } from '../src/shared/config.js'
 
@@ -290,10 +290,52 @@ for (const outcome of ['grant', 'denied', 'unavailable', 'insert-refused', 'subm
     complete(outcome === 'denied' ? 'session-state-changed' : outcome === 'unavailable' ? 'send-unavailable' : '')
     await attempt
     assert.equal(f.timeline.filter((x) => x === 'submit').length, ['grant', 'submit-throws'].includes(outcome) ? 1 : 0)
-    assert.equal(f.timeline.filter((x) => x === 'insert').length, ['grant', 'submit-throws', 'unavailable'].includes(outcome) ? 1 : 0)
-    if (outcome === 'submit-throws') assert.equal(f.runtime.noticeStore.getSnapshot().reason, 'send-outcome-unknown')
+    assert.equal(f.timeline.filter((x) => x === 'insert').length,
+      ['grant', 'submit-throws', 'unavailable', 'denied'].includes(outcome) ? 1 : 0)
+    const feedback = f.runtime.noticeStore.getSnapshot()
+    if (outcome === 'submit-throws') assert.equal(feedback.reason, 'send-outcome-unknown')
+    if (outcome === 'denied' || outcome === 'unavailable') {
+      assert.equal(feedback.reason, 'send-draft-only', 'a refused send falls back to the draft and says so')
+      assert.equal(f.runtime.assistStore.getSnapshot().status, 'accepted')
+    }
+    if (outcome === 'insert-refused') {
+      assert.equal(feedback.reason, 'send-interrupted', 'a granted send whose insertion fails never stays silent')
+    }
   })
 }
+
+test('a refused send fills the draft instead of swallowing Tab, and never submits', async (t) => {
+  const f = fixture(t)
+  await f.runtime.loadStatus()
+  document.activeElement = f.input
+  const painted = f.show()
+  const actions = {
+    ...f.actions,
+    submit() {
+      assert.fail('a refused send must never reach the host submit path')
+    },
+  }
+  assert.equal(nmpFallbackToDraft({
+    runtime: f.runtime, painted, card: f.card, input: f.input, actions, reason: 'session-state-changed',
+  }), true)
+  assert.deepEqual(f.timeline, ['capture', 'insert'])
+  assert.equal(f.runtime.noticeStore.getSnapshot().reason, 'send-draft-only')
+  assert.equal(f.runtime.assistStore.getSnapshot().status, 'accepted')
+})
+
+test('a refused or timed-out send keeps the offer when it can no longer be adopted', async (t) => {
+  const f = fixture(t)
+  await f.runtime.loadStatus()
+  document.activeElement = f.input
+  const painted = f.show()
+  document.activeElement = f.away
+  assert.equal(nmpFallbackToDraft({
+    runtime: f.runtime, painted, card: f.card, input: f.input, actions: f.actions, reason: 'send-interrupted',
+  }), false)
+  assert.deepEqual(f.timeline, [])
+  assert.equal(f.runtime.noticeStore.getSnapshot().reason, 'send-interrupted')
+  assert.equal(f.runtime.assistStore.getSnapshot().status, 'offered')
+})
 
 test('a popup inserted and removed before observer delivery revokes a pending send', () => {
   const popup = { matches: (selector) => selector.includes('[role="dialog"]') }

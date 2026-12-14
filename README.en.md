@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.7.0-4d6bfe" alt="version 0.7.0">
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.3.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.3.0">
+  <img src="https://img.shields.io/badge/version-0.8.0-4d6bfe" alt="version 0.8.0">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.4.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.4.0">
   <img src="https://img.shields.io/badge/languages-9-8250df" alt="languages 9">
   <img src="https://img.shields.io/badge/third--party%20deps-0-2ea44f" alt="third-party deps 0">
   <a href="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml"><img src="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -39,7 +39,7 @@
 
 ## Quick start
 
-Installation requires DeepSeek Harness `>=0.2.2-rc.1 <0.3.0`. The GitHub package is ready to install without a build step.
+Installation requires DeepSeek Harness `>=0.2.2-rc.1 <0.4.0`. The GitHub package is ready to install without a build step.
 
 ```powershell
 dsh plugin --profile desktop add github:KungerChen/dsh-next-message-predictor
@@ -207,7 +207,7 @@ Usage depends on the model provider and the tokens used in each dispatched reque
 
 ## Documentation
 
-Compatibility and validation for 0.7.0 are listed in [Release and setup](docs/RELEASE.md#release-validation-070). The detailed documentation is written in Chinese.
+Compatibility and validation for 0.8.0 are listed in [Release and setup](docs/RELEASE.md#release-validation-080). The detailed documentation is written in Chinese.
 
 | Document | Contents |
 |---|---|

@@ -80,7 +80,7 @@ q1: Pourquoi n’y a-t-il pas de suggestion ?
 a1: Vérifiez l’état dans les paramètres. Une conversation en pause, une fenêtre inactive, un brouillon, un menu ouvert ou une composition IME peuvent bloquer l’affichage. Le modèle peut aussi ne rien proposer d’utilisable. Lorsque les conditions sont réunies, essayez une prédiction manuelle depuis le champ vide et actif.
 q2: Quand une requête est-elle facturée ?
 a2: Le coût dépend du fournisseur sollicité et des jetons consommés. Parcourir les choix disponibles et générer une suggestion de secours en local n’ajoute aucune requête au modèle. Le mode économie permet de demander une prédiction au besoin.
-docs_note: La compatibilité et la validation de la version 0.7.0 figurent dans [Publication et configuration](docs/RELEASE.md#release-validation-070). La documentation détaillée est rédigée en chinois.
+docs_note: La compatibilité et la validation de la version 0.8.0 figurent dans [Publication et configuration](docs/RELEASE.md#release-validation-080). La documentation détaillée est rédigée en chinois.
 d_th1: Document
 d_th2: Contenu
 d1: Guide d’utilisation

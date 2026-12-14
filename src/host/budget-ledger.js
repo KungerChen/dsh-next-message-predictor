@@ -24,8 +24,9 @@
 // 并发假设：DSH 单 Host 进程、预测服务全局并发 1；本模块串行写。多实例共享
 // DSH_HOME 时没有跨进程锁（已知限制，写入是原子替换，最坏情况是账本被后写者覆盖）。
 
-import { copyFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { copyFile, readFile, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
+import { writeJsonAtomic } from './atomic-json.js'
 
 const DISPATCH_TTL_MS = 24 * 60 * 60 * 1000
 /** 回合调用次数的保留时间：与派发标记相同。 */
@@ -71,6 +72,43 @@ function count(value) {
 
 function isObject(value) {
   return value !== null && typeof value === 'object'
+}
+
+/** A JSON object (not an array, not null). */
+function isPlainRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Ledger schema versions this build can read: v1 (0.4.x and earlier) and v2 (current). */
+const SUPPORTED_SCHEMA_VERSIONS = new Set([1, SCHEMA_VERSION])
+
+/**
+ * Check the loaded ledger's structure before normalization.
+ *
+ * A file that parses as JSON but has the wrong shape must not be treated as a
+ * valid empty ledger: required maps have to be objects (not arrays, strings or
+ * null), and every record inside them has to be an object. v1 has no `turns`;
+ * v2 requires all three maps.
+ * @returns {{ok:true, version:number} | {ok:false, reason:string}}
+ */
+function inspectLedgerStructure(raw) {
+  if (!isPlainRecord(raw)) return { ok: false, reason: 'invalid-structure' }
+  const version = raw.schemaVersion
+  if (typeof version !== 'number' || !Number.isSafeInteger(version)) return { ok: false, reason: 'invalid-structure' }
+  if (!SUPPORTED_SCHEMA_VERSIONS.has(version)) return { ok: false, reason: 'unsupported-version' }
+  const required = version >= 2 ? ['dispatches', 'turns', 'budgetDays'] : ['dispatches', 'budgetDays']
+  for (const key of required) {
+    if (!isPlainRecord(raw[key])) return { ok: false, reason: 'invalid-structure' }
+  }
+  if (raw.turns !== undefined && !isPlainRecord(raw.turns)) return { ok: false, reason: 'invalid-structure' }
+  for (const key of ['dispatches', 'turns', 'budgetDays']) {
+    const map = raw[key]
+    if (map === undefined) continue
+    for (const value of Object.values(map)) {
+      if (!isPlainRecord(value)) return { ok: false, reason: 'invalid-structure' }
+    }
+  }
+  return { ok: true, version }
 }
 
 /**
@@ -156,13 +194,23 @@ function emptyDay() {
   }
 }
 
+/**
+ * Normalize a structurally valid ledger into the in-memory state.
+ * Records that cannot be used are dropped and counted so the caller can mark
+ * the load as damaged instead of silently presenting a smaller, "complete"
+ * ledger.
+ * @returns {{state: object, dropped: number}}
+ */
 function normalizeState(raw) {
   const state = emptyState()
-  if (raw === null || typeof raw !== 'object') return state
+  let dropped = 0
+  if (raw === null || typeof raw !== 'object') return { state, dropped }
   if (raw.dispatches !== null && typeof raw.dispatches === 'object') {
     for (const [key, value] of Object.entries(raw.dispatches)) {
-      if (value === null || typeof value !== 'object') continue
-      if (typeof value.at !== 'number') continue
+      if (!isPlainRecord(value) || typeof value.at !== 'number') {
+        dropped += 1
+        continue
+      }
       // 旧账本没有 shown 字段：保守视为已展示，避免升级后重复花费。
       const shown = value.shown === false ? false : true
       state.dispatches[key] = {
@@ -180,7 +228,10 @@ function normalizeState(raw) {
   }
   if (raw.turns !== null && typeof raw.turns === 'object') {
     for (const [key, value] of Object.entries(raw.turns)) {
-      if (value === null || typeof value !== 'object' || typeof value.at !== 'number') continue
+      if (!isPlainRecord(value) || typeof value.at !== 'number') {
+        dropped += 1
+        continue
+      }
       state.turns[key] = {
         at: value.at,
         auto: Number.isSafeInteger(value.auto) && value.auto > 0 ? value.auto : 0,
@@ -190,7 +241,10 @@ function normalizeState(raw) {
   }
   if (raw.budgetDays !== null && typeof raw.budgetDays === 'object') {
     for (const [day, value] of Object.entries(raw.budgetDays)) {
-      if (value === null || typeof value !== 'object') continue
+      if (!isPlainRecord(value)) {
+        dropped += 1
+        continue
+      }
       const entry = emptyDay()
       for (const key of Object.keys(entry)) {
         if (typeof value[key] === 'number' && Number.isFinite(value[key]) && value[key] >= 0) entry[key] = value[key]
@@ -199,7 +253,7 @@ function normalizeState(raw) {
     }
   }
   if (typeof raw.updatedAt === 'number') state.updatedAt = raw.updatedAt
-  return state
+  return { state, dropped }
 }
 
 function newStore() {
@@ -210,6 +264,18 @@ function newStore() {
     loaded: false,
     loadPromise: null,
     mutations: Promise.resolve(),
+    /** ok | missing（首次不存在）| corrupt（不可用：原因见 loadError）| read-error（读失败）。 */
+    loadState: 'ok',
+    /** corrupt 的原因：invalid-json | invalid-structure | data-dropped | unsupported-version。 */
+    loadError: '',
+    /** 最近一次写盘失败：内存里的结算尚未落盘，后续串行操作会重试写出。 */
+    persistFailed: false,
+    persistError: '',
+    /** 有已结算但还没落盘的状态（重试写盘只写盘，不重复累加用量）。 */
+    persistPending: false,
+    modelPaused: false,
+    pausePromise: null,
+    pausePersistError: '',
   }
 }
 
@@ -247,36 +313,99 @@ export function createPersistentLedger(options) {
     : () => ({ dailyRequestLimit: 200, dailyTokenBudget: 500000 })
   const logger = typeof options.logger === 'function' ? options.logger : () => {}
   const filePath = join(homeDir, 'next-message-predictor', 'ledger.json')
+  const pausePath = join(homeDir, 'next-message-predictor', 'ledger-paused.json')
   const store = options.shareWithinProcess === true ? sharedStore(filePath) : newStore()
 
+  function ensurePauseLoaded() {
+    if (store.pausePromise != null) return store.pausePromise
+    store.pausePromise = (async () => {
+      try {
+        // Any existing marker, even a damaged one, requires explicit recovery.
+        await readFile(pausePath)
+        store.modelPaused = true
+      } catch (error) {
+        if (error.code !== 'ENOENT') store.modelPaused = true
+      }
+    })()
+    return store.pausePromise
+  }
+
+  async function pauseModels() {
+    store.modelPaused = true
+    try {
+      await writeJsonAtomic(pausePath, { schemaVersion: 1, paused: true, at: now(), reason: store.loadError })
+      store.pausePersistError = ''
+      return true
+    } catch (error) {
+      store.pausePersistError = error.code || 'write-failed'
+      logger(`[next-message-predictor] ledger pause marker write failed (${store.pausePersistError})`)
+      return false
+    }
+  }
+
   async function ensureLoaded() {
-    if (store.loaded) return
+    await ensurePauseLoaded()
+    if (store.loaded) {
+      // A hot update can inherit the previous build's damaged shared store.
+      if ((store.loadState === 'corrupt' || store.loadState === 'read-error') && store.modelPaused !== true) await pauseModels()
+      return
+    }
     if (store.loadPromise !== null) return store.loadPromise
     store.loadPromise = (async () => {
       let text
       try {
         text = await readFile(filePath, 'utf8')
+        store.loadState = 'ok'
       } catch (error) {
-        if (error !== null && typeof error === 'object' && error.code !== 'ENOENT') {
-          logger(`[next-message-predictor] ledger load failed: ${String(error.code ?? error.message)}`)
+        const code = error !== null && typeof error === 'object' && typeof error.code === 'string' ? error.code : ''
+        if (code === 'ENOENT') {
+          // 第一次启动：没有账本文件是正常状态，不冒充损坏。
+          store.loadState = 'missing'
+        } else {
+          store.loadState = 'read-error'
+          store.loadError = (code !== '' ? code : error instanceof Error ? error.message : 'unknown').slice(0, 80)
+          logger(`[next-message-predictor] ledger load failed (${store.loadError}); model calls paused`)
         }
         text = undefined
       }
       store.state = emptyState()
       let sourceVersion = SCHEMA_VERSION
       if (text !== undefined) {
+        let damage = ''
         try {
           const raw = JSON.parse(text)
-          sourceVersion = isObject(raw) && typeof raw.schemaVersion === 'number' ? raw.schemaVersion : 1
-          store.state = normalizeState(raw)
+          const inspected = inspectLedgerStructure(raw)
+          if (!inspected.ok) {
+            damage = inspected.reason
+          } else {
+            sourceVersion = inspected.version
+            const normalized = normalizeState(raw)
+            store.state = normalized.state
+            if (normalized.dropped > 0) damage = 'data-dropped'
+          }
         } catch {
-          // 文件损坏（写到一半断电、被别的程序改坏）：账本只能从空开始，但把坏文件
-          // 留一份副本，并明确记一条日志——今天的用量和派发记录从此处重新计数。
-          const backup = `${filePath}.corrupt-${new Date(now()).toISOString().replace(/[:.]/g, '-')}`
-          await copyFile(filePath, backup).catch(() => {})
-          logger(`[next-message-predictor] ledger file is not valid JSON; starting from an empty ledger (damaged file kept as ${backup.slice(homeDir.length + 1)})`)
+          damage = 'invalid-json'
+        }
+        if (damage !== '') {
+          // D03=B：保留损坏证据，暂停模型；未经显式恢复不得覆盖原账本。
+          store.loadState = 'corrupt'
+          store.loadError = damage
+          const backup = `${filePath}.corrupt-${new Date(now()).toISOString().replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}`
+          let backedUp = false
+          try {
+            await copyFile(filePath, backup)
+            backedUp = true
+          } catch (error) {
+            const code = error !== null && typeof error === 'object' && typeof error.code === 'string' ? error.code : ''
+            logger(`[next-message-predictor] ledger damage backup failed (${code !== '' ? code : 'unknown'})`)
+          }
+          logger(
+            `[next-message-predictor] ledger is not usable (${damage}); model calls paused` +
+              (backedUp ? ` (damaged file kept as ${backup.slice(homeDir.length + 1)})` : ' (the damaged file could not be copied)'),
+          )
         }
       }
+      if (store.loadState === 'corrupt' || store.loadState === 'read-error') await pauseModels()
       recoverReservations(sourceVersion)
       store.loaded = true
       prune()
@@ -354,20 +483,83 @@ export function createPersistentLedger(options) {
     }
   }
 
-  /** Atomically replace the ledger within a serialized mutation. */
+  /**
+   * 原子替换账本：同一目录写临时文件，异步句柄写入 + fsync 刷盘 + 关闭，再 rename。
+   * 不在 Host 热路径用同步 API。任意失败路径关闭句柄、尽力清理本次 temp，不动原账本；
+   * 清理失败不掩盖原始错误。fsync 只保证本机文件内容已落盘，不承诺所有平台的
+   * rename 元数据在物理掉电下都具备保证（Windows/Linux 均由 rename 提供原子替换）。
+   */
   async function persist() {
-    const snapshot = JSON.stringify({ ...store.state, schemaVersion: SCHEMA_VERSION, updatedAt: now() })
     try {
-      const dir = join(homeDir, 'next-message-predictor')
-      await mkdir(dir, { recursive: true })
-      const temp = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`
-      await writeFile(temp, `${snapshot}\n`, 'utf8')
-      await rename(temp, filePath)
+      await writeJsonAtomic(filePath, { ...store.state, schemaVersion: SCHEMA_VERSION, updatedAt: now() })
+      store.persistFailed = false
+      store.persistError = ''
+      store.persistPending = false
       return true
     } catch (error) {
-      logger(`[next-message-predictor] ledger write failed: ${error instanceof Error ? error.message : String(error)}`)
+      store.persistFailed = true
+      store.persistError = (error instanceof Error ? error.message : String(error)).slice(0, 120)
+      logger(`[next-message-predictor] ledger write failed: ${store.persistError}`)
       return false
     }
+  }
+
+  async function recover(input) {
+    await ensureLoaded()
+    if (input?.mode !== 'reload' && input?.mode !== 'reset') return { ok: false, reason: 'bad-request' }
+    if (input.mode === 'reset' && input.confirm !== true) return { ok: false, reason: 'ledger-confirm-required' }
+    if (store.modelPaused !== true) return { ok: false, reason: 'ledger-not-paused' }
+    // Keep the latch on disk until both the replacement and recovery have completed.
+    if (!(await pauseModels())) return { ok: false, reason: 'ledger-recovery-failed' }
+    let candidate = emptyState()
+    let version = SCHEMA_VERSION
+    try {
+      if (input.mode === 'reload') {
+        const raw = JSON.parse(await readFile(filePath, 'utf8'))
+        const inspected = inspectLedgerStructure(raw)
+        if (!inspected.ok) return { ok: false, reason: 'ledger-still-damaged' }
+        const normalized = normalizeState(raw)
+        if (normalized.dropped > 0) return { ok: false, reason: 'ledger-still-damaged' }
+        candidate = normalized.state
+        version = inspected.version
+      } else {
+        // A reset cannot silently discard even a readable, manually repaired ledger.
+        try {
+          await copyFile(filePath, `${filePath}.corrupt-${now()}-${Math.random().toString(36).slice(2, 8)}`)
+        } catch (error) {
+          if (error.code !== 'ENOENT') return { ok: false, reason: 'ledger-recovery-failed' }
+        }
+      }
+    } catch {
+      return { ok: false, reason: 'ledger-still-damaged' }
+    }
+    const previous = store.state
+    store.state = candidate
+    recoverReservations(version)
+    prune()
+    if (!(await persist())) {
+      store.state = previous
+      return { ok: false, reason: 'ledger-recovery-failed' }
+    }
+    try { await unlink(pausePath) } catch {
+      return { ok: false, reason: 'ledger-recovery-failed' }
+    }
+    store.modelPaused = false
+    store.pausePersistError = ''
+    store.loadState = 'ok'
+    store.loadError = ''
+    store.reserveBackups.clear()
+    return { ok: true }
+  }
+
+  /**
+   * 之前的结算没有落盘时，在串行队列里重试写出当前内存状态。重试只写盘，
+   * 不再次累加用量，也不重发模型请求；成功后才清除“未落盘”标记。
+   */
+  async function flushPendingPersist() {
+    if (store.persistPending !== true) return
+    const ok = await persist()
+    if (ok) logger('[next-message-predictor] ledger write recovered: pending settlement is now on disk')
   }
 
   function serialize(action) {
@@ -408,6 +600,7 @@ export function createPersistentLedger(options) {
 
   /** 预算是否允许一次新派发（基于内存聚合，不做写盘）。 */
   function canReserve(estimate, day = today()) {
+    if (store.modelPaused === true) return { ok: false, reason: 'ledger-paused' }
     const entry = store.state.budgetDays[day] ?? emptyDay()
     const limits = getLimits()
     const inputTokens = count(estimate?.inputTokens)
@@ -427,6 +620,13 @@ export function createPersistentLedger(options) {
    */
   async function reserve(input) {
     await ensureLoaded()
+    if (store.modelPaused === true) return { ok: false, reason: 'ledger-paused' }
+    await flushPendingPersist()
+    // A failed reserve rolls the memory state back to the previous one. Only a
+    // settlement that was already waiting before this reserve still needs a write;
+    // otherwise the rollback matches the disk again and claiming "pending" would
+    // misreport a settlement that does not exist.
+    const pendingBeforeReserve = store.persistPending === true
     prune()
     const key = typeof input?.dispatchKey === 'string' ? input.dispatchKey : ''
     if (key === '') return { ok: false, reason: 'bad-dispatch-key' }
@@ -468,6 +668,7 @@ export function createPersistentLedger(options) {
     const ok = await persist()
     if (ok === false) {
       store.state = previous
+      store.persistPending = pendingBeforeReserve
       return { ok: false, reason: 'ledger-write-failed' }
     }
     store.reserveBackups.set(key, { dispatch: existing === undefined ? undefined : { ...existing }, turnKey, trigger })
@@ -480,6 +681,8 @@ export function createPersistentLedger(options) {
    */
   async function settle(input) {
     await ensureLoaded()
+    if (store.modelPaused === true) return false
+    await flushPendingPersist()
     const state = store.state
     const day = input?.day ?? today()
     const key = input?.dispatchKey
@@ -499,7 +702,9 @@ export function createPersistentLedger(options) {
       store.reserveBackups.delete(key)
       entry.requests = Math.max(0, entry.requests - 1)
       entry.reservedTokens = Math.max(0, entry.reservedTokens - reserved)
-      return persist()
+      const undone = await persist()
+      if (undone === false) store.persistPending = true
+      return undone
     }
     store.reserveBackups.delete(key)
     const entry = dayEntry(day)
@@ -515,7 +720,11 @@ export function createPersistentLedger(options) {
     entry.reasoningTokens += charge.reasoningTokens
     entry.estimatedTokens += charge.estimatedTokens
     if (charge.estimated) entry.unknownUsage += 1
-    return persist()
+    // 实际用量已经发生：写盘失败时保留内存结算，标记未落盘，后续串行操作重试写出；
+    // 不回滚实际结算，避免丢掉刚拿到的用量。
+    const saved = await persist()
+    if (saved === false) store.persistPending = true
+    return saved
   }
 
   /** 只读快照，供 status/设置页展示。 */
@@ -538,6 +747,14 @@ export function createPersistentLedger(options) {
       unshownDispatches: live.filter((record) => record.shown !== true).length,
       inflightDispatches: live.filter((record) => record.reserved > 0).length,
       trackedTurns: Object.keys(store.state.turns).length,
+      // 损坏/读失败时暂停模型；可解析的部分数字也不能当作完整用量。
+      // 写盘失败时内存里的结算还没落盘，会在后续串行操作重试写出。
+      ledgerState: store.loadState,
+      ledgerError: store.loadError,
+      modelPaused: store.modelPaused === true,
+      pausePersistError: store.pausePersistError || '',
+      persistPending: store.persistPending === true,
+      persistError: store.persistError,
       file: '<DSH_HOME>/next-message-predictor/ledger.json',
     }
   }
@@ -545,10 +762,13 @@ export function createPersistentLedger(options) {
   /** Mark this dispatch as actually shown to the user (B05). */
   async function markShown(dispatchKey) {
     await ensureLoaded()
+    if (store.modelPaused === true) return false
+    await flushPendingPersist()
     const record = store.state.dispatches[dispatchKey]
     if (record === undefined || record.shown === true) return false
     record.shown = true
     const ok = await persist()
+    if (ok === false) store.persistPending = true
     return ok !== false
   }
 
@@ -563,6 +783,7 @@ export function createPersistentLedger(options) {
     turnCalls,
     turnCredit,
     canReserve,
+    recover: serialize(recover),
     reserve: serialize(reserve),
     settle: serialize(settle),
     markShown: serialize(markShown),

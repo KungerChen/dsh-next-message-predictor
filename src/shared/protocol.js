@@ -11,6 +11,7 @@ export const OPERATION_DISMISS = 'dismiss'
 export const OPERATION_ACCEPTED = 'accepted'
 export const OPERATION_SEND_CLAIM = 'send.claim'
 export const OPERATION_UPDATE_APPLY = 'update.apply'
+export const OPERATION_LEDGER_RECOVER = 'ledger.recover'
 export const SEND_CLAIM_TIMEOUT_MS = 2500
 export const OPERATION_STATUS = 'status'
 export const OPERATION_CONFIG_GET = 'config.get'

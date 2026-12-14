@@ -80,7 +80,7 @@ q1: Warum ist kein Vorschlag zu sehen?
 a1: Prüfe den aktuellen Status in den Einstellungen. Eine Pause, ein inaktives Fenster, ein vorhandener Entwurf, ein offenes Menü oder laufende IME-Eingabe können die Anzeige verhindern. Auch das Modell kann ohne brauchbaren Vorschlag antworten. Wenn die Unterhaltung die Bedingungen erfüllt, versuche es manuell im leeren, fokussierten Feld.
 q2: Wann entstehen Kosten?
 a2: Der Preis hängt vom aufgerufenen Anbieter und dem Tokenverbrauch ab. Ein Wechsel vorhandener Optionen oder das Erstellen einer lokalen Alternative führt zu keiner weiteren Modellanfrage. Im Sparmodus fragst du Vorhersagen nur bei Bedarf an.
-docs_note: Kompatibilität und Prüfungen für 0.7.0 stehen unter [Veröffentlichung und Einrichtung](docs/RELEASE.md#release-validation-070). Die ausführliche Dokumentation ist auf Chinesisch verfasst.
+docs_note: Kompatibilität und Prüfungen für 0.8.0 stehen unter [Veröffentlichung und Einrichtung](docs/RELEASE.md#release-validation-080). Die ausführliche Dokumentation ist auf Chinesisch verfasst.
 d_th1: Dokument
 d_th2: Inhalt
 d1: Benutzerhandbuch

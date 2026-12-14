@@ -28,6 +28,7 @@ import {
   OPERATION_RESULTS,
   OPERATION_SEND_CLAIM,
   OPERATION_UPDATE_APPLY,
+  OPERATION_LEDGER_RECOVER,
   OPERATION_SESSION_PAUSE,
   OPERATION_SESSION_STATE,
   OPERATION_STATUS,
@@ -396,6 +397,12 @@ export function createPredictorService(options) {
     }
     diagnostics.count('attempts')
     if (ledger !== null) {
+      await ledger.ensureLoaded?.()
+      if (!isFixedTestMode(config) && ledger.snapshot?.()?.modelPaused === true) {
+        diagnostics.count('ledgerFailures')
+        diagnostics.record('ledger-paused', { trigger: request.trigger })
+        return { kind: RESULT_UNAVAILABLE, reason: 'ledger-paused' }
+      }
       const already = ledger.hasDispatch(dispatchKey)
       if (already) {
         diagnostics.count('duplicateDispatches')
@@ -461,9 +468,35 @@ export function createPredictorService(options) {
     const system = buildSystemPrompt({ candidates: candidateCount })
     // 预留按真正要发送的内容估算：手动预测追加的说明和多条候选的提示词也算在内
     // （上下文的估算只含单条提示词和对话片段，是裁剪用的）。
+    const finalInputTokens = Math.max(Number(context.estimatedTokens) || 0, estimateTokens(system) + estimateTokens(input) + 24)
+    // F080-02：把“最终真正发送的输入”和裁剪目标分开报告。是否在超目标时弃权或回退
+    // 取决于 D01（尚未决策）；当前策略分支是“允许并显式标记”，不能再显示为静默超限。
+    const targetInputTokens = Number(config.targetInputTokens) > 0 ? Number(config.targetInputTokens) : 0
+    const finalOverBudget = targetInputTokens > 0 && finalInputTokens > targetInputTokens
+    diagnostics.record('final-request', {
+      trigger: request.trigger,
+      candidates: candidateCount,
+      estimatedInputTokens: finalInputTokens,
+      targetInputTokens,
+      overBudget: finalOverBudget ? true : undefined,
+    })
+    if (finalOverBudget) diagnostics.count('finalOverBudget')
     const estimate = {
-      inputTokens: Math.max(Number(context.estimatedTokens) || 0, estimateTokens(system) + estimateTokens(input) + 24),
+      inputTokens: finalInputTokens,
       maxOutputTokens: Math.max(1, Number(callConfig.maxOutputTokens) || 256),
+    }
+    // D01（用户决定 B2）：最终请求估算超过 targetInputTokens 时不再派发模型。
+    // 自动请求直接弃权；手动请求由外层 localFallback 回退为本机短语，没有短语时
+    // 仍弃权。这里在写账本预留之前返回，所以不占用预测次数，也不产生模型调用。
+    if (finalOverBudget) {
+      diagnostics.record('context-over-budget', {
+        trigger: request.trigger,
+        candidates: candidateCount,
+        estimatedInputTokens: finalInputTokens,
+        targetInputTokens,
+      })
+      diagnostics.count('abstains')
+      return { kind: RESULT_ABSTAIN, reason: 'context-over-budget' }
     }
     let reservation
     if (ledger !== null) {
@@ -895,10 +928,13 @@ export function createPredictorService(options) {
         return handleSendClaim(body, signal)
       case OPERATION_UPDATE_APPLY:
         return handleUpdateApply(body, signal)
+      case OPERATION_LEDGER_RECOVER:
+        return handleLedgerRecover(body)
       case OPERATION_SESSION_STATE:
       case OPERATION_SESSION_PAUSE:
         return handleSessionState(operation, body)
       case OPERATION_STATUS:
+        await ledger?.ensureLoaded?.()
         return operationResult(operation, statusValue())
       case OPERATION_CONFIG_GET:
         return operationResult(operation, { ...currentConfigStatus(), restarted: false })
@@ -908,6 +944,17 @@ export function createPredictorService(options) {
         diagnostics.count('requestsRejected')
         return operationError(operation === '' ? 'unknown' : operation, 'unknown-operation', 'unsupported operation', 400)
     }
+  }
+
+  async function handleLedgerRecover(body) {
+    const operation = OPERATION_LEDGER_RECOVER
+    if (body.schemaVersion !== SCHEMA_VERSION || !['reload', 'reset'].includes(body.mode)) {
+      return operationError(operation, 'bad-request', 'invalid ledger recovery request', 400)
+    }
+    if (typeof ledger?.recover !== 'function') return operationError(operation, 'ledger-recovery-unavailable', 'ledger recovery is unavailable', 409)
+    const result = await ledger.recover({ mode: body.mode, confirm: body.confirm === true })
+    if (!result.ok) return operationError(operation, result.reason, 'ledger recovery failed', 409)
+    return operationResult(operation, { recovered: true, budget: ledger.snapshot() })
   }
 
   async function handleUpdateApply(body, signal) {

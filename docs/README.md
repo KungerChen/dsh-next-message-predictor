@@ -42,6 +42,16 @@
 
 | 记录 ID | 日期 | 行为 | 原记录 | 状态 |
 | --- | --- | --- | --- | --- |
+| 20261214-dsh-030-compat | 2026-12-14 | 核对 DSH 0.3.0-rc.2 兼容性：Host 接口/Client 槽位与状态字段核对，隔离 Host 15/15、P1 13/13、P2 9/9；`engines.dsh` 放宽为 `<0.4.0`，`agents` 能力按需解析；发布 0.8.0 | [兼容性与发布](maintenance/20261214-dsh-030-compat.md#20261214-dsh-030-compat) | 已自测，已发布；桌面交互与部分环境未验证 |
+| 20261214-review-followups | 2026-12-14 | 按独立复审收紧脱敏标识符豁免（随机密钥漏遮 11.88% → 0.24%）、修复删除活动日志后 D04 轮换卡死、本地构建失败原因丢失、预留回滚误报待写；完整 check 434/434 | [复审与修复](maintenance/20261214-review-followups.md#20261214-review-followups) | 已自测，真实界面与用户验收待完成 |
+| 20261214-tab-send-fallback | 2026-12-14 | 修复 Tab 一键发送失败时无声吞键：授权被拒或超时后仍只在安全时填入草稿并提示未发送，授权后插入失败不再静默；完整 check 430/430 | [复现与修复](maintenance/20261214-tab-send-fallback.md#20261214-tab-send-fallback) | 已自测，真实界面与用户验收待完成 |
+| 20261118-085604-ledger-feedback | 2026-11-18 | 账本恢复反馈移入统计卡，区分重建入口与最终确认；428/428，隔离 Host 核实新构建 | [复现与验证](maintenance/20261118-080-ledger-feedback.md#20261118-085604-ledger-feedback) | 已自测，GUI 与用户验收待完成 |
+| 20261117-080-gui | 2026-11-17 | 重试隔离 GUI，Browser 仍被管理员策略阻塞；准备 5 组可一键切换的合成场景、后台预检与 G01～G08 人工验收 | [界面验证与人工步骤](maintenance/20261117-080-gui.md#manual) | GUI 未完成；人工场景已准备，待执行；未改产品源码 |
+| 20261117-080-policies | 2026-11-17 | 按 D02=A / D03=B / D04=B 实施时间归属、账本暂停与恢复、统计封顶及持久缺口；完整 check 428/428，真实隔离 Host 18/18 | [策略实施与验证](maintenance/20261117-080-policies.md#20261117-080-policies) | 已自测，待用户验收；GUI 目视仍受策略阻塞；未提交、未发布 |
+| 20261117-080-validation | 2026-11-17 | 完整 check 419/419；修复零请求遗漏不完整提示；真实隔离 Host/HMR 14/14；整理 D02～D04 具体选项 | [验证与决策提案](maintenance/20261117-080-validation.md#20261117-080-validation) | 当轮已自测待验收；GUI 被浏览器管理员策略阻塞；D02～D04 后续已批准，见策略实施记录 |
+| 20261117-080-followup-fixes | 2026-11-17 | 按 F080-01～05 续修：路径检查、最终输入硬上限与诊断、账本结构损坏、空闲保留期、回退指令更正 | [续修记录](maintenance/20261117-080-followup-fixes.md#20261117-080-followup-fixes) | 已自测，待用户验收；D01 已按 B2 实现；未提交、未发布 |
+| 20261117-release-0.8.0-prep | 2026-11-17 | 0.8.0 发布准备：升版本、CHANGELOG、RELEASE 验证范围、九语言 README 与生成件重建 | [发布准备](maintenance/20261117-release-0.8.0-prep.md#20261117-release-0.8.0-prep) | 已自测，待用户验收；未提交、未发布 |
+| 20261117-host-data-fixes | 2026-11-17 | 按修复计划修 Host 数据层：脱敏漏网/误伤、上下文硬上限与诊断、统计截断与轮换、建议正文生命周期、账本持久化与异常可见性、构建校验原因细分 | [实施记录](maintenance/20261117-host-data-fixes.md#20261117-host-data-fixes) | 阶段自测记录；D01 及 D02/D03/D04 后续已落定，见续修与策略实施记录 |
 | 20261116-release-070 | 2026-11-16 | 0.7.0 验收回执与发布 | [发布记录](maintenance/20261116-release-0.7.0.md#20261116-release-070) | 用户已验收，已发布 |
 | 20261115-local-update-implementation | 2026-11-15 | 自动检测同版本本地构建差异及手动应用 | [实施记录](maintenance/20261115-local-update-implementation.md#20261115-local-update-implementation) | 用户已确认本地更新 |
 | 20261115-local-update-investigation | 2026-11-15 | 调查本机更新生效与必要时重启 DSH | [调查记录](maintenance/20261115-local-update-investigation.md#20261115-local-update-investigation) | 隔离验证完成，方案已批准 |

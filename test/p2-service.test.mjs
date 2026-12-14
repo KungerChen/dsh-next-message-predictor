@@ -632,3 +632,14 @@ test('autoWindowMinutes sets how old a finished reply may be for automatic predi
   const loose = create({ contextReader, config: { autoWindowMinutes: 60 } });
   assert.equal((await loose.service.handle(request())).body.result.kind, 'offer');
 });
+
+test('diagnostics: the hard-cap and over-budget flags from the reader are visible', async () => {
+  const { service } = create({ contextReader: fakeContext({ hardCapped: true, overBudget: true }) })
+  const response = await service.handle(request())
+  assert.equal(response.body.result.kind, 'offer')
+  const status = await service.handle({ schemaVersion: 1, operation: 'status' })
+  const events = status.body.value.diagnostics.events
+  const built = events.filter((event) => event.kind === 'context-built').at(-1)
+  assert.equal(built.hardCapped, true)
+  assert.equal(built.overBudget, true)
+})

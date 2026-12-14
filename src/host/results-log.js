@@ -23,6 +23,7 @@
 import { appendFile, mkdir, readFile, readdir, rename, stat, unlink } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
+import { writeJsonAtomic } from './atomic-json.js'
 
 import { normalizePhraseKey } from '../shared/output-validation.js'
 
@@ -34,6 +35,10 @@ const MAX_PENDING = 200
 const MAX_SUMMARY_LINES = 50000
 /** 汇总时每解析这么多行让出一次事件循环。 */
 const SUMMARY_YIELD_EVERY = 4000
+/** 轮换持续失败时，重复 warning 的最小间隔（首次失败立即记录）。 */
+const ROTATE_FAILURE_LOG_MS = 10 * 60 * 1000
+/** 时区 formatter 的有界缓存：真实时区很少，非法字符串不无限增长。 */
+const MAX_DAY_FORMATTERS = 8
 /** 汇总结果的缓存时间；期间有新记录写入就作废。 */
 const SUMMARY_CACHE_MS = 15000
 
@@ -114,18 +119,33 @@ function rotationTime(name) {
   return Number.isFinite(time) ? time : null
 }
 
+/**
+ * 按实际时区复用 formatter。之前每行都 new Intl.DateTimeFormat，5 万行会同步
+ * 阻塞约 3 秒；复用之后同一批数据的格式化只需几十毫秒。非法时区返回 null，
+ * 由调用方降级为 UTC 日期，且不进入缓存。
+ */
+const DAY_FORMATTERS = new Map()
+
+function dayFormatter(timeZone) {
+  const zone = typeof timeZone === 'string' && timeZone !== '' ? timeZone : 'UTC'
+  const cached = DAY_FORMATTERS.get(zone)
+  if (cached !== undefined) return cached
+  let formatter
+  try {
+    formatter = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' })
+  } catch {
+    return null
+  }
+  if (DAY_FORMATTERS.size >= MAX_DAY_FORMATTERS) DAY_FORMATTERS.clear()
+  DAY_FORMATTERS.set(zone, formatter)
+  return formatter
+}
+
 function dayKey(nowMs, timeZone) {
   const date = new Date(nowMs)
-  try {
-    return new Intl.DateTimeFormat('en-CA', {
-      timeZone: typeof timeZone === 'string' && timeZone !== '' ? timeZone : 'UTC',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(date)
-  } catch {
-    return date.toISOString().slice(0, 10)
-  }
+  const formatter = dayFormatter(timeZone)
+  if (formatter === null) return date.toISOString().slice(0, 10)
+  return formatter.format(date)
 }
 
 
@@ -146,6 +166,19 @@ function newResultsStore() {
     queue: Promise.resolve(),
     lastCleanup: 0,
     initialized: false,
+    /** 轮换故障恢复后清除；实际丢失的记录时段另由 gaps 保留。 */
+    rotateFailed: false,
+    rotateFailures: 0,
+    lastRotateFailureLog: 0,
+    nextRotateAt: 0,
+    pausedSince: null,
+    gaps: [],
+    recordingStatePromise: null,
+    recordingStateError: false,
+    recordingStatePending: false,
+    /** 空闲过期清理：全进程对同一文件只有一份定时器。 */
+    pruneTimer: undefined,
+    pruneTimerToken: undefined,
   }
 }
 
@@ -200,18 +233,70 @@ export function createResultsLog(options) {
   const maxBytes = Math.max(1024, Number(options.maxBytes) || MAX_BYTES)
   const dir = join(homeDir, 'next-message-predictor')
   const filePath = join(dir, 'events.jsonl')
+  const recordingStatePath = join(dir, 'events-state.json')
   const store = options.shareWithinProcess === true ? sharedResultsStore(filePath) : newResultsStore()
   const pending = store.pending
 
   async function initialize() {
+    if (store.recordingStatePromise == null) {
+      store.recordingStatePromise = (async () => {
+        store.nextRotateAt ??= 0
+        store.pausedSince ??= null
+        store.gaps ??= []
+        try {
+          const state = JSON.parse(await readFile(recordingStatePath, 'utf8'))
+          if (state.schemaVersion !== 1 || !Array.isArray(state.gaps) ||
+              !Number.isFinite(state.nextRotateAt) || typeof state.rotationFailing !== 'boolean' ||
+              (state.pausedSince !== null && !Number.isFinite(state.pausedSince)) ||
+              state.gaps.some(gap => !Array.isArray(gap) || gap.length !== 2 || !gap.every(Number.isFinite) || gap[1] < gap[0])) {
+            throw new Error('invalid recording state')
+          }
+          store.nextRotateAt = state.nextRotateAt
+          store.pausedSince = state.pausedSince
+          store.gaps = state.gaps
+          store.rotateFailed = state.rotationFailing
+        } catch (error) {
+          if (error.code !== 'ENOENT') {
+            // Unknown gap history must not be replaced with a healthy empty state.
+            store.recordingStateError = true
+            logger('[next-message-predictor] results state unreadable; recording paused until repaired')
+          }
+        }
+      })()
+    }
+    await store.recordingStatePromise
     if (store.initialized) return
     try {
       const info = await stat(filePath)
       store.bytes = info.size
-    } catch {
-      store.bytes = 0
+    } catch (error) {
+      store.bytes = error.code === 'ENOENT' ? 0 : Infinity
     }
     store.initialized = true
+  }
+
+  async function saveRecordingState() {
+    store.gaps = store.gaps.filter(gap => gap[1] >= now() - KEEP_DAYS * 86400000)
+    store.summaryCache = null
+    try {
+      await writeJsonAtomic(recordingStatePath, {
+        schemaVersion: 1, nextRotateAt: store.nextRotateAt, rotationFailing: store.rotateFailed,
+        pausedSince: store.pausedSince, gaps: store.gaps,
+      })
+      store.recordingStatePending = false
+      return true
+    } catch {
+      store.recordingStatePending = true
+      store.nextRotateAt = now() + ROTATE_FAILURE_LOG_MS
+      logger('[next-message-predictor] results state write failed; recording paused')
+      return false
+    }
+  }
+
+  async function noteRecordingGap() {
+    if (store.pausedSince !== null) return
+    store.pausedSince = now()
+    await saveRecordingState()
   }
 
   function prunePending() {
@@ -224,6 +309,46 @@ export function createResultsLog(options) {
       if (oldest === undefined) break
       pending.delete(oldest)
     }
+  }
+
+  /**
+   * 空闲时也按保留期释放正文：不能等下一次请求或用户消息才清理。
+   * 定时器属于共享 store（同一文件只有一份），与插件实例生命周期解耦：
+   * 保存设置导致的重载不会重置保留期；插件停用后它仍按到期时间清理一次。
+   * unref 不阻止 Host 退出，到期清理后清除自身引用。这里只释放模块对正文的
+   * 引用，不代表 V8 已完成垃圾回收。
+   */
+  const scheduleTimer = typeof options.schedule === 'function'
+    ? options.schedule
+    : (fn, delay) => {
+        const timer = setTimeout(fn, delay)
+        if (timer !== null && typeof timer === 'object' && typeof timer.unref === 'function') timer.unref()
+        return timer
+      }
+
+  /** 距离最早一条待匹配建议过期还有多少毫秒；没有待匹配建议时返回 null。 */
+  function nextPruneDelay() {
+    let earliest = Infinity
+    for (const entry of pending.values()) {
+      if (typeof entry.at === 'number' && entry.at < earliest) earliest = entry.at
+    }
+    if (earliest === Infinity) return null
+    return Math.max(0, earliest + PENDING_TTL_MS - now())
+  }
+
+  function armIdlePrune() {
+    if (store.pruneTimer !== undefined) return
+    const delay = nextPruneDelay()
+    if (delay === null) return
+    const token = {}
+    store.pruneTimerToken = token
+    store.pruneTimer = scheduleTimer(() => {
+      if (store.pruneTimerToken !== token) return
+      store.pruneTimer = undefined
+      store.pruneTimerToken = undefined
+      prunePending()
+      armIdlePrune()
+    }, delay)
   }
 
   async function cleanupOldFiles() {
@@ -249,16 +374,61 @@ export function createResultsLog(options) {
 
   /** 轮换到 events.<ISO>.jsonl（文件名时间戳只含安全字符）。 */
   async function rotateIfNeeded(lineBytes) {
-    if (store.bytes < 0) await initialize()
-    if (store.bytes === 0) return
-    if (store.bytes + lineBytes <= maxBytes) return
+    await initialize()
+    if (store.recordingStateError) return
+    if (store.recordingStatePending) {
+      if (now() < store.nextRotateAt || !(await saveRecordingState())) return
+    }
+    if (!store.rotateFailed && store.pausedSince === null && store.bytes + lineBytes <= maxBytes) return
+    if (now() < store.nextRotateAt) return
     const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-')
     try {
-      await rename(filePath, join(dir, `events.${stamp}.jsonl`))
+      if (store.bytes > 0) {
+        // The active file can be removed while this process runs (for example
+        // when the user clears the statistics without restarting). Treat that as
+        // an empty active file so the paused recording can resume on this write
+        // instead of retrying a rename that can never succeed.
+        try {
+          await stat(filePath)
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error
+          store.bytes = 0
+        }
+      }
+      if (store.bytes > 0) {
+        const destination = join(dir, `events.${stamp}.jsonl`)
+        // Never overwrite an earlier rotation with the same timestamp.
+        try {
+          await stat(destination)
+          throw Object.assign(new Error('rotation destination already exists'), { code: 'EEXIST' })
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error
+        }
+        await rename(filePath, destination)
+      }
       store.bytes = 0
+      if (store.rotateFailed) {
+        logger(`[next-message-predictor] results rotate recovered after ${store.rotateFailures} failed attempt(s)`)
+        store.rotateFailed = false
+        store.rotateFailures = 0
+      }
+      store.nextRotateAt = 0
+      if (store.pausedSince !== null) {
+        store.gaps.push([store.pausedSince, now()])
+        store.pausedSince = null
+      }
+      await saveRecordingState()
     } catch (error) {
-      // 没轮换成：文件还在原处继续变大，计数不能清零，下一行会再试一次。
-      logger(`[next-message-predictor] results rotate failed: ${error instanceof Error ? error.message : String(error)}`)
+      // D04=B：重试间隔跨重启保留；达到两倍轮换阈值后停止追加统计。
+      store.rotateFailed = true
+      store.rotateFailures += 1
+      const nowMs = now()
+      store.nextRotateAt = nowMs + ROTATE_FAILURE_LOG_MS
+      if (store.lastRotateFailureLog === 0 || nowMs - store.lastRotateFailureLog >= ROTATE_FAILURE_LOG_MS) {
+        store.lastRotateFailureLog = nowMs
+        logger(`[next-message-predictor] results rotate failed (${store.rotateFailures} time(s) since last success): ${error instanceof Error ? error.message : String(error)}`)
+      }
+      await saveRecordingState()
     }
   }
 
@@ -270,13 +440,18 @@ export function createResultsLog(options) {
         const line = `${JSON.stringify({ t: now(), ...record })}\n`
         const lineBytes = Buffer.byteLength(line)
         await rotateIfNeeded(lineBytes)
+        if (store.recordingStateError || store.recordingStatePending || store.bytes + lineBytes > maxBytes * 2 || store.pausedSince !== null) {
+          if (!store.recordingStateError) await noteRecordingGap()
+          return
+        }
         await appendFile(filePath, line, 'utf8')
         store.bytes = Math.max(0, store.bytes) + lineBytes
         store.writeCount += 1
         void cleanupOldFiles()
       })
-      .catch((error) => {
+      .catch(async (error) => {
         logger(`[next-message-predictor] results append failed: ${error instanceof Error ? error.message : String(error)}`)
+        await noteRecordingGap()
       })
     return store.queue
   }
@@ -350,6 +525,8 @@ export function createResultsLog(options) {
         accepted: null,
         matched: false,
       })
+      // 空闲时也要在保留期结束时释放正文。
+      armIdlePrune()
     }
     return appendPromise
   }
@@ -436,6 +613,9 @@ export function createResultsLog(options) {
     const key = normalizePhraseKey(text)
     const localHit = entry.ring.find((candidate) => candidate.source !== 'model' && normalizePhraseKey(candidate.text) === key)
     entry.matched = true
+    // 匹配完成：本记录不再需要候选正文。只保留来源/索引等最小元数据，晚到的去向回报
+    // 仍能判断“采纳的是 model / habit / pinned 的哪一条”。过期与容量淘汰继续兜底。
+    entry.ring = entry.ring.map((candidate) => ({ source: candidate.source }))
     const line = { kind: 'match', g: entry.hash }
     if (score === null) {
       line.nomodel = true
@@ -457,14 +637,17 @@ export function createResultsLog(options) {
    * 读取 events 文件（当前 + 修改时间落在统计窗口内的轮换文件）并解析。
    * 每解析一批就让出一次事件循环：文件接近 5 MB 时一口气解析会让 Host 卡住几秒。
    * @param {number} windowStart - 早于这个时间就不再写入的轮换文件直接跳过。
+   * @returns {Promise<{lines: object[], scannedLines: number, partial: boolean, droppedLines: number, unreadableFiles: number}>}
    */
   async function readAllLines(windowStart) {
     const lines = []
+    let oldest = 0
+    const result = { lines, scannedLines: 0, partial: false, droppedLines: 0, unreadableFiles: 0 }
     let names = []
     try {
       names = await readdir(dir)
     } catch {
-      return lines
+      return result
     }
     const candidates = []
     for (const name of names) {
@@ -484,13 +667,23 @@ export function createResultsLog(options) {
         }
         text = await readFile(path, 'utf8')
       } catch {
+        // 读不到的文件不能当作“没有记录”：汇总结果要标注不完整。
+        result.unreadableFiles += 1
         continue
       }
       let sinceYield = 0
       for (const line of text.split('\n')) {
         if (line === '' || line.length > 4096) continue
+        result.scannedLines += 1
         try {
-          lines.push(JSON.parse(line))
+          const parsed = JSON.parse(line)
+          if (lines.length < MAX_SUMMARY_LINES) lines.push(parsed)
+          else {
+            lines[oldest] = parsed
+            oldest = (oldest + 1) % MAX_SUMMARY_LINES
+            result.droppedLines += 1
+            result.partial = true
+          }
         } catch {
           /* 损坏行忽略 */
         }
@@ -501,8 +694,9 @@ export function createResultsLog(options) {
         }
       }
     }
-    // 超过上限时丢掉最早的，不是最新的。
-    return lines.length > MAX_SUMMARY_LINES ? lines.slice(lines.length - MAX_SUMMARY_LINES) : lines
+    // 超过上限时丢掉最早的，不是最新的；被丢掉的行数要如实报告。
+    if (oldest > 0) result.lines = lines.slice(oldest).concat(lines.slice(0, oldest))
+    return result
   }
 
   /**
@@ -510,6 +704,8 @@ export function createResultsLog(options) {
    * P50/P95 延迟、日 token。只依赖哈希与分数，不含正文。
    */
   async function summary(days = 7) {
+    await store.queue
+    await initialize()
     const windowDays = Math.max(1, Math.min(30, Number(days) || 7))
     // 设置页每次打开和点“刷新”都会要一次汇总；几秒内重复请求直接用上一次的结果。
     const cache = store.summaryCache
@@ -523,7 +719,15 @@ export function createResultsLog(options) {
 
   async function computeSummary(days) {
     const windowStart = now() - days * 24 * 60 * 60 * 1000
-    const lines = await readAllLines(windowStart)
+    // Valid offers can cross the boundary by at most their two-hour lifetime.
+    // Look back within that bound to distinguish intentional exclusion from missing data.
+    const read = await readAllLines(windowStart - PENDING_TTL_MS)
+    const lines = read.lines
+    const outsideOffers = new Set()
+    for (const line of lines) {
+      if (line?.kind === 'request' && line.outcome === 'offer' && typeof line.g === 'string' &&
+          Number.isFinite(line.t) && line.t < windowStart) outsideOffers.add(line.g)
+    }
     /** @type {Map<string, object>} */
     const offers = new Map()
     const outcomes = { shown: 0, accepted: 0, dismissed: 0, overwritten: 0, expired: 0, closed: 0 }
@@ -545,7 +749,10 @@ export function createResultsLog(options) {
     let unavailable = 0
     let stale = 0
     let cancelled = 0
-    for (const line of lines) {
+    for (let index = 0; index < lines.length; index += 1) {
+      // 聚合阶段同样分批让出事件循环：5 万行的格式化/统计不能在 Host 主线程一口气跑完。
+      if (index > 0 && index % SUMMARY_YIELD_EVERY === 0) await new Promise((resolve) => setImmediate(resolve))
+      const line = lines[index]
       if (line === null || typeof line !== 'object' || typeof line.t !== 'number' || line.t < windowStart) continue
       if (line.kind === 'request') {
         requests += 1
@@ -567,6 +774,7 @@ export function createResultsLog(options) {
         dayEntry.reasoning += Number(line.reasoning) || 0
         dayTokens.set(day, dayEntry)
         if (line.outcome === 'offer') {
+          if (outsideOffers.has(line.g)) continue
           // The same suggestion handed to a second waiter or served from the cache is one offer, not two.
           if (typeof line.g === 'string' && offers.has(line.g)) continue
           offerRequests += 1
@@ -619,6 +827,14 @@ export function createResultsLog(options) {
         }
       }
     }
+    // D02=A：已确认在窗口外生成的建议正常排除；无法找到生成记录的事件仍标为不完整。
+    const orphanHashes = new Set()
+    for (const line of lines) {
+      if (line === null || typeof line !== 'object' || typeof line.t !== 'number' || line.t < windowStart) continue
+      if (line.kind !== 'level' && line.kind !== 'outcome' && line.kind !== 'match') continue
+      if (typeof line.g !== 'string' || offers.has(line.g) || outsideOffers.has(line.g)) continue
+      orphanHashes.add(line.g)
+    }
     const sortedLatencies = [...latencies].sort((a, b) => a - b)
     const percentile = (p) => {
       if (sortedLatencies.length === 0) return null
@@ -629,10 +845,23 @@ export function createResultsLog(options) {
     const acceptedWithMatch = [...offers.values()].filter((entry) => entry.acceptedSource === 'model' && entry.scored)
     const acceptedUnaltered = acceptedWithMatch.filter((entry) => entry.exact === true).length
     const matchedPrefixes = acceptedWithMatch.map((entry) => entry.prefix).filter((value) => typeof value === 'number')
+    const recordingPaused = store.pausedSince !== null || store.recordingStateError === true || store.recordingStatePending === true
+    const recordingGaps = recordingPaused || store.gaps.some(gap => gap[1] >= windowStart)
     return {
       windowDays: days,
       generatedAt: now(),
       file: '<DSH_HOME>/next-message-predictor/events.jsonl',
+      // 不完整状态：截断、读取/轮换失败、未知关联，以及窗口内的记录缺口。
+      partial: read.partial,
+      scannedLines: read.scannedLines,
+      droppedLines: read.droppedLines,
+      unreadableFiles: read.unreadableFiles,
+      orphanEvents: orphanHashes.size,
+      rotationFailing: store.rotateFailed === true,
+      recordingPaused,
+      recordingGaps,
+      recordingStateError: store.recordingStateError === true || store.recordingStatePending === true,
+      incomplete: read.partial || read.unreadableFiles > 0 || orphanHashes.size > 0 || store.rotateFailed === true || recordingGaps,
       requests,
       offers: offerRequests,
       localFallbacks,
@@ -665,6 +894,9 @@ export function createResultsLog(options) {
     }
   }
 
+  // 共享 store 里可能已有待匹配建议（插件重载）：构造时重新武装空闲清理。
+  armIdlePrune()
+
   return {
     recordRequest,
     markShown,
@@ -673,6 +905,5 @@ export function createResultsLog(options) {
     summary,
     filePath,
     flush: () => store.queue,
-    _pending: pending,
   }
 }

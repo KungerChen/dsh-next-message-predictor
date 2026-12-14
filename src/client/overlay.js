@@ -89,18 +89,36 @@ export function nmpAdoptSuggestion({ runtime, painted, card, actions, send = fal
   return true
 }
 
+/**
+ * A send gesture that did not submit: fill the draft when the suggestion is still
+ * adoptable, otherwise leave the offer as it is, and always say it was not sent.
+ * Never submits; a rejected or unconfirmed send must not reach the host submit
+ * path. Returns whether the draft was filled.
+ */
+export function nmpFallbackToDraft({ runtime, painted, card, input, actions, reason }) {
+  const inserted = nmpReadAdoption(runtime, painted, card, input) !== null &&
+    nmpAdoptSuggestion({ runtime, painted, card, actions, send: false })
+  runtime.noteSendFeedback(painted.sessionId, inserted ? 'send-draft-only' : reason)
+  return inserted
+}
+
 /** Wait for one Host grant without allowing a stale gesture to reach the editor. */
 export async function nmpClaimAndAdopt({ runtime, painted, card, input, actions, signal, isCurrent }) {
   const started = performance.now()
   const reason = await runtime.claimSend(painted, signal)
   if (signal.aborted || !isCurrent() || performance.now() - started >= SEND_CLAIM_TIMEOUT_MS ||
     input !== findInput(card) || nmpReadAdoption(runtime, painted, card, input) === null) return
-  if (reason === '' || reason === 'send-unavailable') {
-    const inserted = nmpAdoptSuggestion({ runtime, painted, card, actions, send: reason === '' })
-    if (inserted && reason !== '') runtime.noteSendFeedback(painted.sessionId, 'send-draft-only')
-  } else {
-    runtime.noteSendFeedback(painted.sessionId, reason)
+  if (reason === '') {
+    // The Host already consumed this turn's grant: insert and submit exactly once;
+    // if the insertion is refused, say so instead of failing silently.
+    if (!nmpAdoptSuggestion({ runtime, painted, card, actions, send: true })) {
+      runtime.noteSendFeedback(painted.sessionId, 'send-interrupted')
+    }
+    return
   }
+  // Denied, timed out or unable to send: Tab no longer does nothing. The key was
+  // already claimed for the gesture, so fill the draft (never submit) and report.
+  nmpFallbackToDraft({ runtime, painted, card, input, actions, reason })
 }
 
 /** Subscribe to a tiny store with the current snapshot. */
@@ -319,7 +337,12 @@ export function createOverlayComponent(react, runtime, t) {
       return () => clearTimeout(timer)
     }, [notice.kind, notice.at])
     useEffect(() => {
-      if (notice.kind !== '' && (draft !== '' || notice.sessionId !== sessionId)) runtime.clearNotice()
+      // A send note stays readable after its own draft fill (typing would otherwise
+      // clear it the moment it appears); it still clears on a session switch or
+      // after the 3.5 s timer above.
+      if (notice.kind === 'send-feedback') {
+        if (notice.sessionId !== sessionId) runtime.clearNotice()
+      } else if (notice.kind !== '' && (draft !== '' || notice.sessionId !== sessionId)) runtime.clearNotice()
     }, [notice.kind, draft, sessionId])
 
     // Always-there "predict" button at the right edge of the empty input: the
@@ -484,7 +507,9 @@ export function createOverlayComponent(react, runtime, t) {
       document.addEventListener('selectionchange', abort)
       window.addEventListener('blur', abort)
       const timer = setTimeout(() => {
-        if (isCurrent()) runtime.noteSendFeedback(painted.sessionId, 'send-interrupted')
+        // A claim that never answered must not swallow Tab either: fill the draft
+        // when it is still adoptable, and report that nothing was sent.
+        if (isCurrent()) nmpFallbackToDraft({ runtime, painted, card, input, actions, reason: 'send-interrupted' })
         abort()
       }, SEND_CLAIM_TIMEOUT_MS)
       const cleanup = () => {

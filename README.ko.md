@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/%EB%B2%84%EC%A0%84-0.7.0-4d6bfe" alt="버전 0.7.0">
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.3.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.3.0">
+  <img src="https://img.shields.io/badge/%EB%B2%84%EC%A0%84-0.8.0-4d6bfe" alt="버전 0.8.0">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.4.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.4.0">
   <img src="https://img.shields.io/badge/%EC%96%B8%EC%96%B4-9-8250df" alt="언어 9">
   <img src="https://img.shields.io/badge/%EC%99%B8%EB%B6%80%20%EC%9D%98%EC%A1%B4%EC%84%B1-0-2ea44f" alt="외부 의존성 0">
   <a href="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml"><img src="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -39,7 +39,7 @@
 
 ## 빠른 시작
 
-DeepSeek Harness `>=0.2.2-rc.1 <0.3.0`에 설치할 수 있습니다. GitHub에서 설치하면 빌드 단계 없이 사용할 수 있습니다.
+DeepSeek Harness `>=0.2.2-rc.1 <0.4.0`에 설치할 수 있습니다. GitHub에서 설치하면 빌드 단계 없이 사용할 수 있습니다.
 
 ```powershell
 dsh plugin --profile desktop add github:KungerChen/dsh-next-message-predictor
@@ -207,7 +207,7 @@ dsh plugin --profile desktop remove dsh-next-message-predictor
 
 ## 문서
 
-0.7.0의 호환성과 검증 범위는 [릴리스와 설정](docs/RELEASE.md#release-validation-070)을 참조하세요. 자세한 문서는 중국어로 작성되어 있습니다.
+0.8.0의 호환성과 검증 범위는 [릴리스와 설정](docs/RELEASE.md#release-validation-080)을 참조하세요. 자세한 문서는 중국어로 작성되어 있습니다.
 
 | 문서 | 내용 |
 |---|---|

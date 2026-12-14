@@ -1,6 +1,6 @@
 {
   "name": "dsh-next-message-predictor",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "description": "Next-message suggestions in the DeepSeek Harness composer: Tab fills the draft by default, with an opt-in send shortcut. Esc hides the suggestion.",
   "repository": {
@@ -52,7 +52,7 @@
     }
   },
   "engines": {
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "dsh": ">=0.2.2-rc.1 <0.4.0"
   },
   "scripts": {
     "build": "node scripts/build-client.mjs",

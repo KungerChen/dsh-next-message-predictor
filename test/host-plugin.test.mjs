@@ -162,6 +162,23 @@ test('apply registers the plugin route and handles predict', async () => {
   assert.equal(body.result.text, '固定测试建议')
 })
 
+test('the optional agent registry capability is resolved when status is read', async () => {
+  // DSH 0.3.0 may start its `agents` service after this plugin's apply().
+  const services = {}
+  const { ctx, routes, effects } = fakeContext({ services })
+  apply(ctx, { enabled: true })
+  try {
+    const route = routes.get(ROUTE)
+    const before = await readJson(await route.fetch(jsonRequest({ schemaVersion: 1, operation: 'status' })))
+    assert.equal(before.value.capabilities.agentRegistry, false)
+    services.agents = { get() { return undefined } }
+    const after = await readJson(await route.fetch(jsonRequest({ schemaVersion: 1, operation: 'status' })))
+    assert.equal(after.value.capabilities.agentRegistry, true)
+  } finally {
+    for (const effect of effects.splice(0).reverse()) effect()
+  }
+})
+
 test('manual prediction of an imported reply uses the next session model or the DSH default', async (t) => {
   const defaultModel = { provider: 'default-provider', model: 'default-model' }
   const sessionModel = { provider: 'session-provider', model: 'session-model' }

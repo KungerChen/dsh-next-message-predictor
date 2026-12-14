@@ -80,7 +80,7 @@ q1: ¿Por qué no aparece una sugerencia?
 a1: Consulta el estado en los ajustes. Una conversación en pausa, una ventana inactiva, un borrador con texto, un menú abierto o un IME en composición pueden impedir que aparezca una sugerencia. El modelo también puede devolver un resultado inutilizable. Si se cumplen las condiciones, prueba la predicción manual con el cuadro vacío y enfocado.
 q2: ¿Cuándo se cobra una solicitud?
 a2: El coste depende del proveedor que recibe la solicitud y de los tokens que usa. Cambiar entre opciones disponibles y generar una alternativa local no añade solicitudes al modelo. Con el modo de ahorro, puedes pedir predicciones cuando las necesites.
-docs_note: Consulta [Publicación y configuración](docs/RELEASE.md#release-validation-070) para ver la compatibilidad y las pruebas de 0.7.0. La documentación detallada está escrita en chino.
+docs_note: Consulta [Publicación y configuración](docs/RELEASE.md#release-validation-080) para ver la compatibilidad y las pruebas de 0.8.0. La documentación detallada está escrita en chino.
 d_th1: Documento
 d_th2: Contenido
 d1: Guía de uso

@@ -92,6 +92,11 @@ test('mixed and legacy builds hold prediction and one-click send without falsely
   assert.equal(runtime.configStore.getSnapshot().localBuild.state, 'unknown')
   assert.equal(await runtime.applyLocalUpdate(target), false)
   assert.equal(f.calls.some((call) => call.operation === 'update.apply'), false)
+  f.setBuild({ runningId: target, installedId: null, state: 'unknown', canApply: false, reason: 'manifest-missing' })
+  await runtime.loadStatus()
+  assert.equal(runtime.configStore.getSnapshot().localBuild.state, 'unknown')
+  assert.equal(runtime.configStore.getSnapshot().localBuild.reason, 'manifest-missing',
+    'the Host diagnostic reason reaches the Settings page')
 })
 
 test('pending verification is bounded and does not replay the mutation', async (t) => {

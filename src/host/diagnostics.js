@@ -39,6 +39,8 @@ function emptyCounters() {
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
     unknownUsage: 0,
+    /** 最终请求（含多候选提示词与手动说明）估算超过 targetInputTokens 的次数。 */
+    finalOverBudget: 0,
   }
 }
 

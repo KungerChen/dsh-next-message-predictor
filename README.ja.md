@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/%E3%83%90%E3%83%BC%E3%82%B8%E3%83%A7%E3%83%B3-0.7.0-4d6bfe" alt="バージョン 0.7.0">
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.3.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.3.0">
+  <img src="https://img.shields.io/badge/%E3%83%90%E3%83%BC%E3%82%B8%E3%83%A7%E3%83%B3-0.8.0-4d6bfe" alt="バージョン 0.8.0">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.4.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.4.0">
   <img src="https://img.shields.io/badge/%E8%A8%80%E8%AA%9E-9-8250df" alt="言語 9">
   <img src="https://img.shields.io/badge/%E5%A4%96%E9%83%A8%E4%BE%9D%E5%AD%98-0-2ea44f" alt="外部依存 0">
   <a href="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml"><img src="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -39,7 +39,7 @@
 
 ## はじめに
 
-インストール対象は DeepSeek Harness `>=0.2.2-rc.1 <0.3.0` です。GitHub からインストールすればビルドは不要です。
+インストール対象は DeepSeek Harness `>=0.2.2-rc.1 <0.4.0` です。GitHub からインストールすればビルドは不要です。
 
 ```powershell
 dsh plugin --profile desktop add github:KungerChen/dsh-next-message-predictor
@@ -207,7 +207,7 @@ dsh plugin --profile desktop remove dsh-next-message-predictor
 
 ## ドキュメント
 
-0.7.0 の互換性と検証範囲は [リリースと設定](docs/RELEASE.md#release-validation-070) を参照してください。詳細なドキュメントは中国語で書かれています。
+0.8.0 の互換性と検証範囲は [リリースと設定](docs/RELEASE.md#release-validation-080) を参照してください。詳細なドキュメントは中国語で書かれています。
 
 | ドキュメント | 内容 |
 |---|---|

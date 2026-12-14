@@ -355,3 +355,125 @@ test('findHabitPhrases returns short messages the user sent at least twice', asy
   assert.deepEqual(findHabitPhrases(['token: abcd1234efgh', 'token: abcd1234efgh']), [])
   assert.deepEqual(findHabitPhrases(null), [])
 })
+
+test('redaction covers PGP armor, PuTTY private keys and bare slash-containing secrets', () => {
+  const cases = [
+    ['-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF+abcdef\n-----END PGP PRIVATE KEY BLOCK-----', ['lQOYBF+abcdef']],
+    ['-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF+abcdef', ['lQOYBF+abcdef']],
+    ['PuTTY-User-Key-File-2: ssh-rsa\nPublic-Lines: 1\nAAAA\nPrivate-Lines: 2\nBBBB\nCCCC\nPrivate-MAC: deadbeef', ['BBBB', 'deadbeef']],
+    ['wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', ['wJalrXUtnFEMI', 'K7MDENG']],
+    ['把 wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY 存好', ['wJalrXUtnFEMI']],
+    ['Authorization: Bearer abcdefghij', ['abcdefghij']],
+  ]
+  for (const [sample, secrets] of cases) {
+    const result = redactSecrets(sample)
+    for (const secret of secrets) {
+      assert.equal(result.text.includes(secret), false, secret + ' still readable in ' + JSON.stringify(result.text))
+    }
+  }
+})
+
+test('redaction keeps identifiers, long URLs, paths and authentication prose', () => {
+  for (const sample of [
+    'const getUserProfileByOrganizationIdForTenant12345 = load()',
+    'const parseHTTPResponseForRequestRetryPolicy2 = build()',
+    'const base64EncodeWithSha256HashForUserProfileDataStore = codec()',
+    'const getUser2ProfileByOrganizationIdForTenant12345 = load()',
+    'https://cdn.example.com/A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0.png',
+    'repo/A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0/file',
+    'The request needs Bearer authentication before it is accepted.',
+    'the secret is to keep it simple',
+  ]) {
+    const result = redactSecrets(sample)
+    assert.equal(result.text, sample, sample)
+    assert.equal(result.redactions, 0, sample)
+  }
+})
+
+test('random-looking base64-like keys are still redacted after the identifier exception', () => {
+  // 0.8.0 候选曾因标识符豁免过宽而放行约 8–14% 的随机 40 位字母数字串。
+  assert.equal(redactSecrets('gigei4ugSqAoiIiSuQaIGiyyIImi6mSs2qY20siq').text, '[REDACTED_SECRET]')
+  assert.equal(redactSecrets('wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY').text.includes('wJalrXUtnFEMI'), false)
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+  let state = 1234567
+  const next = () => ((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 4294967296)
+  let leaked = 0
+  const samples = 2000
+  for (let index = 0; index < samples; index += 1) {
+    const length = index % 2 === 0 ? 40 : 48
+    let text = ''
+    for (let char = 0; char < length; char += 1) text += alphabet[Math.floor(next() * alphabet.length)]
+    if (redactSecrets(text).text === text) leaked += 1
+  }
+  assert.ok(leaked / samples < 0.01, `random key leak rate ${leaked}/${samples} must stay below 1%`)
+})
+
+test('redaction covers grouped phone numbers and WSL home paths', () => {
+  for (const sample of ['手机 138 1234 5678 打给我', '手机 138-1234-5678 打给我']) {
+    assert.equal(redactSecrets(sample).text.includes('138'), false, sample)
+  }
+  const backslash = String.fromCharCode(92)
+  const wsl = '配置在 ' + backslash + backslash + 'wsl$' + backslash + 'Ubuntu' + backslash + 'home' + backslash + 'bob' + backslash + '.ssh'
+  assert.equal(redactSecrets(wsl).text.includes('bob'), false)
+  const share = '配置在 ' + backslash + backslash + 'server' + backslash + 'share' + backslash + 'home' + backslash + 'bob'
+  assert.equal(redactSecrets(share).text, share)
+})
+
+test('trimMessages never exceeds the configured message count', () => {
+  const messages = []
+  for (let index = 0; index < 20; index += 1) {
+    messages.push({ role: 'user', text: '用户' + index + '-' + '甲'.repeat(500) })
+    messages.push({ role: 'assistant', text: '助手' + index + '-' + '乙'.repeat(500) })
+  }
+  for (const maxMessages of [1, 2, 3, 4, 12, 40]) {
+    const result = trimMessages(messages, { maxMessages, maxCodePoints: 6000, targetInputTokens: 2000 })
+    assert.ok(result.messages.length <= maxMessages, maxMessages + ': ' + result.messages.length)
+    assert.equal(result.messages.at(-1).role, 'assistant')
+    if (maxMessages >= 2) {
+      assert.ok(
+        result.messages.some((message) => message.role === 'user' && message.text.startsWith('用户19-')),
+        maxMessages + ': the recent user message must stay',
+      )
+    }
+  }
+})
+
+test('read() forwards the real hard-cap and over-budget flags', async () => {
+  const snapshot = {
+    capturedThroughSeq: 6,
+    events: [userEvent(2, '用'.repeat(5000)), assistantEvent(5, '助'.repeat(5000)), endEvent(6)],
+  }
+  const tight = await readerWithSurface(snapshot).read(
+    anchor(5, 6),
+    { ...config, contextMessages: 2, maxContextCodePoints: 200, targetInputTokens: 100 },
+    null,
+  )
+  assert.equal(tight.ok, true)
+  assert.equal(tight.truncated, true)
+  assert.equal(tight.hardCapped, true)
+  assert.equal(tight.overBudget, true)
+  const normal = await readerWithSurface({
+    capturedThroughSeq: 6,
+    events: [userEvent(2, '简短问题'), assistantEvent(5, '简短回答'), endEvent(6)],
+  }).read(anchor(5, 6), { ...config, targetInputTokens: 2000 }, null)
+  assert.equal(normal.ok, true)
+  assert.equal(normal.hardCapped, false)
+  assert.equal(normal.overBudget, false)
+})
+
+test('read() redacts before trimming and the original secret never reaches the input', async () => {
+  const snapshot = {
+    capturedThroughSeq: 6,
+    events: [userEvent(2, '我的手机号 13812345678，密码：Hunter2hunter2'), assistantEvent(5, '收到'), endEvent(6)],
+  }
+  const result = await readerWithSurface(snapshot).read(anchor(5, 6), { ...config, redactSecrets: true }, null)
+  assert.equal(result.ok, true)
+  assert.equal(result.redactions >= 1, true)
+  assert.equal(result.input.includes('13812345678'), false)
+  assert.equal(result.input.includes('Hunter2hunter2'), false)
+  assert.ok(result.input.includes('[REDACTED_PHONE]'))
+  // 显式关闭遮蔽时保持原样（设置页已有二次确认与红色提示）。
+  const off = await readerWithSurface(snapshot).read(anchor(5, 6), { ...config, redactSecrets: false }, null)
+  assert.equal(off.ok, true)
+  assert.ok(off.input.includes('13812345678'))
+})

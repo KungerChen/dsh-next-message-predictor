@@ -5,11 +5,11 @@
 | 字段 | 值 |
 |---|---|
 | 包名 | `dsh-next-message-predictor` |
-| 版本 | `0.7.0`，2026-11-16 已发布。[GitHub Release](https://github.com/KungerChen/dsh-next-message-predictor/releases/tag/v0.7.0) · [变更日志](../CHANGELOG.md) |
-| 目标 DSH | `>=0.2.2-rc.1 <0.3.0`（实测范围见 [兼容性](COMPATIBILITY.md)） |
+| 版本 | `0.8.0`。变更见 [CHANGELOG.md](../CHANGELOG.md)。上一版 `0.7.0` 已于 2026-11-16 发布。[GitHub Release](https://github.com/KungerChen/dsh-next-message-predictor/releases/tag/v0.7.0) |
+| 目标 DSH | `>=0.2.2-rc.1 <0.4.0`（实测范围见 [兼容性](COMPATIBILITY.md)；已在 `0.2.2-rc.3` 与 `0.3.0-rc.2` 上验证） |
 | 提示词版本 | `nmp-p2-v3`（结果缓存键的一部分） |
 | 构建 | `scripts/build-client.mjs` 生成 `lib/client.js`、`lib/build-manifest.json` 和 `src/shared/build-id.js`。Host 入口为 `lib/index.js`。 |
-| 0.7.0 分发文件 | `lib/index.js`、`lib/client.js`、`lib/build-manifest.json`、`scripts/build-client.mjs`、`src/`、`cordis.patch.yml`、`locale/*.json`、`icon.svg`、`README.md`、`README.<语言>.md`、`CHANGELOG.md`、`LICENSE`、`NOTICE`（`package.json` 的 `files`；不含 `test/`、`tools/`、`eval/`、`docs/`） |
+| 0.8.0 分发文件 | `lib/index.js`、`lib/client.js`、`lib/build-manifest.json`、`scripts/build-client.mjs`、`src/`、`cordis.patch.yml`、`locale/*.json`、`icon.svg`、`README.md`、`README.<语言>.md`、`CHANGELOG.md`、`LICENSE`、`NOTICE`（`package.json` 的 `files`；不含 `test/`、`tools/`、`eval/`、`docs/`） |
 | 分发方式 | GitHub 或本地目录安装（`package.json` 标记 `private`） |
 
 ## 发版步骤
@@ -19,6 +19,29 @@
 3. `npm run check`（构建 + 测试 + 语法检查）。构建会拒绝不一致的版本号。
 4. 在隔离 profile 上跑端到端矩阵（[DEVELOPMENT.md](DEVELOPMENT.md#端到端验证隔离-profile)）。
 5. 提交、打标签 `v<版本>`、推送。
+
+<a id="release-validation-080"></a>
+
+## 0.8.0 的验证
+
+| 验证层次 | 结果 |
+|---|---|
+| 独立复审（Lead，历史阶段） | 不复用修改者测试，单独写 48 项行为断言：脱敏命中/不误杀 21/21、旧配置回退默认、消息条数硬上限、`hardCapped/overBudget` 透传、统计 60000 行 205 ms 与不完整标记、账本写盘失败重试不重复计费、损坏备份。全部通过。见 [Lead 复审](../../audit/070/05-lead-fix-review.md)（仓库同级本地审计材料，不随分发）。 |
+| F080 续修（交接复核项） | F080-01 路径检查与 `.gitignore` 回退扫描（3/3）、F080-02 最终请求硬上限（用户决定 D01=B2：自动弃权、手动回退本机短语；实际发送 system/input 与诊断 10/10、行为矩阵 5/5）、F080-03 账本结构损坏（结构/版本/丢弃/备份一致，11/11 + 设置页可见）、F080-04 空闲保留期（2 小时无操作后释放，19/19）、F080-05 回退演练（临时副本逐文件恢复 7/7）。见 [续修记录](maintenance/20261117-080-followup-fixes.md#20261117-080-followup-fixes)。 |
+| 本地正式检查 | D02=A、D03=B、D04=B 经用户批准并实施后，最终完整 `npm run check` **428/428 通过、0 失败/跳过，退出 0**；build、README 一致性与两项语法检查通过。此前 418/419 项结果按阶段保留。见 [策略实施与验证](maintenance/20261117-080-policies.md#20261117-080-policies)。 |
+| 真实隔离 Host | DSH `0.2.2-rc.3`、独立目录及插件副本，本轮 **18/18**：最终 build 装载、暂停与持久标记、窗外建议排除、缺口状态、未确认重建拒绝、失败保持暂停、确认重建恢复及原件备份；模型/发送调用均为 0。前轮 Host/HMR 14/14 为历史证据；本轮没有验证 GUI 或客户端 HMR。 |
+| 界面自动化 | 构建产物夹具覆盖恢复确认/取消/失败/成功，以及零请求的暂停和缺口提示；不能代替真实 DSH 目视验证。 |
+| 11 月 18 日设置页优化 | 恢复反馈位于统计卡内，最终按钮明确为“确认重建”。当日完整检查 428/428；隔离 Host 的 Paused 与 RebuildFails 场景加载同一构建，client SHA-256 `70f06851…`、buildId `08bf2722…`。上列 Host 18/18 和前轮五场景预检对应 `5fa597eb…`。[本轮证据与回退](maintenance/20261118-080-ledger-feedback.md#20261118-085604-ledger-feedback) |
+| 12 月 14 日 Tab 发送失败路径 | 修前探针 3 通过 / 4 失败（授权被拒或超时不填草稿、授权后插入失败静默）。修复后探针 7/7，完整 `npm run check` **430/430 通过、退出 0**；buildId `763f3124…`、client SHA-256 `6a3fe642…`。真实界面 Tab 交互与用户验收未完成。[本轮证据与回退](maintenance/20261214-tab-send-fallback.md#20261214-tab-send-fallback) |
+| 12 月 14 日独立复审核对 | 修前探针 7 项失败 + 构建原因 2 项失败：随机密钥漏遮 11.88%、删除活动日志后 D04 永久暂停、预留回滚误报待写、构建失败原因被客户端丢弃。修复后探针全过（漏遮 0.24%），完整 `npm run check` **434/434 通过、退出 0**；buildId `7fc5365e…`、client SHA-256 `b1a50dec…`。真实界面与用户验收未完成。[本轮证据与回退](maintenance/20261214-review-followups.md#20261214-review-followups) |
+| DSH 0.3.0-rc.2 兼容性 | 2026-12-14：`latest`/`next` 与已安装 Desktop 均为 `0.3.0-rc.2`。隔离 Web（无 BOM 的 profile 补丁、独立数据目录、mock LLM）：Host 核对 **15/15**，`tools/p1-e2e.mjs` **13/13**，`tools/p2-e2e.mjs` **9/9**；浏览器装载断言中插件模块、全局对象、RPC 与 `[data-nmp-anchor]` 通过，旧 P0 hello 标记不适用，无页面错误。真实桌面只读：Loader `active`、五个槽位 `active`。`engines.dsh` 放宽为 `<0.4.0`，`agents` 能力改为按需解析。无真实模型调用、无发送。见 [兼容性记录](maintenance/20261214-dsh-030-compat.md#20261214-dsh-030-compat)。 |
+| 未验证 / 待验收 | 早期 Browser 重试仍被管理员策略检查拒绝，隔离 G01～G08 人工步骤尚无人工通过回执；真实 DSH Desktop 0.3.0-rc.2 窗口中的鼠标/键盘交互、Linux 当前候选、物理掉电、母语校对、真实模型服务商未验证。D01=B2、D02=A、D03=B、D04=B 已落定并随 0.8.0 发布。 |
+
+发布状态：0.8.0 已按用户 2026-12-14 的授权提交、打标签 `v0.8.0`、推送并发布。发布后回填的 GitHub CI 结果与发布链接见下方“0.8.0 的发布记录”。回退按各轮基线与净差异处理，本轮见 [策略回退与交接](maintenance/20261117-080-policies.md#rollback)。旧代码不识别新增暂停/缺口文件，回退代码不能视为继续保持新保护；首轮 Host 修复补丁不覆盖整个 0.8.0 工作树，不能用于全阶段回退。
+
+### 0.8.0 的发布记录
+
+待发布后回填（GitHub Release、发布提交与 CI 结果）。
 
 <a id="release-validation-070"></a>
 

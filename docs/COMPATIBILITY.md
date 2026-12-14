@@ -2,15 +2,17 @@
 
 ## 版本与实测范围
 
-`package.json` 的安装范围为 `>=0.2.2-rc.1 <0.3.0`。`0.2.2-rc.1` 是 P0 宿主契约基线，`0.2.2-rc.3` 的回归在 Windows 安装包的隔离 Web profile 上执行。具体版本、场景和结果见 [发布与启用](RELEASE.md)。
+`package.json` 的安装范围为 `>=0.2.2-rc.1 <0.4.0`。`0.2.2-rc.1` 是 P0 宿主契约基线，`0.2.2-rc.3` 的回归在 Windows 安装包的隔离 Web profile 上执行；2026-12-14 在隔离 Web profile 上以 `0.3.0-rc.2` 复核了 Host 接口、P1 交互矩阵与 P2 模型链路矩阵。具体版本、场景和结果见 [发布与启用](RELEASE.md)。
 
 0.6.0 在隔离的 Windows DSH 桌面版 `0.2.2-rc.3` 上验证了预测显示、采纳、撤销与重做及中英文原生窄窗口布局。页面 150% 缩放通过 Electron 的页面缩放接口验证。用户在该桌面版手测了 Windows 中文输入法及 `Tab`、`Ctrl+Z`、`Ctrl+Shift+Z`，结果均符合预期。其他输入法、DSH 桌面版本、系统 DPI 档位和原生多窗口仍待覆盖。各层级的场景和结果见 [验证报告](VALIDATION-DISPLAY-SESSION.md)。
 
 截至 2026-11-14，npm 的 `latest` 指向 `0.2.2-rc.1`，`next` 指向 `0.2.2-rc.3`。用 npm 验证特定版本可以固定 `@deepseek-ai/dsh@0.2.2-rc.3`。见 [npm 发布标签](https://registry.npmjs.org/-/package/@deepseek-ai%2Fdsh/dist-tags)。
 
+2026-12-14 查询 npm：`latest` 与 `next` 均为 `0.3.0-rc.2`，本机 DSH Desktop 也是 `0.3.0-rc.2`。0.3.0-rc.2 上核对过插件使用的 Host 接口（`connection.fetch.register`、`configEditor.edit`、`sessionQuery.readSurface/readSession/observeSession`、`sessionController.state`、`llm.prepareCall/stream`、`session/event`、`hmr.reconcileProfile` 等）与 Client 接口（五个槽位、`useChat`/`useSession`/`useInput`/`useSessionStatus`/`inputActions`、`layout`、`locale`、`data-composer-*` 标记），结构保持兼容；`agents` 能力改为按需解析以适配 0.3.0 的启动顺序。隔离验证与未覆盖范围见 [DSH 0.3.0-rc.2 兼容性记录](maintenance/20261214-dsh-030-compat.md#20261214-dsh-030-compat)。
+
 rc.3 导入的助手回复使用 `deepseek-chat-export` 标记来源。插件在「跟随会话模型」模式下用 DSH 的会话模型投影解析实际路由。尚无会话选择时使用 DSH 默认模型。打开导入历史不会触发自动预测。见 [DSH 导入实现](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.3/packages/experimental/deepseek-chat-import/src/conversation.ts#L426-L428)。
 
-0.7.0 的焦点显示、Tab 一键发送和本地更新已经用户桌面验收。隔离 DSH Web 的具体宿主版本、检查结果及未覆盖范围见 [0.7.0 的验证](RELEASE.md#release-validation-070)。
+0.7.0 的焦点显示、Tab 一键发送和本地更新已经用户桌面验收。0.8.0 在其上修复数据层问题（脱敏残余、上下文限制与最终请求诊断、统计完整性、账本可靠性）与 Tab 发送失败路径，并扩充到 DSH 0.3.0-rc.2；0.8.0 已于 2026-12-14 发布，验证范围见 [0.8.0 的验证](RELEASE.md#release-validation-080)。隔离 DSH Web 的具体宿主版本、检查结果及未覆盖范围见 [0.7.0 的验证](RELEASE.md#release-validation-070)。
 
 ### 首次采纳的撤销
 

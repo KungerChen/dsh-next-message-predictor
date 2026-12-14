@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.7.0-4d6bfe" alt="версия 0.7.0">
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.3.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.3.0">
+  <img src="https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.8.0-4d6bfe" alt="версия 0.8.0">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.4.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.4.0">
   <img src="https://img.shields.io/badge/%D1%8F%D0%B7%D1%8B%D0%BA%D0%B8-9-8250df" alt="языки 9">
   <img src="https://img.shields.io/badge/%D1%81%D1%82%D0%BE%D1%80%D0%BE%D0%BD%D0%BD%D0%B8%D0%B5%20%D0%B7%D0%B0%D0%B2%D0%B8%D1%81%D0%B8%D0%BC%D0%BE%D1%81%D1%82%D0%B8-0-2ea44f" alt="сторонние зависимости 0">
   <a href="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml"><img src="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -39,7 +39,7 @@
 
 ## Быстрый старт
 
-Для установки подходит DeepSeek Harness `>=0.2.2-rc.1 <0.3.0`. Пакет с GitHub уже готов к установке.
+Для установки подходит DeepSeek Harness `>=0.2.2-rc.1 <0.4.0`. Пакет с GitHub уже готов к установке.
 
 ```powershell
 dsh plugin --profile desktop add github:KungerChen/dsh-next-message-predictor
@@ -207,7 +207,7 @@ dsh plugin --profile desktop remove dsh-next-message-predictor
 
 ## Документация
 
-Совместимость и проверки версии 0.7.0 описаны в разделе [Выпуск и настройка](docs/RELEASE.md#release-validation-070). Подробная документация написана на китайском языке.
+Совместимость и проверки версии 0.8.0 описаны в разделе [Выпуск и настройка](docs/RELEASE.md#release-validation-080). Подробная документация написана на китайском языке.
 
 | Документ | Содержание |
 |---|---|

@@ -431,3 +431,15 @@ test('page: a config value of the wrong type from the Host falls back to the def
     runtime.dispose()
   }
 })
+
+test('config ranges: message count and token target match the documented range', () => {
+  for (const value of [1, 0, -1]) assert.equal(checkConfigField('contextMessages', value).ok, false, String(value))
+  assert.equal(checkConfigField('contextMessages', 2).ok, true)
+  assert.equal(checkConfigField('contextMessages', 40).ok, true)
+  for (const value of [100, 500, 999]) assert.equal(checkConfigField('targetInputTokens', value).ok, false, String(value))
+  assert.equal(checkConfigField('targetInputTokens', 1000).ok, true)
+  const normalized = normalizeConfig({ contextMessages: 1, targetInputTokens: 500 })
+  assert.equal(normalized.errors.length, 2)
+  assert.equal(normalized.config.contextMessages, DEFAULT_CONFIG.contextMessages)
+  assert.equal(normalized.config.targetInputTokens, DEFAULT_CONFIG.targetInputTokens)
+})

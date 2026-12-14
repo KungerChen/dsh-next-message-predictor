@@ -43,9 +43,22 @@ const ASSIGNMENT_RE = new RegExp(
 const NOT_A_SECRET_VALUE =
   /^(?:true|false|null|none|nil|undefined|required|optional|string|text|hidden|empty|yes|no|\*+|x{3,}|<[^>]*>?|\[[^\]]*\]?|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env\.\w+|os\.environ.*|env\..*)$/iu
 
+/**
+ * Bearer 后面这些词只是说明文字（“Bearer authentication”），不是令牌本身。
+ * 纯字母令牌仍然要遮；这里只排除完整的英文说明词。
+ */
+const BEARER_PROSE = new Set([
+  'authentication', 'authorization', 'token', 'tokens', 'header', 'headers', 'scheme',
+  'credential', 'credentials', 'auth', 'access', 'prefix', 'format', 'required', 'invalid', 'expired', 'refresh',
+])
+
 const REDACTION_RULES = [
   // PEM 私钥块（RSA / EC / OPENSSH / PKCS#8 …）。没有 END 行时遮到文本末尾。
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gu, '[REDACTED_PRIVATE_KEY]'],
+  [/-----BEGIN (?:[A-Z0-9 ]* )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]* )?PRIVATE KEY-----|$)/gu, '[REDACTED_PRIVATE_KEY]'],
+  // PGP ASCII armor 私钥块（-----BEGIN PGP PRIVATE KEY BLOCK-----）。同样支持缺失 END。
+  [/-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?(?:-----END PGP PRIVATE KEY BLOCK-----|$)/gu, '[REDACTED_PRIVATE_KEY]'],
+  // PuTTY 私钥文件（PuTTY-User-Key-File-2/3）：整块到 Private-MAC，缺失时遮到文本末尾。
+  [/PuTTY-User-Key-File-\d+:[\s\S]*?(?:Private-MAC:[^\r\n]*|$)/gu, '[REDACTED_PRIVATE_KEY]'],
   // 完整 JWT（三段 base64url）；必须排在高熵规则之前，否则只会替换中间一段。
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu, '[REDACTED_TOKEN]'],
   // 各平台的令牌前缀。
@@ -59,7 +72,8 @@ const REDACTION_RULES = [
   [/\bAIza[0-9A-Za-z_-]{30,}\b/gu, '[REDACTED_KEY]'],
   [/\bhf_[A-Za-z0-9]{24,}\b/gu, '[REDACTED_TOKEN]'],
   [/\bnpm_[A-Za-z0-9]{30,}\b/gu, '[REDACTED_TOKEN]'],
-  [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, 'Bearer [REDACTED]'],
+  // Bearer 令牌：纯字母令牌也要遮，但“Bearer authentication”这类说明文字不是令牌。
+  [/\bBearer\s+([A-Za-z0-9._~+/=-]{8,})/giu, (match, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : 'Bearer [REDACTED]')],
   // 名字 = 值。保留名字，只遮值。
   [ASSIGNMENT_RE, (match, name, value) => (NOT_A_SECRET_VALUE.test(value) ? null : `${name}=[REDACTED]`)],
   // token / cookie：值要么 ≥8 位且同时含字母和数字，要么是 ≥16 位的不透明串。
@@ -77,12 +91,16 @@ const REDACTION_RULES = [
   // 这样时间戳、哈希和编号里的数字段不会命中。
   [/(?<![A-Za-z0-9])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![A-Za-z0-9])/gu, '[REDACTED_ID]'],
   [/(?<![A-Za-z0-9.])1[3-9]\d{9}(?![A-Za-z0-9])/gu, '[REDACTED_PHONE]'],
+  // 分段写法：138 1234 5678 / 138-1234-5678（两处分隔符）。无分隔的普通编号不会被命中。
+  [/(?<![A-Za-z0-9])1[3-9]\d[ -]\d{4}[ -]\d{4}(?![A-Za-z0-9])/gu, '[REDACTED_PHONE]'],
   // 主目录路径里的用户名：路径本身对预测有用，用户名没有。
   [
     /\b([A-Za-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+)([^\\/\s:*?"<>|]+)/gu,
     (match, prefix, user) => (isPlaceholderUser(user) ? null : `${prefix}[USER]`),
   ],
   [/((?:^|[\s"'`=(:,，：])\/(?:home|Users)\/)([^/\s"'`]+)/gu, (match, prefix, user) => (isPlaceholderUser(user) ? null : `${prefix}[USER]`)],
+  // WSL 主目录：\\wsl$\Ubuntu\home\<user>、//wsl.localhost/Ubuntu/Users/<user>（示例用占位符）。
+  [/((?:\\\\|\/\/)wsl(?:\$|\.localhost)[\\/]+[^\\/\s]+[\\/]+(?:home|Users)[\\/]+)([^\\/\s:*?"<>|]+)/gu, (match, prefix, user) => (isPlaceholderUser(user) ? null : `${prefix}[USER]`)],
 ]
 
 /** 路径里的这一段已经是占位符或公共目录，不需要遮。 */
@@ -129,6 +147,54 @@ function looksLikeBase64UrlSecret(candidate) {
   return !candidate.split(/[-_]/u).some((part) => /^[a-z]{4,}$/u.test(part) || /^[0-9]{4,}$/u.test(part))
 }
 
+/**
+ * 含 `/` 的裸长密钥（如 AWS secret 本体）：base64 字符集、≥40 位、同时含大小写与数字。
+ * 前后不能是路径/URL/已遮蔽标记的一部分；路径反例（每段是 ≥4 位纯小写或纯数字）放行。
+ */
+const SLASH_KEY_RE = /(?<![A-Za-z0-9+/_.:\\/-])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])/gu
+
+function looksLikeSlashKey(candidate) {
+  if (typeof candidate !== 'string' || candidate.length < 40) return false
+  if (!candidate.includes('/')) return false
+  if (!(/[a-z]/u.test(candidate) && /[A-Z]/u.test(candidate) && /[0-9]/u.test(candidate))) return false
+  return !candidate.split('/').some((part) => /^[a-z]{4,}$/u.test(part) || /^[0-9]{4,}$/u.test(part))
+}
+
+/**
+ * 普通驼峰/长标识符（如 getUserProfileByOrganizationIdForTenant12345）：
+ * - 按驼峰拆成词与数字后，至少三段字母词，其中一段 ≥5 位、至少三段 ≥3 位；
+ * - 数字只允许至多两段：一段可在词中间（合计 ≤8 位），末尾一段 ≤12 位；
+ * - 小写字母占多数（驼峰标识符通常约 65% 以上，随机 base64 串约 42%）。
+ * 这样“看起来像随机密钥”的长串仍按高熵规则遮蔽，而普通代码标识符不被误伤。
+ */
+function looksLikeIdentifier(candidate) {
+  if (typeof candidate !== 'string' || !/^[A-Za-z0-9]+$/u.test(candidate)) return false
+  const tokens = candidate.match(/[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+/gu) ?? []
+  const words = tokens.filter((token) => /^[A-Za-z]+$/u.test(token))
+  if (words.length < 3 || !words.some((word) => word.length >= 5) ||
+    words.filter((word) => word.length >= 3).length < 3) return false
+  const digitIndices = tokens
+    .map((token, index) => (/^[0-9]+$/u.test(token) ? index : -1))
+    .filter((index) => index >= 0)
+  if (digitIndices.length > 2) return false
+  const trailing = digitIndices.at(-1) === tokens.length - 1 ? tokens.at(-1).length : 0
+  const internal = digitIndices
+    .filter((index) => index !== tokens.length - 1)
+    .reduce((total, index) => total + tokens[index].length, 0)
+  if (internal > 8 || trailing > 12) return false
+  return candidate.replace(/[^a-z]/gu, '').length / candidate.length >= 0.6
+}
+
+/** 这个匹配是不是 URL 或文件路径的一部分；是就不要当秘密（避免破坏链接与路径）。 */
+function isPartOfUrlOrPath(text, offset, length) {
+  const before = text.slice(Math.max(0, offset - 80), offset)
+  if (/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s]*$/u.test(before)) return true
+  if (/[\\/:]$/u.test(before)) return true
+  if (/[A-Za-z]:[\\/]$/u.test(before)) return true
+  const after = text.slice(offset + length, offset + length + 6)
+  return /^(\.[A-Za-z]{2,}|[\\/])/u.test(after)
+}
+
 /** 脱敏一段文本；返回清理后的文本与命中次数。 */
 export function redactSecrets(text) {
   if (typeof text !== 'string' || text === '') return { text: '', redactions: 0 }
@@ -144,8 +210,10 @@ export function redactSecrets(text) {
       return next
     })
   }
-  output = output.replace(BASE64_LIKE_RE, (match) => {
+  output = output.replace(BASE64_LIKE_RE, (match, offset) => {
     if (!looksLikeHighEntropySecret(match)) return match
+    // 普通驼峰标识符与 URL/路径段不是秘密。
+    if (looksLikeIdentifier(match) || isPartOfUrlOrPath(output, offset, match.length)) return match
     redactions += 1
     return '[REDACTED_SECRET]'
   })
@@ -156,6 +224,11 @@ export function redactSecrets(text) {
   })
   output = output.replace(BASE64URL_LIKE_RE, (match) => {
     if (!looksLikeBase64UrlSecret(match)) return match
+    redactions += 1
+    return '[REDACTED_SECRET]'
+  })
+  output = output.replace(SLASH_KEY_RE, (match, offset) => {
+    if (!looksLikeSlashKey(match) || isPartOfUrlOrPath(output, offset, match.length)) return match
     redactions += 1
     return '[REDACTED_SECRET]'
   })
@@ -410,90 +483,122 @@ export function trimMessages(messages, limits) {
   }
 
   const finalTurn = turns[finalIndex]
-  /** 每个回合的保留配额：turnIndex -> 用户消息最大字符数 */
-  const userQuota = new Map()
-  if (finalTurn.user !== null) {
-    userQuota.set(finalIndex, recentUserChars)
-  } else {
+  /** 最近的用户消息所在回合：最终回合自己有就用它，否则往前找最近的。 */
+  let recentUserTurn = finalTurn.user === null ? -1 : finalIndex
+  if (recentUserTurn < 0) {
     for (let i = finalIndex - 1; i >= 0; i -= 1) {
       if (turns[i].user !== null) {
-        userQuota.set(i, recentUserChars)
+        recentUserTurn = i
         break
       }
     }
   }
-  let earlierUsersAdded = 0
-  for (let i = finalIndex - 1; i >= 0 && earlierUsersAdded < earlierUserCount; i -= 1) {
-    if (turns[i].user === null || userQuota.has(i)) continue
-    userQuota.set(i, earlierUserChars)
-    earlierUsersAdded += 1
-  }
-  const recentUserTurn = finalTurn.user !== null
-    ? finalIndex
-    : [...userQuota.keys()].filter((index) => index < finalIndex).sort((a, b) => b - a)[0] ?? -1
 
-  /** 把回合槽位铺平成消息序列。 */
-  function flatten(slots) {
+  function measure(candidates) {
+    const input = buildPredictionInput(candidates, { turnFacts: limits?.turnFacts })
+    return {
+      input,
+      estimatedTokens: estimateEnvelopeTokens(input),
+      messageTokens: estimateTokens(input),
+      codePoints: candidates.reduce((sum, message) => sum + Array.from(message.text).length, 0),
+      userMessages: candidates.filter((message) => message.role === 'user').length,
+    }
+  }
+
+  /** 把“回合 -> 用户/助手文本”铺平成按回合升序的消息序列。 */
+  function flatten(users, assistants) {
+    const indexes = [...new Set([...users.keys(), ...assistants.keys()])].sort((a, b) => a - b)
     const output = []
-    for (const index of [...slots.keys()].sort((a, b) => a - b)) {
-      for (const message of slots.get(index)) output.push(message)
+    for (const index of indexes) {
+      const user = users.get(index)
+      if (user !== undefined) output.push({ role: 'user', text: user })
+      const assistant = assistants.get(index)
+      if (assistant !== undefined) output.push({ role: 'assistant', text: assistant })
     }
     return output
   }
 
+  function withinLimits(candidates, measured) {
+    return measured.estimatedTokens <= targetTokens && measured.codePoints <= maxCodePoints && candidates.length <= maxMessages
+  }
+
   /**
-   * 按给定预算组装；返回结果与是否仍有压缩空间。
+   * 按计划组装：先给最近用户消息与最终助手回答安排名额，再在条数、码点与 token
+   * 预算内由近到远补更早消息。所有返回路径都遵守 maxMessages；最近用户与最终助手
+   * 在固定开销允许的范围内保底保留。
    * @param {{finalAssistantLimit:number, includeEarlierUsers:boolean, earlierUserLimitScale:number}} plan
    */
   function assemble(plan) {
-    /** @type {Map<number, {role: string, text: string}[]>} */
-    const slots = new Map()
-    const push = (index, message) => {
-      const list = slots.get(index) ?? []
-      list.push(message)
-      slots.set(index, list)
-    }
+    /** @type {Map<number, string>} */
+    const users = new Map()
+    /** @type {Map<number, string>} */
+    const assistants = new Map()
     let truncated = false
-    for (const [index, limit] of userQuota) {
-      if (!plan.includeEarlierUsers && index !== recentUserTurn) continue
-      const text = turns[index].user
-      if (text === null) continue
-      const scaled = Math.max(120, Math.round(limit * plan.earlierUserLimitScale))
-      const clipped = truncateText(text, scaled, 0.4)
-      if (clipped.truncated) truncated = true
-      push(index, { role: 'user', text: clipped.text })
-    }
+    // 1) 保底名额：最近用户 + 最终助手；maxMessages === 1 时只留助手（结果必须以助手结尾）。
+    const baseSlots = maxMessages >= 2 && recentUserTurn >= 0 ? 2 : 1
     const finalAssistant = truncateText(finalTurn.assistant, plan.finalAssistantLimit, finalHeadRatio)
     if (finalAssistant.truncated) truncated = true
-    push(finalIndex, { role: 'assistant', text: finalAssistant.text })
-    // 更早的助手回答：从近到远，在剩余预算内加入。
+    assistants.set(finalIndex, finalAssistant.text)
+    if (baseSlots === 2) {
+      const clipped = truncateText(turns[recentUserTurn].user, Math.max(120, recentUserChars), 0.4)
+      if (clipped.truncated) truncated = true
+      users.set(recentUserTurn, clipped.text)
+    }
+    let current = flatten(users, assistants)
+    if (!withinLimits(current, measure(current)) && baseSlots === 2) {
+      // 最近用户太长：逐步收紧用户配额，尽量同时保住最近用户与最终助手。
+      // 都不行时不在这里丢掉用户，交给下面的硬截断分支按 token/码点切分。
+      for (const userLimit of [300, 160, 80, 40, 20]) {
+        const tightened = truncateText(turns[recentUserTurn].user, Math.min(userLimit, recentUserChars), 0.4)
+        if (tightened.truncated) truncated = true
+        users.set(recentUserTurn, tightened.text)
+        current = flatten(users, assistants)
+        if (withinLimits(current, measure(current))) break
+      }
+    }
+
+    // 2) 更早的用户消息：由近到远，受条数、码点与 token 预算约束。
+    if (plan.includeEarlierUsers) {
+      let added = 0
+      for (let i = finalIndex - 1; i >= 0 && added < earlierUserCount; i -= 1) {
+        if (turns[i].user === null || users.has(i)) continue
+        const scaled = Math.max(120, Math.round(earlierUserChars * plan.earlierUserLimitScale))
+        const clipped = truncateText(turns[i].user, scaled, 0.4)
+        users.set(i, clipped.text)
+        const candidate = flatten(users, assistants)
+        if (!withinLimits(candidate, measure(candidate))) {
+          users.delete(i)
+          continue
+        }
+        added += 1
+        if (clipped.truncated) truncated = true
+      }
+    }
+
+    // 3) 更早的助手回答：在剩余名额与预算内由近到远加入。
     for (let i = finalIndex - 1; i >= 0; i -= 1) {
       const text = turns[i].assistant
       if (text === null) continue
       const clipped = truncateText(text, earlierAssistantChars, finalHeadRatio)
-      push(i, { role: 'assistant', text: clipped.text })
-      const candidate = flatten(slots)
-      const input = buildPredictionInput(candidate, { turnFacts: limits?.turnFacts })
-      const overTokens = estimateEnvelopeTokens(input) > targetTokens
-      const overCodePoints = candidate.reduce((sum, message) => sum + Array.from(message.text).length, 0) > maxCodePoints
-      const overMessages = candidate.length > maxMessages
-      if (overTokens || overCodePoints || overMessages) {
-        slots.get(i).pop()
-        if (clipped.truncated) truncated = false
+      assistants.set(i, clipped.text)
+      const candidate = flatten(users, assistants)
+      if (!withinLimits(candidate, measure(candidate))) {
+        assistants.delete(i)
         continue
       }
       if (clipped.truncated) truncated = true
     }
-    const messagesOut = flatten(slots)
-    const input = buildPredictionInput(messagesOut, { turnFacts: limits?.turnFacts })
+
+    const messagesOut = flatten(users, assistants)
+    const measured = measure(messagesOut)
     return {
       messages: messagesOut,
-      input,
+      input: measured.input,
       truncated: truncated || messagesOut.some((message) => message.text.includes(TRUNCATION_MARKER)),
-      codePoints: messagesOut.reduce((sum, message) => sum + Array.from(message.text).length, 0),
-      estimatedTokens: estimateEnvelopeTokens(input),
-      messageTokens: estimateTokens(input),
-      userMessages: messagesOut.filter((message) => message.role === 'user').length,
+      codePoints: measured.codePoints,
+      estimatedTokens: measured.estimatedTokens,
+      messageTokens: measured.messageTokens,
+      userMessages: measured.userMessages,
     }
   }
 
@@ -517,17 +622,21 @@ export function trimMessages(messages, limits) {
   if (result.estimatedTokens <= targetTokens && result.codePoints <= maxCodePoints) return result
 
   // 逐步收紧仍然超限（最近一条消息很长，或上限设得很低）：只留最近用户消息和
-  // 最终助手回答，并按上限硬截断。字符上限一定守住；token 上限在扣掉固定开销
-  // （系统提示词 + 框架文字）后还有余量时也守住，没有余量时发送最小片段并标记。
+  // 最终助手回答，并按上限硬截断。字符上限与条数上限一定守住；token 上限在扣掉
+  // 固定开销（系统提示词 + 框架文字）后还有余量时也守住，没有余量时发送最小片段并标记。
   const marker = Array.from(TRUNCATION_MARKER).length
   const overheadTokens = estimateEnvelopeTokens(buildPredictionInput([], { turnFacts: limits?.turnFacts })) + 8
   const roomChars = Math.floor(Math.max(0, targetTokens - overheadTokens) / 1.05)
   const budget = Math.max(MIN_EXCERPT_CHARS, Math.min(maxCodePoints, roomChars))
   const recentUser = recentUserTurn >= 0 ? turns[recentUserTurn].user : null
-  const userBudget = recentUser === null ? 0 : Math.floor(budget * 0.4)
+  const includeUser = recentUser !== null && maxMessages >= 2
+  const userBudget = includeUser ? Math.floor(budget * 0.4) : 0
   const minimal = []
-  if (recentUser !== null) minimal.push({ role: 'user', text: truncateText(recentUser, Math.max(20, userBudget - marker), 0.4).text })
-  minimal.push({ role: 'assistant', text: truncateText(finalTurn.assistant, Math.max(20, budget - userBudget - marker), finalHeadRatio).text })
+  if (includeUser && recentUser !== null) {
+    minimal.push({ role: 'user', text: truncateText(recentUser, Math.max(20, userBudget - marker), 0.4).text })
+  }
+  const assistantBudget = includeUser ? budget - userBudget - marker : budget - marker
+  minimal.push({ role: 'assistant', text: truncateText(finalTurn.assistant, Math.max(20, assistantBudget), finalHeadRatio).text })
   const input = buildPredictionInput(minimal, { turnFacts: limits?.turnFacts })
   const estimatedTokens = estimateEnvelopeTokens(input)
   return {
@@ -543,7 +652,6 @@ export function trimMessages(messages, limits) {
     overBudget: estimatedTokens > targetTokens,
   }
 }
-
 /** 硬截断时至少保留这么多字符（最近用户消息 + 最终助手回答合计）。 */
 const MIN_EXCERPT_CHARS = 160
 
@@ -808,7 +916,6 @@ export function createSessionContextReader(options) {
       maxMessages: config.contextMessages,
       maxCodePoints: config.maxContextCodePoints,
       targetInputTokens: config.targetInputTokens,
-      systemReserveTokens: 600,
       turnFacts,
     })
     if (trimmed.messages.length === 0) return { ok: false, reason: 'empty-context' }
@@ -828,6 +935,9 @@ export function createSessionContextReader(options) {
       truncated: trimmed.truncated,
       codePoints: trimmed.codePoints,
       estimatedTokens: trimmed.estimatedTokens,
+      // 硬截断与超预算的真实标记必须传到调用方（诊断/设置页据此说明）。
+      hardCapped: trimmed.hardCapped === true,
+      overBudget: trimmed.overBudget === true,
       redactions,
       turnFacts,
       turnStats: stats ?? { toolCalls: 0, fileWrites: 0, testRuns: 0 },
