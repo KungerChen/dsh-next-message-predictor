@@ -444,4 +444,9 @@ export const NMP_LOCALE_JA = {
   "settings.mainPrefixCheckRedact": "マスク解除済み",
   "settings.mainPrefixCheckHost": "ホスト対応",
   "settings.mainPrefixCheckLog": "ログ除外済み",
+  "ghost.cancel": "キャンセル",
+  "ghost.retry": "再試行",
+  "ghost.partialHint": "Ctrl+→ 部分採用",
+  "reason.unknown": "不明なエラー",
+  "settings.mainPrefixCheckRoute": "ルート一致（セッション追従推奨）",
 }

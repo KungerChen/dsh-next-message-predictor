@@ -238,9 +238,9 @@ export function createClientRuntime(options) {
   let knownSessionSnapshot = null
   /** Sessions observed in `running: true` before switching away (2 min TTL), so returning after completion auto-triggers. */
   const runningSessions = new Map()
-  /** Deduped cacheOnly Host peek keys per turn anchor so switch-back hydrates finished background/peer offers once. */
-  const cachePeekedAnchors = new Set()
-  /** Anchors where the user switched away while a Host prediction was already in-flight (2 min TTL). */
+  /** Deduped cacheOnly Host peek states per turn anchor (status + timestamp so transient miss/abort never poisons permanently). */
+  const cachePeekedAnchors = new Map()
+  /** Anchors where the user switched away or blurred while a Host prediction was already in-flight (2 min TTL). */
   const backgroundRequestedAnchors = new Map()
   let peekAbort = null
   /** @type {Set<string>} turn keys auto-served this session */
@@ -566,8 +566,44 @@ export function createClientRuntime(options) {
   }
 
   function sameAnchor(first, second) {
-    return first !== null && second !== null && turnKeyOf(first) === turnKeyOf(second) &&
-      first.completedEventSeq === second.completedEventSeq && first.contextRevision === second.contextRevision
+    if (first === null || second === null || turnKeyOf(first) !== turnKeyOf(second)) return false
+    if (first.completedEventSeq !== second.completedEventSeq) return false
+    // When completedEventSeq > 0 (authoritative Host sequence), ignore benign contextRevision (nodes.length) drift
+    // from scrolling older chat history; offline tests with completedEventSeq === 0 still check contextRevision strictly.
+    if (first.completedEventSeq > 0) return true
+    return first.contextRevision === second.contextRevision
+  }
+
+  /** Save offer / pending completion / in-flight background anchor when leaving a session (shared by detachView & sync). */
+  function saveDepartingView(departingEnv, state) {
+    if (departingEnv === null || departingEnv === undefined || !departingEnv.sessionId) return false
+    let remembered = false
+    if (state.status === 'offered') remembered = rememberOffer(state, departingEnv)
+    if (state.status === 'waiting') rememberPending(state)
+    if (
+      state.status !== 'waiting' &&
+      state.status !== 'requesting' &&
+      state.status !== 'offered' &&
+      completionArm !== null &&
+      departingEnv.phase === 'plain' &&
+      departingEnv.turnId !== '' &&
+      departingEnv.turnId !== completionArm.turnIdAtArm &&
+      !servedAuto.has(turnKeyOf(departingEnv))
+    ) {
+      rememberPending({ ...departingEnv, turnKey: turnKeyOf(departingEnv) })
+    }
+    if (state.status === 'requesting' && departingEnv.turnId !== '' && departingEnv.completedEventSeq > 0) {
+      const prevKey = anchorIdentityKey(departingEnv)
+      if (prevKey !== '') {
+        cachePeekedAnchors.delete(prevKey)
+        backgroundRequestedAnchors.delete(prevKey)
+        backgroundRequestedAnchors.set(prevKey, now())
+        while (backgroundRequestedAnchors.size > SESSION_CACHE_LIMIT) {
+          backgroundRequestedAnchors.delete(backgroundRequestedAnchors.keys().next().value)
+        }
+      }
+    }
+    return remembered
   }
 
   function setAssist(patch) {
@@ -836,17 +872,23 @@ export function createClientRuntime(options) {
         return { ok: false, error: code || message }
       }
       const value = body.value ?? {}
+      const nextConfig = coerceConfig(value.config)
+      const prev = configStore.getSnapshot()
+      const nextMainPrefixStatus = prev.mainPrefixStatus != null
+        ? { ...prev.mainPrefixStatus, enabled: nextConfig.reuseMainPrefix === true, redactOff: nextConfig.redactSecrets !== true }
+        : prev.mainPrefixStatus
       configStore.set({
-        ...configStore.getSnapshot(),
+        ...prev,
         ready: true,
-        config: coerceConfig(value.config),
+        config: nextConfig,
         revision: typeof value.configRevision === 'number' ? value.configRevision : 0,
         configErrors: Array.isArray(value.configErrors) ? value.configErrors : [],
         hostError: '',
-        route: value.route ?? configStore.getSnapshot().route,
-        budget: value.budget ?? configStore.getSnapshot().budget,
-        promptVersion: typeof value.promptVersion === 'string' ? value.promptVersion : configStore.getSnapshot().promptVersion,
-        mode: typeof value.mode === 'string' ? value.mode : configStore.getSnapshot().mode,
+        route: value.route ?? prev.route,
+        mainPrefixStatus: value.mainPrefixStatus ?? nextMainPrefixStatus,
+        budget: value.budget ?? prev.budget,
+        promptVersion: typeof value.promptVersion === 'string' ? value.promptVersion : prev.promptVersion,
+        mode: typeof value.mode === 'string' ? value.mode : prev.mode,
       })
       // A check started before the write must not restore the prior configuration.
       void loadStatus(RPC_TIMEOUT_STATUS_MS, true)
@@ -1064,8 +1106,14 @@ export function createClientRuntime(options) {
   }
 
   async function toggleSessionPause(sessionId) {
-    const query = sessionQuery
-    const state = sessionStore.getSnapshot()
+    let query = sessionQuery
+    let state = sessionStore.getSnapshot()
+    if (query?.sessionId === sessionId && state.sessionId === sessionId && sessionWrite === null &&
+      (state.available || state.pauseAvailable) && now() - lastSessionCheckAt > SESSION_FRESH_MS * 2) {
+      await refreshSessionState()
+      query = sessionQuery
+      state = sessionStore.getSnapshot()
+    }
     if (query?.sessionId !== sessionId || state.sessionId !== sessionId || sessionWrite !== null ||
       (!state.available && !state.pauseAvailable) || now() - lastSessionCheckAt > SESSION_FRESH_MS * 2) {
       void refreshSessionState()
@@ -1137,7 +1185,7 @@ export function createClientRuntime(options) {
       timer = undefined
       const current = latestEnv
       if (disposed || current === null) return
-      if (!sameAnchor(current, env) || current.draftRev !== env.draftRev) {
+      if (!sameAnchor(current, env) || !semanticEmpty(current)) {
         clearOffer('idle')
         return
       }
@@ -1160,10 +1208,15 @@ export function createClientRuntime(options) {
   /** Dispatch one predict request and validate the answer against this view. */
   async function requestPrediction(trigger, env, retryCount = 0, attempt = 0) {
     if (disposed) return
+    if (peekAbort !== null) {
+      peekAbort.abort()
+      peekAbort = null
+    }
     const sessionVersion = coordinating() ? sessionStore.getSnapshot() : undefined
     if (sessionVersion !== undefined && sessionStateReason(env) !== '') {
       void refreshSessionState()
-      clearWork('idle')
+      clearNotice()
+      endWithoutOffer({ ...INITIAL_ASSIST, status: 'idle', reason: 'session-state-unavailable', sessionId: env.sessionId })
       return
     }
     const mySequence = ++sequence
@@ -1258,7 +1311,7 @@ export function createClientRuntime(options) {
     const current = latestEnv
     // The view moved on while the Host was answering, or this anchor was already invalidated by Host: never paint this result.
     if (
-      !sameAnchor(current, env) || current.draftRev !== env.draftRev || invalidatedAnchors.has(anchorIdentityKey(env)) ||
+      !sameAnchor(current, env) || !semanticEmpty(current) || invalidatedAnchors.has(anchorIdentityKey(env)) ||
       !eligibility(current).ok || configStore.getSnapshot().revision !== requestedRevision
     ) {
       clearManualFallback(true)
@@ -1341,7 +1394,7 @@ export function createClientRuntime(options) {
         timer = undefined
         const currentEnv = latestEnv
         if (disposed || currentEnv === null) return
-        if (!sameAnchor(currentEnv, env) || currentEnv.draftRev !== env.draftRev || !eligibility(currentEnv).ok) {
+        if (!sameAnchor(currentEnv, env) || !semanticEmpty(currentEnv) || !eligibility(currentEnv).ok) {
           endWithoutOffer({ ...INITIAL_ASSIST, status: 'unavailable', reason: result.reason, hintMs: result.retryAfterMs, sessionId: env.sessionId })
           return
         }
@@ -1393,22 +1446,23 @@ export function createClientRuntime(options) {
   async function peekHostCache(env) {
     if (disposed || env === null || !env.sessionId || !env.turnId || !(env.completedEventSeq > 0)) return
     const key = anchorIdentityKey(env)
-    if (key === '' || cachePeekedAnchors.has(key) || invalidatedAnchors.has(key)) return
+    if (key === '' || invalidatedAnchors.has(key)) return
+    const bgAt = backgroundRequestedAnchors.get(key)
+    const awaitingBackground = bgAt !== undefined && now() - bgAt <= 120000
+    if (bgAt !== undefined && !awaitingBackground) backgroundRequestedAnchors.delete(key)
+    const prevPeek = cachePeekedAnchors.get(key)
+    if (!awaitingBackground && prevPeek !== undefined) {
+      if (prevPeek.status === 'hit') return
+      if (prevPeek.status === 'miss' && now() - prevPeek.at < 2500) return
+    }
+    if (peekAbort !== null) return
     const check = eligibility(env)
     if (!check.ok) return
     const sessionVersion = coordinating() ? sessionStore.getSnapshot() : undefined
     const requestedRevision = configStore.getSnapshot().revision
-    const bgAt = backgroundRequestedAnchors.get(key)
-    const awaitingBackground = bgAt !== undefined && now() - bgAt <= 120000
-    if (bgAt !== undefined && !awaitingBackground) backgroundRequestedAnchors.delete(key)
     const peekTimeoutMs = awaitingBackground
       ? Math.min(15000, Math.max(2500, Number(configStore.getSnapshot().config.timeoutMs) || 8000))
       : 1500
-    addBounded(cachePeekedAnchors, key)
-    if (peekAbort !== null) {
-      peekAbort.abort()
-      peekAbort = null
-    }
     const abort = new AbortController()
     peekAbort = abort
     try {
@@ -1428,14 +1482,23 @@ export function createClientRuntime(options) {
         cacheOnly: true,
       }, abort.signal, peekTimeoutMs)
       if (peekAbort === abort) peekAbort = null
-      if (disposed || abort.signal.aborted || body?.result?.kind !== 'offer') return
+      if (disposed || abort.signal.aborted) return
+      if (body?.result?.kind !== 'offer') {
+        cachePeekedAnchors.delete(key)
+        cachePeekedAnchors.set(key, { status: 'miss', at: now() })
+        while (cachePeekedAnchors.size > CLIENT_SET_LIMIT) cachePeekedAnchors.delete(cachePeekedAnchors.keys().next().value)
+        return
+      }
       backgroundRequestedAnchors.delete(key)
+      cachePeekedAnchors.delete(key)
+      cachePeekedAnchors.set(key, { status: 'hit', at: now() })
+      while (cachePeekedAnchors.size > CLIENT_SET_LIMIT) cachePeekedAnchors.delete(cachePeekedAnchors.keys().next().value)
       const validation = validateResponseForClient(body, { requestId: id, anchor })
       if (!validation.ok) return
       const current = latestEnv
       const assist = assistStore.getSnapshot()
       if (
-        current === null || !sameAnchor(current, env) || current.draftRev !== env.draftRev ||
+        current === null || !sameAnchor(current, env) || !semanticEmpty(current) ||
         (assist.status !== 'idle' && assist.status !== 'closed') ||
         configStore.getSnapshot().revision !== requestedRevision ||
         !eligibility(current).ok || body.result.expiresAt <= now()
@@ -1444,7 +1507,7 @@ export function createClientRuntime(options) {
       showOffer(current, { ...body.result, sessionVersion: body.sessionVersion })
     } catch {
       if (peekAbort === abort) peekAbort = null
-      /* optional cache peek; ignore errors */
+      /* optional cache peek; do NOT poison cachePeekedAnchors on abort/timeout/network glitch */
     }
   }
 
@@ -1508,32 +1571,7 @@ export function createClientRuntime(options) {
       const previousState = assistStore.getSnapshot()
       let remembered = false
       if (previous !== null && previous.sessionId !== env.sessionId) {
-        // B06/B01：离开会话前保存建议、进行中请求与未请求的完成回合，切回时可无缝恢复。
-        if (previousState.status === 'offered') remembered = rememberOffer(previousState, previous)
-        if (previousState.status === 'waiting') rememberPending(previousState)
-        if (
-          previousState.status !== 'waiting' &&
-          previousState.status !== 'requesting' &&
-          previousState.status !== 'offered' &&
-          completionArm !== null &&
-          previous.phase === 'plain' &&
-          previous.turnId !== '' &&
-          previous.turnId !== completionArm.turnIdAtArm &&
-          !servedAuto.has(turnKeyOf(previous))
-        ) {
-          rememberPending({ ...previous, turnKey: turnKeyOf(previous) })
-        }
-        if (previousState.status === 'requesting' && previous.turnId !== '' && previous.completedEventSeq > 0) {
-          const prevKey = anchorIdentityKey(previous)
-          if (prevKey !== '') {
-            cachePeekedAnchors.delete(prevKey)
-            backgroundRequestedAnchors.delete(prevKey)
-            backgroundRequestedAnchors.set(prevKey, now())
-            while (backgroundRequestedAnchors.size > SESSION_CACHE_LIMIT) {
-              backgroundRequestedAnchors.delete(backgroundRequestedAnchors.keys().next().value)
-            }
-          }
-        }
+        remembered = saveDepartingView(previous, previousState)
       }
       boundSessionId = env.sessionId
       // 记下来等着恢复的建议还没有结束，不上报“已关闭”。
@@ -1551,24 +1589,26 @@ export function createClientRuntime(options) {
         completionArm = { turnIdAtArm: env.turnId, idleAt: null, configRevision: configState.revision }
       }
       runningSessions.delete(env.sessionId)
-      runningSessions.set(env.sessionId, { turnIdAtArm: env.turnId, at: now(), configRevision: configState.revision })
+      runningSessions.set(env.sessionId, { turnIdAtArm: env.turnId, at: now(), configRevision: configState.revision, seenIdleAt: 0 })
       while (runningSessions.size > SESSION_CACHE_LIMIT) runningSessions.delete(runningSessions.keys().next().value)
       clearWork('idle', 'overwritten')
       return
     }
     // If we previously observed this session running before switching away and it completed while away,
-    // arm completion now (bounded to 2 min TTL) so returning to the session auto-predicts cleanly.
+    // arm completion once the hydrated new turnId arrives (never drop it on Frame 1 empty/stale hydration).
     const wasRunning = runningSessions.get(env.sessionId)
     if (wasRunning !== undefined) {
-      runningSessions.delete(env.sessionId)
-      if (
-        completionArm === null &&
-        env.turnId !== '' &&
-        env.turnId !== wasRunning.turnIdAtArm &&
-        now() - wasRunning.at <= 120000 &&
-        wasRunning.configRevision === configState.revision
-      ) {
-        completionArm = { turnIdAtArm: wasRunning.turnIdAtArm, idleAt: now(), configRevision: configState.revision }
+      const expired = now() - wasRunning.at > 120000 || wasRunning.configRevision !== configState.revision
+      if (expired) {
+        runningSessions.delete(env.sessionId)
+      } else if (env.turnId !== '' && env.turnId !== wasRunning.turnIdAtArm) {
+        runningSessions.delete(env.sessionId)
+        if (completionArm === null) {
+          completionArm = { turnIdAtArm: wasRunning.turnIdAtArm, idleAt: now(), configRevision: configState.revision }
+        }
+      } else {
+        if (!wasRunning.seenIdleAt) wasRunning.seenIdleAt = now()
+        else if (now() - wasRunning.seenIdleAt > 4000) runningSessions.delete(env.sessionId)
       }
     }
     if (completionArm !== null) {
@@ -1610,14 +1650,16 @@ export function createClientRuntime(options) {
       if (!terminalSameTurn) noteSelfInput(tkey)
       // B06：用户开始输入时保留这条建议，草稿清空后可以恢复（不重新请求）。
       const active = assistStore.getSnapshot()
+      let suspendedNow = false
       if (active.status === 'offered' && active.suggestionId !== '') {
         suspendedOffers.delete(tkey)
         suspendedOffers.set(tkey, { record: offerRecord(active), at: now() })
         while (suspendedOffers.size > SESSION_CACHE_LIMIT) suspendedOffers.delete(suspendedOffers.keys().next().value)
+        suspendedNow = true
       }
       addBounded(suppressedTurns, tkey)
       if (armedCompletion) completionArm = null
-      if (!terminalSameTurn) clearWork('suppressed', 'overwritten')
+      if (!terminalSameTurn) clearWork('suppressed', suspendedNow ? undefined : 'overwritten')
       return
     }
     if (coordinating() && !coordinated.available && sessionRead !== null) return
@@ -1626,11 +1668,14 @@ export function createClientRuntime(options) {
       const suspended = suspendedOffers.get(tkey)
       if (suspended !== undefined) {
         const active = assistStore.getSnapshot()
+        const suspendedAnchorMatch =
+          suspended.record.turnId === env.turnId &&
+          suspended.record.completedEventSeq === env.completedEventSeq &&
+          (suspended.record.completedEventSeq > 0 || suspended.record.contextRevision === env.contextRevision)
         if (
           suspended.record.expiresAt <= now() ||
           (suspended.record.configRevision !== undefined && suspended.record.configRevision !== configState.revision) ||
-          suspended.record.turnId !== env.turnId ||
-          suspended.record.completedEventSeq !== env.completedEventSeq || suspended.record.contextRevision !== env.contextRevision ||
+          !suspendedAnchorMatch ||
           (coordinated.available && !currentSessionVersion(suspended.record.sessionVersion))
         ) {
           suspendedOffers.delete(tkey)
@@ -1640,7 +1685,8 @@ export function createClientRuntime(options) {
           currentSessionVersion(suspended.record.sessionVersion)
         ) {
           suspendedOffers.delete(tkey)
-          showOffer(env, { ...suspended.record, offerDraftRev: env.draftRev })
+          suppressedTurns.delete(tkey)
+          showOffer(env, { ...suspended.record, contextRevision: env.contextRevision, offerDraftRev: env.draftRev })
           return
         }
       }
@@ -1651,11 +1697,11 @@ export function createClientRuntime(options) {
       const sameTurnAndContext =
         state.turnKey === turnKeyOf(env) &&
         state.completedEventSeq === env.completedEventSeq &&
-        state.contextRevision === env.contextRevision &&
+        (state.completedEventSeq > 0 || state.contextRevision === env.contextRevision) &&
         state.configRevision === configStore.getSnapshot().revision &&
         state.expiresAt > now()
-      if (sameTurnAndContext && versionOk && state.offerDraftRev !== env.draftRev) {
-        setAssist({ offerDraftRev: env.draftRev })
+      if (sameTurnAndContext && versionOk && (state.offerDraftRev !== env.draftRev || state.contextRevision !== env.contextRevision)) {
+        setAssist({ offerDraftRev: env.draftRev, contextRevision: env.contextRevision })
         return
       }
       if (!offerMatches(state, env) || !versionOk) clearWork('idle', 'closed')
@@ -1665,11 +1711,19 @@ export function createClientRuntime(options) {
       const check = eligibility(env)
       const transientSessionRefresh = !check.ok && check.reason === 'session-state-unavailable' && sessionRead !== null
       if (
-        !sameAnchor(previous, env) || previous.draftRev !== env.draftRev ||
+        !sameAnchor(previous, env) || !semanticEmpty(env) ||
         state.configRevision !== configState.revision || (!check.ok && !transientSessionRefresh)
       ) {
-        // B01：窗口不可见/失焦导致 waiting 被取消时，记下待补发。
+        // B01：窗口不可见/失焦导致 waiting 被取消时，记下待补发；requesting 被取消时记录后台锚点供切回水合。
         if (state.status === 'waiting' && check.reason === 'window-inactive') rememberPending(state)
+        if (state.status === 'requesting' && check.reason === 'window-inactive' && previous !== null && previous.completedEventSeq > 0) {
+          const prevKey = anchorIdentityKey(previous)
+          if (prevKey !== '') {
+            cachePeekedAnchors.delete(prevKey)
+            backgroundRequestedAnchors.delete(prevKey)
+            backgroundRequestedAnchors.set(prevKey, now())
+          }
+        }
         clearManualFallback(true)
         clearWork('idle')
       }
@@ -1789,7 +1843,11 @@ export function createClientRuntime(options) {
       if (env !== null && sessionStateReason(env) === 'session-state-unavailable') void refreshSessionState()
       return refuse(check.reason)
     }
-    if (status === 'requesting') return { ok: false, reason: 'prediction-active' }
+    if (status === 'requesting' || status === 'waiting') return { ok: false, reason: 'prediction-active' }
+    if (peekAbort !== null) {
+      peekAbort.abort()
+      peekAbort = null
+    }
     const tkey = turnKeyOf(env)
     const used = servedManual.get(tkey) ?? 0
     const MANUAL_LIMIT = manualLimit()
@@ -1824,13 +1882,31 @@ export function createClientRuntime(options) {
     clearTimer()
     completionArm = null
     noticeStore.set({ kind: 'predicting', reason: '', sessionId, at: now() })
-    // If a dismiss RPC just fired on this session, wait for its new turnRevision before dispatching
-    // so applySessionSnapshot cannot race and abort this explicit manual prediction.
+    // If a dismiss RPC just fired on this session, transition to 'waiting' immediately (blocking
+    // double-presses and allowing Esc cancellation) and wait for its new turnRevision before dispatching.
     if (terminalWrite !== null && terminalWrite.sessionId === sessionId) {
+      const mySeq = ++sequence
+      const requestedRevision = configStore.getSnapshot().revision
+      setAssist({
+        ...INITIAL_ASSIST,
+        status: 'waiting',
+        sessionId: env.sessionId,
+        turnId: env.turnId,
+        turnKey: tkey,
+        completedEventSeq: env.completedEventSeq,
+        contextRevision: env.contextRevision,
+        offerDraftRev: env.draftRev,
+        configRevision: requestedRevision,
+      })
       const pendingWrite = terminalWrite.promise
       void pendingWrite.finally(() => {
+        if (disposed || mySeq !== sequence) return
         const currentEnv = latestEnv
-        if (disposed || currentEnv === null || !sameAnchor(currentEnv, env) || currentEnv.draftRev !== env.draftRev) return
+        if (currentEnv === null || !sameAnchor(currentEnv, env) || !semanticEmpty(currentEnv) || !eligibility(currentEnv).ok) {
+          clearNotice()
+          endWithoutOffer({ ...INITIAL_ASSIST, status: 'idle', sessionId: env.sessionId })
+          return
+        }
         void requestPrediction('manual', currentEnv, 0, used)
       })
       return { ok: true }
@@ -1849,10 +1925,11 @@ export function createClientRuntime(options) {
     return true
   }
 
-  /** Cancel an in-flight manual/auto prediction immediately (e.g. Esc while predicting). */
+  /** Cancel an in-flight manual/auto prediction immediately (e.g. Esc while predicting or waiting on terminalWrite). */
   function cancelInflight() {
     const state = assistStore.getSnapshot()
     if (state.status !== 'requesting' && state.status !== 'waiting') return false
+    sequence += 1
     clearTimer()
     abortInflight()
     clearNotice()
@@ -1866,7 +1943,8 @@ export function createClientRuntime(options) {
 
   function offerMatches(state, env) {
     return env != null && state.turnKey === turnKeyOf(env) &&
-      state.completedEventSeq === env.completedEventSeq && state.contextRevision === env.contextRevision &&
+      state.completedEventSeq === env.completedEventSeq &&
+      (state.completedEventSeq > 0 || state.contextRevision === env.contextRevision) &&
       state.configRevision === configStore.getSnapshot().revision && state.offerDraftRev === env.draftRev &&
       state.expiresAt > now()
   }
@@ -2120,9 +2198,7 @@ export function createClientRuntime(options) {
   function detachView(sessionId) {
     if (latestEnv?.sessionId !== sessionId) return
     const state = assistStore.getSnapshot()
-    let remembered = false
-    if (state.status === 'offered') remembered = rememberOffer(state, latestEnv)
-    else if (state.status === 'waiting') rememberPending(state)
+    const remembered = saveDepartingView(latestEnv, state)
     latestEnv = null
     noteComposing(false)
     const lastDisplay = displayStore.getSnapshot()

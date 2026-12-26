@@ -444,4 +444,9 @@ export const NMP_LOCALE_ZH = {
   "settings.mainPrefixCheckRedact": "遮蔽已关闭",
   "settings.mainPrefixCheckHost": "宿主支持",
   "settings.mainPrefixCheckLog": "日志已排除",
+  "ghost.cancel": "取消",
+  "ghost.retry": "重试",
+  "ghost.partialHint": "Ctrl+→ 部分采纳",
+  "reason.unknown": "未知原因",
+  "settings.mainPrefixCheckRoute": "路由一致（推荐跟随会话）",
 }

@@ -444,4 +444,9 @@ export const NMP_LOCALE_RU = {
   "settings.mainPrefixCheckRedact": "Маскирование выкл.",
   "settings.mainPrefixCheckHost": "Поддержка хоста",
   "settings.mainPrefixCheckLog": "Журнал исключён",
+  "ghost.cancel": "Отмена",
+  "ghost.retry": "Повторить",
+  "ghost.partialHint": "Ctrl+→ принять слово",
+  "reason.unknown": "неизвестная ошибка",
+  "settings.mainPrefixCheckRoute": "Маршрут совпадает с сессией",
 }

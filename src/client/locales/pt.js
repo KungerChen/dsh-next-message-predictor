@@ -444,4 +444,9 @@ export const NMP_LOCALE_PT = {
   "settings.mainPrefixCheckRedact": "Ocultação desativada",
   "settings.mainPrefixCheckHost": "Suporte do host",
   "settings.mainPrefixCheckLog": "Log excluído",
+  "ghost.cancel": "Cancelar",
+  "ghost.retry": "Tentar novamente",
+  "ghost.partialHint": "Ctrl+→ aceitar palavra",
+  "reason.unknown": "erro desconhecido",
+  "settings.mainPrefixCheckRoute": "Rota igual à sessão",
 }

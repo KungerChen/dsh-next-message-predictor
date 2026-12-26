@@ -48,9 +48,34 @@ export function nmpIsFullPreviewVisible(textEl) {
   const sw = Number(textEl.scrollWidth)
   const cw = Number(textEl.clientWidth)
   if (!Number.isFinite(sh) || !Number.isFinite(ch) || !Number.isFinite(sw) || !Number.isFinite(cw)) return false
-  if (ch <= 0 || cw <= 0) return false
+  if (ch <= 0 || cw < 48) return false
   if (sh > ch + 1 || sw > cw + 1) return false
+  const parent = textEl.parentElement
+  if (parent != null && typeof textEl.getBoundingClientRect === 'function' && typeof parent.getBoundingClientRect === 'function') {
+    const tr = textEl.getBoundingClientRect()
+    const pr = parent.getBoundingClientRect()
+    if (pr.height > 0 && tr.bottom > pr.bottom + 1.5) return false
+  }
   return true
+}
+
+/** Extract the next meaningful word or clause chunk for Ctrl/Alt+ArrowRight partial adoption. */
+export function nmpNextPartialChunk(text) {
+  if (typeof text !== 'string' || text === '') return ''
+  // Clause boundary first if short (Chinese/English punctuation)
+  const punctMatch = /^[^，,。；;：:！？!?\n]{1,16}[，,。；;：:！？!?]?\s*/u.exec(text)
+  if (/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/u.test(text)) {
+    // CJK: take up to next punctuation if <= 10 chars, otherwise take 4-6 chars cleanly
+    if (punctMatch && Array.from(punctMatch[0]).length <= 10 && Array.from(punctMatch[0]).length < Array.from(text).length) {
+      return punctMatch[0]
+    }
+    const chars = Array.from(text)
+    if (chars.length <= 5) return text
+    return chars.slice(0, Math.min(6, Math.ceil(chars.length / 2))).join('')
+  }
+  // Latin / code: take next word + trailing space
+  const wordMatch = /^\S+\s*/u.exec(text)
+  return wordMatch ? wordMatch[0] : text
 }
 
 function nmpReadAdoption(runtime, painted, card, input) {
@@ -103,6 +128,30 @@ export function nmpAdoptSuggestion({ runtime, painted, card, actions, send = fal
       runtime.noteSendFeedback(offer.sessionId, 'send-outcome-unknown')
     }
   }
+  runtime.markAccepted(offer)
+  return true
+}
+
+/** Commit a partial prefix (Ctrl+ArrowRight) into the draft without submitting. */
+export function nmpAdoptPartialSuggestion({ runtime, painted, card, actions }) {
+  const input = findInput(card)
+  if (typeof actions?.captureInsertion !== 'function' || typeof actions?.insertText !== 'function') return false
+  const offer = nmpReadAdoption(runtime, painted, card, input)
+  if (offer === null) return false
+  const chunk = nmpNextPartialChunk(offer.text)
+  if (chunk === '') return false
+  if (chunk === offer.text) return nmpAdoptSuggestion({ runtime, painted, card, actions, send: false })
+  let span = actions.captureInsertion()
+  if (span == null || span.start !== span.end || span.draftRev !== offer.draftRev) return false
+  if (span.start === 0 && !nmpPrepareComposerUndo(input, () => {
+    if (!input.isConnected || findInput(card) !== input || runtime.assistStore.getSnapshot() !== painted ||
+      nmpReadAdoption(runtime, painted, card, input) === null) return false
+    const currentSpan = actions.captureInsertion()
+    if (currentSpan?.draftRev !== offer.draftRev || currentSpan.start !== 0 || currentSpan.end !== 0) return false
+    span = currentSpan
+    return true
+  })) return false
+  if (actions.insertText(chunk, span) !== true) return false
   runtime.markAccepted(offer)
   return true
 }
@@ -422,11 +471,11 @@ export function createOverlayComponent(react, runtime, t) {
       assist.status !== 'conflict' &&
       notice.kind !== 'predicting'
 
-    // Measure the live editor and mirror its typography, including after resizing.
-    // Re-binds when `sessionId` changes; deliberately excludes `assist.text` / `assist.suggestionId`
-    // so cycling candidates never tears down ResizeObserver or flashes geometry to null.
+    // Consolidate geometry need so state transitions (wantButton -> predicting -> offered -> send-feedback)
+    // do not tear down ResizeObserver or flash geometry to null.
+    const needGeometry = visible || noticeText !== '' || wantButton || (notice.kind === 'send-feedback' && notice.sessionId === sessionId)
     useLayoutEffect(() => {
-      if (!visible && noticeText === '' && !wantButton) {
+      if (!needGeometry) {
         setGeometry(null)
         return undefined
       }
@@ -472,20 +521,35 @@ export function createOverlayComponent(react, runtime, t) {
         window.removeEventListener('scroll', onScroll, true)
         setGeometry(null)
       }
-    }, [sessionId, visible, noticeText !== '', wantButton])
+    }, [sessionId, needGeometry])
 
     // The suggestion owns Tab once it has been measured and painted (`showGhost`).
     // A long one is not hidden any more: it is clamped to two lines with an
-    // ellipsis and Tab still fills in the complete text (B08). Measuring goes on
-    // while it shows, so resizing the composer or chip width updates fullPreview in place.
+    // ellipsis and Tab still fills in the complete text (B08).
+    // Guard against ResizeObserver oscillation when sendOnTab toggles button width at a 2-line boundary:
+    // keep a stable minWidth on the adopt/send chip AND latch fullPreview per (suggestionId, candidateIndex, width).
+    const fullPreviewLatchRef = useRef({ key: '', lockedFalse: false })
     useLayoutEffect(() => {
       if (!visible || geometry === null) {
         setFit(null)
         setFullPreview(false)
+        fullPreviewLatchRef.current = { key: '', lockedFalse: false }
         return undefined
       }
+      const measureKey = `${assist.suggestionId}:${assist.candidateIndex}:${Math.round(geometry.width)}`
+      if (fullPreviewLatchRef.current.key !== measureKey) {
+        fullPreviewLatchRef.current = { key: measureKey, lockedFalse: false }
+      }
       setFit((prev) => (prev !== null && prev.suggestionId === assist.suggestionId ? prev : { suggestionId: assist.suggestionId }))
-      const checkFull = () => setFullPreview(nmpIsFullPreviewVisible(textRef.current))
+      const checkFull = () => {
+        const ok = nmpIsFullPreviewVisible(textRef.current)
+        if (!ok) {
+          fullPreviewLatchRef.current.lockedFalse = true
+          setFullPreview(false)
+        } else if (!fullPreviewLatchRef.current.lockedFalse) {
+          setFullPreview(true)
+        }
+      }
       checkFull()
       const textEl = textRef.current
       if (textEl === null || typeof ResizeObserver !== 'function') return undefined
@@ -587,7 +651,7 @@ export function createOverlayComponent(react, runtime, t) {
       }) : null
       observer?.observe(document.body, {
         subtree: true, childList: true, attributes: true, attributeOldValue: true,
-        attributeFilter: ['role', 'style', 'class', 'hidden', 'aria-hidden', 'aria-expanded', 'aria-modal',
+        attributeFilter: ['role', 'hidden', 'aria-hidden', 'aria-expanded', 'aria-modal',
           'aria-haspopup', 'data-trigger-menu', 'data-phase', 'aria-disabled', 'aria-readonly',
           'contenteditable', 'data-composer-composing', 'inert'],
       })
@@ -653,9 +717,12 @@ export function createOverlayComponent(react, runtime, t) {
         if (!eventInsideCard(event, ownCard)) return
         const input = findInput(ownCard)
         if (!editorHasFocus(input) || !input.contains(target)) return
-        if (reverseChord && visibleRef.current && runtime.stepPreviousCandidate()) {
-          event.preventDefault()
-          event.stopPropagation()
+        if (reverseChord && visibleRef.current) {
+          if (readComposing(input) || hasOpenMenuOrDialog(ownCard)) return
+          if (runtime.stepPreviousCandidate()) {
+            event.preventDefault()
+            event.stopPropagation()
+          }
           return
         }
         if (manualChord) {
@@ -681,13 +748,23 @@ export function createOverlayComponent(react, runtime, t) {
           adoptRef.current?.(event)
           return
         }
-        // O06: 空草稿且光标在开头时，右方向键也可填入（不干扰正常光标移动）。
+        // O06: 空草稿时右方向键填入；Ctrl+ArrowRight（macOS Alt+ArrowRight）支持按词/按子句部分采纳！
         if (event.key === 'ArrowRight' && input.textContent === '') {
           const selection = window.getSelection()
           if (selection !== null && selection.rangeCount > 0) {
             const range = selection.getRangeAt(0)
-            if (range.collapsed && range.startOffset === 0 && input.contains(range.startContainer)) {
-              adoptRef.current?.(event, visibleRef.current, true)
+            if (range.collapsed && input.contains(range.startContainer)) {
+              const isPartialModifier = (event.ctrlKey && !event.metaKey && !event.altKey) || (event.altKey && !event.ctrlKey && !event.metaKey)
+              if (isPartialModifier) {
+                if (nmpAdoptPartialSuggestion({ runtime, painted: visibleRef.current, card: ownCard, actions: inputActionsRef.current })) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                }
+                return
+              }
+              if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+                adoptRef.current?.(event, visibleRef.current, true)
+              }
             }
           }
           return
@@ -718,15 +795,22 @@ export function createOverlayComponent(react, runtime, t) {
     const currentSource = sources[assist.candidateIndex] ?? 'model'
     const ringHasLocal = sources.some((source) => source !== 'model')
     const localHint = currentSource === 'habit' ? t('ghost.localHabit') : currentSource === 'pinned' ? t('ghost.localPinned') : ''
+    const parsedShortcutObj = parseShortcut(configState.config.predictShortcut)
+    const canReverseShortcut = parsedShortcutObj !== null && parsedShortcutObj.shift !== true
     const anotherBase = !anotherAvailable
       ? t('ghost.anotherNone')
       : anotherMode === 'local'
         ? tk('ghost.anotherLocalHint')
         : tk('ghost.anotherModelHint')
-    const anotherTitle = anotherAvailable && assist.candidates.length > 1
+    const anotherTitle = anotherAvailable && assist.candidates.length > 1 && canReverseShortcut
       ? `${anotherBase} · ${tk('ghost.prevHint')}`
       : anotherBase
     const chipTitle = localHint === '' ? anotherTitle : `${localHint} ${anotherTitle}`
+    const compactChips = geometry !== null && geometry.width < 360
+    const adoptLabel = compactChips ? 'Tab' : t(willSend ? 'ghost.send' : 'ghost.adopt')
+    const stableAdoptMinWidth = sendOnTab && !compactChips
+      ? `${Math.max(t('ghost.adopt').length, t('ghost.send').length) + 2}ch`
+      : undefined
     const ghost = visible && geometry !== null
       ? h(
           'div',
@@ -735,15 +819,12 @@ export function createOverlayComponent(react, runtime, t) {
             'data-nmp-source': currentSource,
             'data-composer-ghost': showGhost ? GHOST_MARKER : undefined,
             'aria-hidden': !showGhost ? 'true' : undefined,
-            role: 'status',
-            'aria-live': announce ? 'polite' : 'off',
-            'aria-atomic': 'true',
             style: {
               position: 'absolute',
               top: `${geometry.top}px`,
               left: `${geometry.left}px`,
               width: `${geometry.width}px`,
-              maxHeight: `${(geometry.lineHeightPx || 20) * 2}px`,
+              maxHeight: `${(geometry.lineHeightPx || 20) * 2 + 4}px`,
               display: 'flex',
               alignItems: 'flex-start',
               gap: '8px',
@@ -763,6 +844,7 @@ export function createOverlayComponent(react, runtime, t) {
           },
           h('span', {
             ref: textRef,
+            title: !fullPreview ? assist.text : undefined,
             style: {
               flex: 1,
               minWidth: 0,
@@ -772,6 +854,7 @@ export function createOverlayComponent(react, runtime, t) {
               WebkitLineClamp: 2,
               WebkitBoxOrient: 'vertical',
               overflow: 'hidden',
+              pointerEvents: !fullPreview ? 'auto' : 'none',
             },
           }, assist.text),
           env.focused ? h(
@@ -779,13 +862,14 @@ export function createOverlayComponent(react, runtime, t) {
             {
               type: 'button',
               'data-nmp-adopt': '',
-              title: t(willSend ? 'ghost.sendHint' : sendOnTab ? 'ghost.sendUnavailable' : 'ghost.adoptHint'),
+              title: `${t(willSend ? 'ghost.sendHint' : sendOnTab ? 'ghost.sendUnavailable' : 'ghost.adoptHint')} · ${t('ghost.partialHint')}`,
               'aria-label': t(willSend ? 'ghost.sendHint' : sendOnTab ? 'ghost.sendUnavailable' : 'ghost.adoptHint'),
               tabIndex: -1,
               onMouseDown: (event) => event.preventDefault(),
               onClick: () => adopt(undefined, assist),
               style: {
                 flex: 'none',
+                minWidth: stableAdoptMinWidth,
                 pointerEvents: 'auto',
                 border: '1px solid var(--dsw-alias-border-l2)',
                 borderRadius: '6px',
@@ -796,9 +880,10 @@ export function createOverlayComponent(react, runtime, t) {
                 lineHeight: '18px',
                 padding: '0 6px',
                 cursor: 'pointer',
+                textAlign: 'center',
               },
             },
-            t(willSend ? 'ghost.send' : 'ghost.adopt'),
+            adoptLabel,
           ) : h('span', {
             'data-nmp-focus-hint': '',
             style: {
@@ -846,12 +931,23 @@ export function createOverlayComponent(react, runtime, t) {
               },
             },
             ringHasLocal ? nmpSourceMark(h, currentSource, localHint) : null,
-            // With several candidates in hand, say which one is showing.
-            assist.candidates.length > 1 ? `${t('ghost.another')} ${assist.candidateIndex + 1}/${assist.candidates.length}` : t('ghost.another'),
+            compactChips
+              ? (assist.candidates.length > 1 ? `↻ ${assist.candidateIndex + 1}/${assist.candidates.length}` : '↻')
+              : (assist.candidates.length > 1 ? `${t('ghost.another')} ${assist.candidateIndex + 1}/${assist.candidates.length}` : t('ghost.another')),
           ),
         )
       : null
 
+    const srLiveRegion = showGhost && announce
+      ? h('span', {
+          role: 'status',
+          'aria-live': 'polite',
+          'aria-atomic': 'true',
+          style: { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clip: 'rect(0 0 0 0)', whiteSpace: 'nowrap' },
+        }, assist.text)
+      : null
+
+    const retryableNotice = notice.kind === 'none' && ['timeout', 'transport', 'busy', 'stream-failed'].includes(notice.reason)
     const noticeNode = showNotice
       ? h(
           'div',
@@ -865,6 +961,9 @@ export function createOverlayComponent(react, runtime, t) {
               left: `${geometry.left}px`,
               // Leave room for the predict button at the right edge.
               width: `${Math.max(40, geometry.width - (wantButton ? 64 : 0))}px`,
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
               fontFamily: geometry.fontFamily,
               fontSize: geometry.fontSize,
               fontWeight: geometry.fontWeight,
@@ -874,13 +973,57 @@ export function createOverlayComponent(react, runtime, t) {
               fontStyle: 'italic',
               whiteSpace: 'nowrap',
               overflow: 'hidden',
-              textOverflow: 'ellipsis',
               pointerEvents: 'none',
               userSelect: 'none',
               zIndex: 2,
             },
           },
-          noticeText,
+          h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } }, noticeText),
+          notice.kind === 'predicting'
+            ? h('button', {
+                type: 'button',
+                'data-nmp-cancel-predict': '',
+                tabIndex: -1,
+                onMouseDown: (event) => event.preventDefault(),
+                onClick: () => runtime.cancelInflight(),
+                style: {
+                  flex: 'none',
+                  pointerEvents: 'auto',
+                  fontStyle: 'normal',
+                  border: '1px solid var(--dsw-alias-border-l2)',
+                  borderRadius: '6px',
+                  background: 'var(--dsw-alias-bg-layer-1)',
+                  color: 'var(--dsw-alias-label-tertiary)',
+                  font: 'inherit',
+                  fontSize: '11px',
+                  lineHeight: '18px',
+                  padding: '0 6px',
+                  cursor: 'pointer',
+                },
+              }, `${t('ghost.cancel')} (Esc)`)
+            : retryableNotice
+              ? h('button', {
+                  type: 'button',
+                  'data-nmp-retry-predict': '',
+                  tabIndex: -1,
+                  onMouseDown: (event) => event.preventDefault(),
+                  onClick: () => runtime.predictNow(),
+                  style: {
+                    flex: 'none',
+                    pointerEvents: 'auto',
+                    fontStyle: 'normal',
+                    border: '1px solid var(--dsw-alias-border-l2)',
+                    borderRadius: '6px',
+                    background: 'var(--dsw-alias-bg-layer-1)',
+                    color: 'var(--dsw-alias-label-secondary)',
+                    font: 'inherit',
+                    fontSize: '11px',
+                    lineHeight: '18px',
+                    padding: '0 6px',
+                    cursor: 'pointer',
+                  },
+                }, t('ghost.retry'))
+              : null,
         )
       : null
 
@@ -891,6 +1034,7 @@ export function createOverlayComponent(react, runtime, t) {
         'data-nmp-anchor': '',
         style: { position: 'absolute', top: 0, left: 0, right: 0, height: 0, pointerEvents: 'none' },
       },
+      srLiveRegion,
       ghost,
       noticeNode,
       notice.kind === 'send-feedback' && notice.sessionId === sessionId

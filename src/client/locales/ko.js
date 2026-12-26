@@ -444,4 +444,9 @@ export const NMP_LOCALE_KO = {
   "settings.mainPrefixCheckRedact": "가림 해제됨",
   "settings.mainPrefixCheckHost": "호스트 지원",
   "settings.mainPrefixCheckLog": "로그 제외됨",
+  "ghost.cancel": "취소",
+  "ghost.retry": "재시도",
+  "ghost.partialHint": "Ctrl+→ 부분 채택",
+  "reason.unknown": "알 수 없는 오류",
+  "settings.mainPrefixCheckRoute": "경로 일치(세션 모델 권장)",
 }
