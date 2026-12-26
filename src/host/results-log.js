@@ -87,11 +87,18 @@ export function matchScore(suggestion, message) {
     }
   }
   const editRatio = 1 - distance / maxLength
+  // F06 / N18: Detect negation/permission polarity reversal (e.g. "提交并推送" vs "不要提交并推送")
+  // so a 91% character-overlap opposite instruction is never counted as an effective send!
+  const negRe = /(?:不要|先别|别|暂不|禁止|不得|不准|don['’]?t|do not|never)/iu
+  const sugNeg = negRe.test(String(suggestion ?? ''))
+  const msgNeg = negRe.test(String(message ?? ''))
+  const intentReversed = sugNeg !== msgNeg
   return {
     exact: a.length === b.length && prefixChars === a.length,
     prefixChars,
     editRatio: Math.max(0, Math.min(1, editRatio)),
     scoreExact,
+    intentReversed,
     suggestionGraphemes: a.length,
     userGraphemes: b.length,
   }
@@ -303,9 +310,11 @@ export function createResultsLog(options) {
   }
 
   function prunePending() {
-    const cutoff = now() - PENDING_TTL_MS
+    const nowMs = now()
     for (const [id, entry] of pending) {
-      if (entry.at < cutoff) pending.delete(id)
+      // N18 / R44: Exact expiry at `now >= expiresAt` (T-1ms valid, T exact expired, T+1ms expired).
+      const exp = typeof entry.expiresAt === 'number' ? entry.expiresAt : entry.at + PENDING_TTL_MS
+      if (nowMs >= exp) pending.delete(id)
     }
     while (pending.size > MAX_PENDING) {
       const oldest = pending.keys().next().value
@@ -570,12 +579,17 @@ export function createResultsLog(options) {
     // "shown" and the outcome already reported would be lost, and the page reports
     // "shown" only once per suggestion.
     if (suggestionId !== '' && ring.length > 0 && !pending.has(suggestionId)) {
+      const createdAt = now()
+      const expiresAt = typeof input.expiresAt === 'number' && Number.isFinite(input.expiresAt)
+        ? Math.min(input.expiresAt, createdAt + PENDING_TTL_MS)
+        : createdAt + PENDING_TTL_MS
       pending.set(suggestionId, {
         hash: hashId(suggestionId),
         ring,
         sessionId: typeof input.sessionId === 'string' ? input.sessionId : '',
         turnKey: typeof input.turnKey === 'string' ? input.turnKey : '',
-        at: now(),
+        at: createdAt,
+        expiresAt,
         shown: false,
         measuredShown: false,
         inferredShown: false,
@@ -691,7 +705,16 @@ export function createResultsLog(options) {
     let chosen = null
     for (const [id, entry] of pending) {
       if (entry.sessionId !== sessionId || entry.matched || !entry.shown) continue
-      if (chosen === null || entry.at > chosen.entry.at) chosen = { id, entry }
+      // Prefer explicitly accepted offer over unaccepted sibling; break ties by most recent (>=).
+      const entryAccepted = entry.accepted !== null
+      const chosenAccepted = chosen !== null && chosen.entry.accepted !== null
+      if (
+        chosen === null ||
+        (entryAccepted && !chosenAccepted) ||
+        (entryAccepted === chosenAccepted && entry.at >= chosen.entry.at)
+      ) {
+        chosen = { id, entry }
+      }
     }
     if (chosen === null) return { matched: false }
     const entry = chosen.entry
@@ -708,10 +731,17 @@ export function createResultsLog(options) {
     if (score !== null && uncertainCandidate && !score.exact) score = { ...score, scoreExact: false }
     const key = normalizePhraseKey(text)
     const localHit = entry.ring.find((candidate) => candidate.source !== 'model' && normalizePhraseKey(candidate.text) === key)
-    entry.matched = true
-    // 匹配完成：本记录不再需要候选正文。只保留来源/索引等最小元数据，晚到的去向回报
-    // 仍能判断“采纳的是 model / habit / pinned 的哪一条”。过期与容量淘汰继续兜底。
-    entry.ring = entry.ring.map((candidate) => ({ source: candidate.source }))
+    // F06 / N18 / R38: Whole-turn settlement! The first qualifying human message in
+    // this session settles the active turn AND closes all sibling/older pending offers
+    // in the same session so an earlier auto suggestion A can NEVER match a second message
+    // after manual B was already sent, and strips candidate text from chosen + siblings.
+    for (const [otherId, other] of pending) {
+      if (other.sessionId !== sessionId || other.matched) continue
+      if (otherId === chosen.id || (entry.turnKey !== '' && other.turnKey === entry.turnKey) || other.at <= entry.at) {
+        other.matched = true
+        other.ring = other.ring.map((candidate) => ({ source: candidate.source }))
+      }
+    }
     const line = { kind: 'match', g: entry.hash }
     if (score === null) {
       line.nomodel = true
@@ -721,6 +751,7 @@ export function createResultsLog(options) {
       line.prefix = score.prefixChars
       line.edit = Math.round(score.editRatio * 1000) / 1000
       line.editExact = score.scoreExact
+      if (score.intentReversed === true) line.rev = true
       line.ulen = score.userGraphemes
       line.slen = score.suggestionGraphemes
     }

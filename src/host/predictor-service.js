@@ -54,9 +54,10 @@ import { NO_REASONING_EFFORTS } from './budget-ledger.js'
 import { produceFixedSuggestion, PROVIDER_KIND as FIXED_PROVIDER_KIND } from './fake-provider.js'
 import { createDiagnostics } from './diagnostics.js'
 import { createRequestRegistry } from './request-registry.js'
-import { semanticViolation } from './semantic-filter.js'
+import { classifyDisplayDecision, semanticViolation } from './semantic-filter.js'
 import { createSessionState } from './session-state.js'
 import { sanitizeReasonCode } from './usage-accounting.js'
+import { trimMessages } from './context-builder.js'
 
 const REQUEST_MEMORY_MS = 30 * 1000
 const MAX_REQUEST_MEMORY = 200
@@ -268,11 +269,30 @@ export function createPredictorService(options) {
   function cachedOffer(cacheKey) {
     const entry = resultCache.get(cacheKey)
     if (entry === undefined) return undefined
-    if (entry.expiresAt <= now()) {
+    if (entry.expiresAt <= now() || (typeof entry.suggestionId === 'string' && !sessionState.isOfferValid(entry.suggestionId))) {
       resultCache.delete(cacheKey)
       return undefined
     }
     return entry
+  }
+
+  /** N04 / N18 / R10 / R44: Return only non-expired, still-valid model texts for manual history. */
+  function validOfferedTexts(turnKey) {
+    const raw = offeredTexts.get(turnKey)
+    if (!Array.isArray(raw) || raw.length === 0) return []
+    const nowMs = now()
+    const valid = raw.filter((entry) => {
+      if (entry === null || typeof entry !== 'object') return false
+      if (typeof entry.text !== 'string' || entry.text === '') return false
+      if (typeof entry.expiresAt !== 'number' || entry.expiresAt <= nowMs) return false
+      if (typeof entry.suggestionId === 'string' && entry.suggestionId !== '' && !sessionState.isOfferValid(entry.suggestionId)) {
+        return false
+      }
+      return true
+    })
+    if (valid.length === 0) offeredTexts.delete(turnKey)
+    else if (valid.length !== raw.length) offeredTexts.set(turnKey, valid)
+    return valid.map((entry) => entry.text)
   }
 
   /** 权威身份键：会话 + 完成事件 seq + 客户端回合标识 + 触发方式（B05：自动/手动各一次）。 */
@@ -315,20 +335,25 @@ export function createPredictorService(options) {
   /**
    * 本机短语：会话里重复发过的短消息（habitSuggestions）和固定短语（pinnedPhrases），
    * 按这个顺序，跟在模型候选之后。和模型候选、彼此之间按 normalizePhraseKey 去重，
-   * 最多 LOCAL_PHRASES_MAX 条。每一条都过 validateSuggestionText。只读本机会话，
-   * 从不发给模型，也不进入 offeredTexts（那份列表会告诉模型“已经给过什么”）。
+   * 最多 LOCAL_PHRASES_MAX 条。每一条都过 validateSuggestionText 及 N02/N12/N19 限制检查。
+   * 缺限制证据时，高影响短语自动退出默认环和回退，保留用户配置原文不变。
    * @param {object} request
    * @param {string[]} modelTexts - 同一条结果里模型给出的候选。
+   * @param {object} [filterContext] - N02/N19 当前回合限制与询问语境（缺省按 evidenceStatus:'missing' 从严）。
    * @returns {Promise<{text: string, source: string}[]>}
    */
-  async function localPhrases(request, modelTexts) {
+  async function localPhrases(request, modelTexts, filterContext) {
     const config = effective.config
     const taken = new Set(modelTexts.map((text) => normalizePhraseKey(text)))
+    const ctx = filterContext !== undefined && filterContext !== null ? filterContext : { evidenceStatus: 'missing' }
+    const finalAssistantText = typeof ctx.finalAssistantText === 'string' ? ctx.finalAssistantText : ''
     const out = []
     const add = (text, source) => {
       if (out.length >= LOCAL_PHRASES_MAX || typeof text !== 'string') return
       const validated = validateSuggestionText(text, { maxGraphemes: config.maxSuggestionGraphemes })
       if (!validated.ok) return
+      const decision = classifyDisplayDecision(validated.text, finalAssistantText, ctx)
+      if (decision.decision === 'forbid') return
       const key = normalizePhraseKey(validated.text)
       if (key === '' || taken.has(key)) return
       taken.add(key)
@@ -353,15 +378,15 @@ export function createPredictorService(options) {
 
   /**
    * 手动预测、模型没有给出建议时的回退：只含本机短语的 offer（`fallback: true`，
-   * `text` 是第一条短语）。没有短语时返回 null，照原样回答“没有建议”。
+   * `text` 是第一条短语）。没有合乎 N02/N19 限制的安全短语时返回 null。
    * 这里不调用模型、不碰账本，所以不占用次数也不计入每日额度。
    */
-  async function localFallback(request, result, staleReason) {
+  async function localFallback(request, result, staleReason, filterContext) {
     if (request.trigger !== 'manual' || !fallbackEligible(result)) return null
-    const local = await localPhrases(request, [])
+    const local = await localPhrases(request, [], filterContext)
     if (local.length === 0 || staleReason() !== '') return null
     diagnostics.count('localFallbacks')
-    diagnostics.record('local-fallback', { phrases: local.length, modelResult: result.kind, reason: result.reason })
+    diagnostics.record('local-fallback', { phrases: local.length, modelResult: result.kind, reason: sanitizeReasonCode(result.reason ?? '') })
     return {
       kind: RESULT_OFFER,
       suggestionId: randomId(),
@@ -448,32 +473,64 @@ export function createPredictorService(options) {
       overBudget: context.overBudget === true ? true : undefined,
       redactions: context.redactions,
     })
-    // 2) 路由 + 预算预留（先写盘再调用模型）。
-    const route = modelProvider.resolveRoute(config, context.modelSelection)
-    if (route.ok !== true) {
+    // 2) 路由锁定 + 完整预算终检（N05 / N08：预留前获取最终路由与真实模板/手动历史开销）。
+    const resolvedRoute = modelProvider.resolveRoute(config, context.modelSelection)
+    if (resolvedRoute.ok !== true) {
       diagnostics.count('unavailable')
-      return { kind: 'unavailable', reason: route.reason }
+      return { kind: 'unavailable', reason: resolvedRoute.reason }
     }
-    // 多条候选：一次调用要最多 3 条，输出预算相应放宽（三条各 40 字约 150 token）。
-    // 只用于手动触发（第一次手动和“换一条”）。自动预测保持单条：真实模型对照里，
-    // 多条格式让模型几乎不再弃权（30 个样本里给出建议的从 18 个变成 27 个），
-    // 准确度没有提高，会把“没把握就沉默”这一点抹掉（eval/candidates-eval.json）。
     const candidateCount = config.multiCandidates === true && request.trigger === 'manual' ? candidateLimit(config) : 1
     const callConfig = candidateCount > 1
       ? { ...config, maxOutputTokens: Math.max(Number(config.maxOutputTokens) || 0, MULTI_CANDIDATE_OUTPUT_TOKENS, candidateCount * OUTPUT_TOKENS_PER_CANDIDATE) }
       : config
-    // “换一条”：把这一回合已经给过的建议列给模型，要求换一个方向。
-    const earlier = request.trigger === 'manual' ? offeredTexts.get(turnKeyFor(request)) ?? [] : []
-    // 手动触发（包括第一次）都追加说明：用户主动要，就尽量给，不要沉默。
-    const input = request.trigger === 'manual' ? `${context.input}${buildManualSuffix(earlier)}` : context.input
+    // Pre-reservation route prepare (no generation / no side effects): locks final route & maxTokens before reserving!
+    let preparedHandle = null
+    let route = resolvedRoute
+    let modelWindow = 0
+    if (typeof modelProvider.prepareOnly === 'function') {
+      const prep = await modelProvider.prepareOnly({ route: resolvedRoute, config: callConfig, signal })
+      if (!prep.ok) {
+        diagnostics.count('unavailable')
+        return { kind: 'unavailable', reason: prep.reason }
+      }
+      preparedHandle = prep
+      route = prep.route
+      if (Number.isFinite(prep.modelInfo?.contextWindow) && prep.modelInfo.contextWindow > 0) {
+        modelWindow = prep.modelInfo.contextWindow
+      }
+    }
+    // “换一条”：仅取同一回合内仍未过期且宿主仍认可有效的模型候选（N04 / N18 / R10 / R44）。
+    const earlier = request.trigger === 'manual' ? validOfferedTexts(turnKeyFor(request)) : []
+    const manualSuffix = request.trigger === 'manual' ? buildManualSuffix(earlier) : ''
+    let baseInput = context.input
+    let input = request.trigger === 'manual' ? `${baseInput}${manualSuffix}` : baseInput
     const system = buildSystemPrompt({ candidates: candidateCount })
-    // 预留按真正要发送的内容估算：手动预测追加的说明和多条候选的提示词也算在内
-    // （上下文的估算只含单条提示词和对话片段，是裁剪用的）。
-    const finalInputTokens = Math.max(Number(context.estimatedTokens) || 0, estimateTokens(system) + estimateTokens(input) + 24)
-    // F080-02：把“最终真正发送的输入”和裁剪目标分开报告。是否在超目标时弃权或回退
-    // 取决于 D01（尚未决策）；当前策略分支是“允许并显式标记”，不能再显示为静默超限。
+    const defaultSystemTokens = estimateTokens(buildSystemPrompt())
+    const actualSystemTokens = estimateTokens(system)
+    const manualExtraTokens = Math.max(0, actualSystemTokens - defaultSystemTokens) + estimateTokens(manualSuffix)
+    let finalInputTokens = Math.max(Number(context.estimatedTokens) || 0, actualSystemTokens + estimateTokens(input) + 24)
     const targetInputTokens = Number(config.targetInputTokens) > 0 ? Number(config.targetInputTokens) : 0
-    const finalOverBudget = targetInputTokens > 0 && finalInputTokens > targetInputTokens
+    // N05: If manual suffix / multi-candidate template pushed a fittable request over targetInputTokens,
+    // do ONE bounded local re-trim reserving the exact extra overhead (without raising user limits!).
+    if (targetInputTokens > 0 && finalInputTokens > targetInputTokens && manualExtraTokens > 0 && Array.isArray(context.fullMessages)) {
+      const adjustedTarget = targetInputTokens - manualExtraTokens
+      if (adjustedTarget >= 200) {
+        const retrimmed = trimMessages(context.fullMessages, {
+          maxMessages: config.contextMessages,
+          maxCodePoints: config.maxContextCodePoints,
+          targetInputTokens: adjustedTarget,
+          turnFacts: context.turnFacts,
+        })
+        if (retrimmed.messages.length > 0 && retrimmed.messages.at(-1)?.role === 'assistant') {
+          baseInput = retrimmed.input
+          input = `${baseInput}${manualSuffix}`
+          finalInputTokens = actualSystemTokens + estimateTokens(input) + 24
+        }
+      }
+    }
+    const effectiveMaxOutput = Math.max(1, Number(preparedHandle?.config?.maxTokens ?? callConfig.maxOutputTokens) || 256)
+    const overContextWindow = modelWindow > 0 && (finalInputTokens + effectiveMaxOutput > modelWindow)
+    const finalOverBudget = (targetInputTokens > 0 && finalInputTokens > targetInputTokens) || overContextWindow
     diagnostics.record('final-request', {
       trigger: request.trigger,
       candidates: candidateCount,
@@ -484,11 +541,9 @@ export function createPredictorService(options) {
     if (finalOverBudget) diagnostics.count('finalOverBudget')
     const estimate = {
       inputTokens: finalInputTokens,
-      maxOutputTokens: Math.max(1, Number(callConfig.maxOutputTokens) || 256),
+      maxOutputTokens: effectiveMaxOutput,
     }
-    // D01（用户决定 B2）：最终请求估算超过 targetInputTokens 时不再派发模型。
-    // 自动请求直接弃权；手动请求由外层 localFallback 回退为本机短语，没有短语时
-    // 仍弃权。这里在写账本预留之前返回，所以不占用预测次数，也不产生模型调用。
+    // D01（用户决定 B2）：最终请求估算超过 targetInputTokens（或模型有效窗口）时零预留、零派发。
     if (finalOverBudget) {
       diagnostics.record('context-over-budget', {
         trigger: request.trigger,
@@ -497,7 +552,7 @@ export function createPredictorService(options) {
         targetInputTokens,
       })
       diagnostics.count('abstains')
-      return { kind: RESULT_ABSTAIN, reason: 'context-over-budget' }
+      return { kind: RESULT_ABSTAIN, reason: 'context-over-budget', filterContext: { ...(context.constraints ?? {}), finalAssistantText: context.messages.at(-1)?.text ?? '' } }
     }
     let reservation
     if (ledger !== null) {
@@ -552,6 +607,7 @@ export function createPredictorService(options) {
         input,
         config: callConfig,
         route,
+        preparedHandle,
         signal: combinedSignal,
       })
     } catch {
@@ -634,20 +690,24 @@ export function createPredictorService(options) {
         diagnostics.record('output-reject', { reason: parsed.reason })
         return { kind: 'abstain', reason: `output-${parsed.reason}` }
       }
-      if (parsed.suggestions.length === 0) {
-        diagnostics.record('model-abstained', { elapsedMs })
-        return { kind: 'abstain', reason: 'model-abstained' }
-      }
-      // O03: 严格 JSON 之后再做保守语义过滤；每一条单独判断，命中的那条丢弃。
+      // N02 / N12: 严格 JSON 之后结合当前回合用户限制与询问语境执行权限与语义过滤。
       const finalAssistantText = context.messages.length > 0 && context.messages[context.messages.length - 1].role === 'assistant'
         ? context.messages[context.messages.length - 1].text
         : ''
+      const filterContext = {
+        ...(context.constraints ?? { evidenceStatus: 'readable' }),
+        finalAssistantText,
+      }
+      if (parsed.suggestions.length === 0) {
+        diagnostics.record('model-abstained', { elapsedMs })
+        return { kind: 'abstain', reason: 'model-abstained', filterContext }
+      }
       let firstViolation = null
       const passed = []
       for (const candidate of parsed.suggestions) {
-        const violation = semanticViolation(candidate, finalAssistantText)
-        if (violation !== null) {
-          if (firstViolation === null) firstViolation = violation
+        const decision = classifyDisplayDecision(candidate, finalAssistantText, filterContext)
+        if (decision.decision !== 'allow') {
+          if (firstViolation === null) firstViolation = decision.reason || 'semantic-rejected'
           continue
         }
         passed.push(candidate)
@@ -655,31 +715,33 @@ export function createPredictorService(options) {
       if (passed.length === 0) {
         diagnostics.count('outputRejects')
         diagnostics.record('output-reject', { reason: `semantic-${firstViolation}` })
-        return { kind: 'abstain', reason: `semantic-${firstViolation}` }
+        return { kind: 'abstain', reason: `semantic-${firstViolation}`, filterContext }
       }
       // 明确的“换一条”（第 2、3 次手动）只保留没给过的；全都给过就当作没有新建议。
       // 第一次手动不这样处理：之前那条可能是自动预测出来、用户根本没看到的。
       const fresh = request.attempt > 0 ? passed.filter((candidate) => !earlier.includes(candidate)) : passed
       if (fresh.length === 0) {
         diagnostics.record('model-abstained', { elapsedMs, reason: 'repeated' })
-        return { kind: 'abstain', reason: 'repeated-suggestion' }
+        return { kind: 'abstain', reason: 'repeated-suggestion', filterContext }
       }
       diagnostics.count('offers')
       return {
         kind: 'offer',
         text: fresh[0],
         alternatives: fresh.slice(1),
+        filterContext,
         meta: { provider: outcome.route.provider, model: outcome.route.model, effort: outcome.effort, elapsedMs },
       }
     }
+    const failFilterContext = { ...(context.constraints ?? { evidenceStatus: 'readable' }), finalAssistantText: context.messages.at(-1)?.text ?? '' }
     if (outcome.kind === 'abstain') {
       diagnostics.count('abstains')
       diagnostics.record('model-abstain', { reason: sanitizeReasonCode(outcome.reason), elapsedMs })
-      return { kind: 'abstain', reason: outcome.reason }
+      return { kind: 'abstain', reason: outcome.reason, filterContext: failFilterContext }
     }
     diagnostics.count('unavailable')
     diagnostics.record('model-unavailable', { reason: sanitizeReasonCode(outcome.reason), elapsedMs })
-    return { kind: 'unavailable', reason: outcome.reason }
+    return { kind: 'unavailable', reason: outcome.reason, filterContext: failFilterContext }
   }
 
   /** 把生产任务结果落成协议 result（offer 需要 suggestionId/expiresAt）。 */
@@ -728,6 +790,7 @@ export function createPredictorService(options) {
         text: isOffer && !fallback ? result.text : undefined,
         alternatives: isOffer && !fallback && Array.isArray(result.alternatives) ? result.alternatives : undefined,
         local: isOffer && Array.isArray(result.local) ? result.local : undefined,
+        expiresAt: isOffer ? result.expiresAt : undefined,
         fallback,
         cached: extra?.cached === true,
         callId: extra?.cached === true ? undefined : meta?.callId,
@@ -859,8 +922,8 @@ export function createPredictorService(options) {
       if (!persistedCredit || !registry.hasCredit(turnKey, request.trigger, effective.config.manualLimit)) {
         diagnostics.count('stale')
         const refused = { kind: RESULT_STALE, reason: 'already-requested' }
-        // The user asked, the model will not be called again on this reply: their own phrases still can be offered.
-        const fallback = await localFallback(request, refused, staleReason)
+        // The user asked, the model will not be called again on this reply: only N19-safe local phrases can be offered (no context read -> evidenceStatus: 'missing').
+        const fallback = await localFallback(request, refused, staleReason, { evidenceStatus: 'missing' })
         if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
         const after = staleReason()
         return respond(after ? { kind: RESULT_STALE, reason: after } : fallback ?? refused)
@@ -892,20 +955,23 @@ export function createPredictorService(options) {
         if (reason) return { kind: RESULT_STALE, reason }
         if (productionSignal.aborted) return { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }
         let result = materialize(outcome)
+        const filterContext = outcome?.filterContext ?? (isFixedTestMode(effective.config) ? { evidenceStatus: 'readable' } : { evidenceStatus: 'missing' })
         if (result.kind === RESULT_OFFER) {
-          // The user's own phrases go behind the model's candidates.
-          const local = await localPhrases(request, [result.text, ...(result.alternatives ?? [])])
+          // The user's own phrases go behind the model's candidates (filtered by N02/N19).
+          const local = await localPhrases(request, [result.text, ...(result.alternatives ?? [])], filterContext)
           const after = staleReason()
           if (after) return { kind: RESULT_STALE, reason: after }
           if (productionSignal.aborted) return { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }
           if (local.length > 0) result = { ...result, local }
-          // Only model candidates are remembered for "another one": the model is told
-          // what it already said, never the user's phrases.
-          const earlier = offeredTexts.get(turnKey) ?? []
-          const added = [result.text, ...(result.alternatives ?? [])].filter((text) => !earlier.includes(text))
-          if (added.length > 0) offeredTexts.set(turnKey, [...earlier, ...added].slice(-9))
+          // Only model candidates are remembered for "another one", WITH original suggestionId & expiresAt (N04/N18/R44).
+          const existingEntries = (offeredTexts.get(turnKey) ?? []).filter((e) => e && e.expiresAt > now())
+          const existingTexts = new Set(existingEntries.map((e) => e.text))
+          const added = [result.text, ...(result.alternatives ?? [])]
+            .filter((text) => !existingTexts.has(text))
+            .map((text) => ({ text, suggestionId: result.suggestionId, expiresAt: result.expiresAt }))
+          if (added.length > 0) offeredTexts.set(turnKey, [...existingEntries, ...added].slice(-9))
         } else {
-          const fallback = await localFallback(request, result, staleReason)
+          const fallback = await localFallback(request, result, staleReason, filterContext)
           if (productionSignal.aborted) return { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }
           if (fallback !== null) result = fallback
         }

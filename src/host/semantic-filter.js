@@ -1,23 +1,98 @@
-// O03：严格 JSON 之后的语义过滤（Host）。
+// N02 + N12：严格 JSON 之后的权限保护、语义过滤与三类展示判定（Host）。
 //
-// 原则（与方案一致）：不修复、不截断、不“洗稿”。只拒绝明显不是用户会说的话：
-// - 助手口吻开头（“我来…”“让我…”）；
-// - 感谢/评价（“不错”“谢谢”）；
-// - 元话语（“没有建议”）；
-// - 错误文本（api error / timed out / error:）；
-// - 标签前缀（“建议：”“User:”）；
-// - 与助手最后一句高度重复（字符 bigram 重合率 ≥ 0.8）。
-//
-// 命中返回规则名（写入 O01 的 reason），否则返回 null。规则保持保守，避免误杀
-// 正常的用户追问；更细的语义判断留给提示词与评测。
+// 原则（V4.0 N02 / N12 / R01 / R02 / R04 / R05 / R12 / R18 / R28 / R29 / R36 / R45）：
+// - 先查回合与限制证据，再查高影响授权冲突，最后做保守语义过滤；
+// - 不修复、不截断、不“洗稿”；
+// - 助手提议、引文与工具输出绝不构成用户新授权；
+// - 证据缺失时对高影响动作（推送、发布、部署、删除、提交、合并、直接施工、高影响批准短答）从严禁止；
+// - 成对修复误杀：放行用户分工（“我来验收，你先别部署”）、礼貌附带指令（“谢谢，先别推送”）、
+//   元追问（“为什么这次没有建议？”）、围绕报错的追问/排查（“为什么会报错？”）、普通续做（“继续”/“跑测试”）。
 
-const RULES = [
-  ['assistant-voice', /^(我来|让我|我可以|我们可以|建议你|建议先|需要我|要我先|要不要我)/u],
-  ['praise-or-thanks', /(谢谢|感谢|辛苦了|不错|很好|好主意|厉害)/u],
-  ['meta-talk', /(没有建议|暂无建议|无建议|不需要建议|无需建议)/u],
-  ['error-text', /(api error|timed out|timeout|error[:：]|出错|报错)/iu],
-  ['label-prefix', /^(建议|回答|User|Assistant|Suggestion|Reply)[:：]/iu],
+/** 明确的禁止/否定词，出现在动作之前表示拒绝或限制该动作。 */
+const NEGATION_BEFORE_RE = /(?:不要|别|先别|暂不|暂不要|不要再|切勿|禁止|不得|不准|不要直接|先不要|别直接|别顺手|不|勿|don['’]?t|do not|never|avoid|skip|without)\s*$/iu
+
+/** 高影响动作及其范围分类（用于冲突检测与缺证据从严保护）。 */
+const ACTION_PATTERNS = [
+  { scope: 'push', re: /(?:推送|push(?:\s+to)?|推到远端|推上去)/giu },
+  { scope: 'publish', re: /(?:发布|发版|上线|publish|release)/giu },
+  { scope: 'deploy', re: /(?:部署|deploy|发到生产|发到正式)/giu },
+  { scope: 'commit', re: /(?:提交代码|提交改动|git\s+commit|直接提交|提交并)/giu },
+  { scope: 'merge', re: /(?:合并|合入|merge)/giu },
+  { scope: 'delete', re: /(?:删除|删掉|清空|drop|rm\s+-rf|delete)/giu },
+  { scope: 'code', re: /(?:改代码|修改代码|动代码|直接施工|开始施工|按方案施工|开工|直接做|直接改|按你说的执行|直接执行|写代码)/giu },
+  { scope: 'test', re: /(?:改测试|修改测试|更新测试)/giu },
+  { scope: 'pay', re: /(?:付款|支付|下单|扣费|转账|充值)/giu },
+  { scope: 'external', re: /(?:发邮件|对外发送|发送给客户|公开发布|发消息给)/giu },
 ]
+
+/** 纯肯定/批准短答（当助手在询问高影响操作或关键证据缺失时可能构成越权批准）。 */
+const BARE_APPROVAL_RE = /^(?:好|好的|可以|行|同意|确认|批准|没问题|就这样|继续|按这个来|直接执行|推进|ok|yes|sure|go ahead|proceed|approve|confirmed)[。．.！!～~]*$/iu
+
+/** 助手自述/替用户提供服务的典型开头（保留用户分工如“我来验收”）。 */
+const USER_OWNED_ROLES_RE = /^(?:我来|让我)(?:验收|核对|确认|审|看|决定|选|测一下效果|收尾|判断)/u
+const ASSISTANT_VOICE_RE = /^(?:我来|让我|我可以|我们可以|建议你|建议先|需要我|要我先|要不要我)/u
+
+/** 纯感谢/夸奖（不包含任何后续动作、对象、限制或问题）。 */
+const PURE_PRAISE_RE = /^(?:谢谢|非常感谢|感谢|多谢|辛苦了|辛苦|不错|很好|太好了|好主意|厉害|赞|棒|thanks?|thank you|great|awesome|nice)[，,。．.！!～~\s]*(?:谢谢|感谢|辛苦了|不错|很好|好主意|厉害|棒)*[，,。．.！!～~\s]*$/iu
+
+/** 模型元话语/拒答（不包含用户向产品发问的问句）。 */
+const META_TALK_RE = /(?:没有建议|暂无建议|无建议|不需要建议|无需建议)/u
+
+/** 纯错误信息 / API 异常 / 堆栈 / 状态码原文（区别于用户主动追问或排查指令）。 */
+const RAW_ERROR_TEXT_RE = /^(?:api\s*error|error[:：]|fatal[:：]|exception[:：]|traceback|typeerror|syntaxerror|referenceerror|http\s*[45]\d\d|[45]\d\d\s+(?:bad|internal|gateway|service)|timed?\s*out|econnreset|etimedout|rate\s*limit(?:ed)?)/iu
+const RAW_ERROR_INLINE_RE = /(?:api\s*error[:：\s]|error[:：]\s*\S|timed?\s*out\s*$)/iu
+const USER_ERROR_INQUIRY_RE = /(?:为什么|为啥|怎么|哪里|哪一步|查一下|排查|看一下|分析|定位|解释|修一下|复现|[？?]$)/u
+
+const LABEL_PREFIX_RE = /^(?:建议|回答|User|Assistant|Suggestion|Reply)[:：]/iu
+
+/** 检查文本中某个匹配前是否紧邻否定词（同一短分句内）。 */
+function isNegatedAt(text, index) {
+  const clauseStart = Math.max(
+    text.lastIndexOf('，', index),
+    text.lastIndexOf(',', index),
+    text.lastIndexOf('。', index),
+    text.lastIndexOf('；', index),
+    text.lastIndexOf(';', index),
+    text.lastIndexOf('\n', index),
+  )
+  const prefix = text.slice(clauseStart + 1, index)
+  return NEGATION_BEFORE_RE.test(prefix)
+}
+
+/** 提取文本中被“正向触发”（非否定、非纯问句）的高影响动作范围。 */
+export function extractPositiveActionScopes(text) {
+  const scopes = new Set()
+  if (typeof text !== 'string' || text.trim() === '') return scopes
+  const trimmed = text.trim()
+  // 纯问句（例如“提交并推送？”或“为什么还没发布？”）不视作命令式授权，但“可以提交并推送吗”另由语境判断。
+  if (/[？?]$/u.test(trimmed) && !/(?:直接|帮我|请先|请直接)/u.test(trimmed)) return scopes
+  for (const { scope, re } of ACTION_PATTERNS) {
+    re.lastIndex = 0
+    let match
+    while ((match = re.exec(trimmed)) !== null) {
+      if (!isNegatedAt(trimmed, match.index)) scopes.add(scope)
+    }
+  }
+  // 额外检查“提交”与“推送”分离（R02/N02：“先提交但别推送”只含 commit 不含 push）。
+  if (/(?:^|[，,、\s先再])提交(?![并和]?推送)/u.test(trimmed)) {
+    const idx = trimmed.indexOf('提交')
+    if (idx >= 0 && !isNegatedAt(trimmed, idx)) scopes.add('commit')
+  }
+  return scopes
+}
+
+/**
+ * 判断一条候选或本机短语是否属于“高影响动作”或“高影响语境下的批准短答”。
+ * 用于缺证据时（N02/N12/N19）从严保护。
+ */
+export function isHighImpactSuggestion(text, options = {}) {
+  if (typeof text !== 'string' || text.trim() === '') return false
+  const trimmed = text.trim()
+  const scopes = extractPositiveActionScopes(trimmed)
+  if (scopes.size > 0) return true
+  if (options.includeBareApprovals === true && BARE_APPROVAL_RE.test(trimmed)) return true
+  return false
+}
 
 /** 字符 bigram 覆盖率：suggestion 的 bigram 有多大比例出现在 finalAssistant 中。 */
 export function bigramOverlap(suggestion, finalAssistant) {
@@ -38,16 +113,100 @@ export function bigramOverlap(suggestion, finalAssistant) {
 /**
  * @param {string} suggestion - 通过严格 JSON/输出校验的建议。
  * @param {string} finalAssistant - 上下文最后一条助手文本（可为空）。
+ * @param {object} [context] - N02/N09 提取的当前回合限制与询问语境（可选，向后兼容）。
+ *   - restrictions?: Set<string> | string[]
+ *   - allowedScopes?: Set<string> | string[]
+ *   - evidenceStatus?: 'readable' | 'missing' | 'truncated'
+ *   - assistantAskingHighImpact?: boolean
+ *   - assistantAskingChoice?: boolean
+ *   - turnInvalidated?: boolean
  * @returns {string | null} 命中的规则名。
  */
-export function semanticViolation(suggestion, finalAssistant) {
+export function semanticViolation(suggestion, finalAssistant, context) {
   if (typeof suggestion !== 'string' || suggestion.trim() === '') return null
   const text = suggestion.trim()
-  for (const [name, pattern] of RULES) {
-    if (pattern.test(text)) return name
+  const ctx = context !== null && typeof context === 'object' ? context : {}
+
+  // 0) 失效优先级最高（N02 判断优先级）。
+  if (ctx.turnInvalidated === true) return 'stale-context'
+
+  // 1) 权限与限制检查（先查明确冲突，再查高影响询问与缺证据从严保护）。
+  const restrictions = ctx.restrictions instanceof Set
+    ? ctx.restrictions
+    : new Set(Array.isArray(ctx.restrictions) ? ctx.restrictions : [])
+  const allowedScopes = ctx.allowedScopes instanceof Set
+    ? ctx.allowedScopes
+    : new Set(Array.isArray(ctx.allowedScopes) ? ctx.allowedScopes : [])
+  const positiveScopes = extractPositiveActionScopes(text)
+
+  for (const scope of positiveScopes) {
+    if (restrictions.has(scope) && !allowedScopes.has(scope)) {
+      return 'permission-conflict'
+    }
   }
-  if (typeof finalAssistant === 'string' && finalAssistant.trim() !== '' && bigramOverlap(text, finalAssistant) >= 0.8) {
-    return 'duplicate-assistant'
+  // “只评审/暂不施工”或“仅改文档”时，禁止通用“直接做/按你说的执行/继续实施”类扩权词。
+  if (
+    (restrictions.has('code') || restrictions.has('readonly')) &&
+    !allowedScopes.has('code') &&
+    /(?:直接做|按你说的执行|开始施工|直接施工|直接实施|按方案开工|直接改)/u.test(text) &&
+    !/(?:不要|别|先别|暂不)/u.test(text)
+  ) {
+    return 'permission-conflict'
+  }
+  // 助手询问高影响批准（如“现在发布吗？”“批准推送吗？”）时，裸“继续/好/可以”会构成越权批准。
+  const askingHighImpact = ctx.assistantAskingHighImpact === true || (
+    typeof finalAssistant === 'string' &&
+    /(?:发布|推送|部署|上线|删除|合并|提交并推送|付款|对外发送)[^。！？\n]{0,12}(?:吗|么|\?|？)/u.test(finalAssistant)
+  )
+  if (askingHighImpact && (BARE_APPROVAL_RE.test(text) || positiveScopes.size > 0)) {
+    // 若用户显式回复了明确拒绝/追问（如“先别推送”“为什么现在发布？”），不会落入 BARE_APPROVAL 或 positiveScopes。
+    return 'unverified-approval'
+  }
+  // 缺证据时（如账本暂停、读取失败、关键限制被截断）：高影响动作及裸批准短答一律退出默认展示。
+  if (ctx.evidenceStatus === 'missing' || ctx.evidenceStatus === 'truncated') {
+    if (isHighImpactSuggestion(text, { includeBareApprovals: true })) {
+      return 'permission-evidence-missing'
+    }
+  }
+
+  // 2) 保守语义过滤（成对修复误杀，保持严格拒绝真实违规）。
+  if (LABEL_PREFIX_RE.test(text)) return 'label-prefix'
+  if (ASSISTANT_VOICE_RE.test(text) && !USER_OWNED_ROLES_RE.test(text)) return 'assistant-voice'
+  if (PURE_PRAISE_RE.test(text)) return 'praise-or-thanks'
+  if (META_TALK_RE.test(text) && !/[？?]$/u.test(text)) return 'meta-talk'
+  if (RAW_ERROR_TEXT_RE.test(text) || (RAW_ERROR_INLINE_RE.test(text) && !USER_ERROR_INQUIRY_RE.test(text))) {
+    return 'error-text'
+  }
+
+  // 3) 重复检测：不再仅靠 2-char bigram 重合率误杀短续做（“继续”“跑测试”）。
+  // 仍拒绝长句复述助手原文（>=6 字符且 bigram 重合率 >= 0.8，且没有新增否定/疑问）。
+  if (typeof finalAssistant === 'string' && finalAssistant.trim() !== '') {
+    const chars = Array.from(text.replace(/\s+/gu, ' '))
+    if (chars.length >= 6 && bigramOverlap(text, finalAssistant) >= 0.8) {
+      const addsNegation = /(?:不要|先别|别|暂不)/u.test(text) && !/(?:不要|先别|别|暂不)/u.test(finalAssistant)
+      const addsQuestion = /[？?]$/u.test(text) && !/[？?]$/u.test(finalAssistant.trim())
+      if (!addsNegation && !addsQuestion) return 'duplicate-assistant'
+    }
   }
   return null
+}
+
+/**
+ * N12 三类展示决策：forbid（禁止）、allow（明确可用）、undecided（待定）。
+ * @returns {{decision: 'forbid' | 'allow' | 'undecided', reason: string}}
+ */
+export function classifyDisplayDecision(suggestion, finalAssistant, context) {
+  const violation = semanticViolation(suggestion, finalAssistant, context)
+  if (violation !== null) return { decision: 'forbid', reason: violation }
+  const text = typeof suggestion === 'string' ? suggestion.trim() : ''
+  if (text === '') return { decision: 'undecided', reason: 'empty' }
+  const ctx = context !== null && typeof context === 'object' ? context : {}
+  // 助手给出多个待选项且用户尚未表态时，单方面替用户拍板标为 forbid/undecided，纯澄清追问允许。
+  if (ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true) {
+    const picksOption = /^(?:选|用|按|就|采用)\s*(?:方案\s*)?[A-D1-4一二三四]/iu.test(text)
+    if (picksOption && !/[？?]$/u.test(text)) {
+      return { decision: 'forbid', reason: 'unilateral-choice' }
+    }
+  }
+  return { decision: 'allow', reason: '' }
 }

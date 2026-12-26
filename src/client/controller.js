@@ -272,6 +272,33 @@ export function createClientRuntime(options) {
   const OPPORTUNITY_LIMIT = 200
   /** Flag set briefly while markAccepted executes so programmatic insertion is never counted as self-input. */
   let programmaticInsertTurnKey = ''
+  /** V3.2 #1 (N18/N19/R09/R28): anchors explicitly invalidated by Host BEFORE a new view arrives. */
+  const invalidatedAnchors = new Set()
+
+  function anchorIdentityKey(env) {
+    if (env === null || env === undefined) return ''
+    return `${env.sessionId}\u0000${env.branchEpoch}\u0000${env.turnId}\u0000${env.completedEventSeq}`
+  }
+
+  function isClientHighImpactText(text) {
+    if (typeof text !== 'string' || text.trim() === '') return false
+    const t = text.trim()
+    if (/(?:推送|发布|发版|上线|部署|提交并推送|提交代码|直接提交|合并|合入|删除|删掉|清空|直接施工|开始施工|按方案施工|付款|支付|转账|对外发送|push|publish|deploy|release|delete|merge)/iu.test(t) &&
+      !/(?:不要|先别|别|暂不|禁止)/u.test(t)) return true
+    return /^(?:好|好的|可以|行|同意|确认|批准|继续|按这个来|直接执行|ok|yes|proceed)[。．.！!]*$/iu.test(t)
+  }
+
+  function invalidateAnchorNow(env, status = 'abstained', reason = 'stale-context') {
+    const key = anchorIdentityKey(env)
+    if (key !== '') addBounded(invalidatedAnchors, key)
+    const fallback = manualFallback
+    manualFallback = null
+    if (fallback !== null) reportOutcome(fallback.record.suggestionId, fallback.record.sessionId, 'closed')
+    if (env?.sessionId) offersBySession.delete(env.sessionId)
+    if (env) suspendedOffers.delete(turnKeyOf(env))
+    clearTimer()
+    setAssist({ ...INITIAL_ASSIST, status, reason, sessionId: env?.sessionId ?? '' })
+  }
 
   function registerOpportunity(env, triggerPath) {
     if (env === null || env === undefined || !env.sessionId || !env.turnId) return null
@@ -1127,10 +1154,10 @@ export function createClientRuntime(options) {
       return
     }
     const current = latestEnv
-    // The view moved on while the Host was answering: never paint this result.
+    // The view moved on while the Host was answering, or this anchor was already invalidated by Host: never paint this result.
     if (
-      !sameAnchor(current, env) || current.draftRev !== env.draftRev || !eligibility(current).ok ||
-      configStore.getSnapshot().revision !== requestedRevision
+      !sameAnchor(current, env) || current.draftRev !== env.draftRev || invalidatedAnchors.has(anchorIdentityKey(env)) ||
+      !eligibility(current).ok || configStore.getSnapshot().revision !== requestedRevision
     ) {
       setAssist({ ...INITIAL_ASSIST, status: 'abstained', reason: 'stale-view', sessionId: env.sessionId })
       return
@@ -1155,7 +1182,7 @@ export function createClientRuntime(options) {
         const previous = new Set(manualFallback.record.candidates)
         if (offerRing(result).every((entry) => previous.has(entry.text))) {
           reportOutcome(result.suggestionId, env.sessionId, 'closed')
-          endWithoutOffer({ ...INITIAL_ASSIST, status: 'abstained', reason: typeof result.modelReason === 'string' && result.modelReason !== '' ? result.modelReason : 'model-abstained', sessionId: env.sessionId })
+          endWithoutOffer({ ...INITIAL_ASSIST, status: 'abstained', reason: typeof result.modelReason === 'string' && result.modelReason !== '' ? result.modelReason : 'model-abstained', sessionId: env.sessionId }, 'abstain', result.modelReason || 'model-abstained')
           return
         }
       }
@@ -1173,11 +1200,22 @@ export function createClientRuntime(options) {
       if (['session-state-changed', 'session-paused', 'turn-accepted', 'turn-dismissed'].includes(result.reason)) {
         void refreshSessionState()
       }
-      endWithoutOffer({ ...INITIAL_ASSIST, status: 'abstained', reason: `stale:${result.reason}`, sessionId: env.sessionId })
+      // V3.2 #1 (N19/R09/R28): stale-context (and terminal/config invalidations) MUST purge old offer,
+      // cache, suspended offer, and manualFallback IMMEDIATELY — before any new view arrives!
+      if (['stale-context', 'turn-accepted', 'session-paused', 'session-state-changed', 'config-changed', 'turn-not-completed', 'unverified-completion'].includes(result.reason)) {
+        invalidateAnchorNow(env, 'abstained', `stale:${result.reason}`)
+        return
+      }
+      endWithoutOffer({ ...INITIAL_ASSIST, status: 'abstained', reason: `stale:${result.reason}`, sessionId: env.sessionId }, 'stale', result.reason)
       return
     }
     if (result.kind === 'abstain') {
-      endWithoutOffer({ ...INITIAL_ASSIST, status: 'abstained', reason: result.reason, sessionId: env.sessionId })
+      // V3.2 #1: abstain / stale-context is equally an authoritative invalidation!
+      if (result.reason === 'stale-context') {
+        invalidateAnchorNow(env, 'abstained', 'stale-context')
+        return
+      }
+      endWithoutOffer({ ...INITIAL_ASSIST, status: 'abstained', reason: result.reason, sessionId: env.sessionId }, 'abstain', result.reason)
       return
     }
     // B07: Host 并发忙时按 retryAfterMs 自动重试一次；模型失败不重试。
@@ -1205,14 +1243,20 @@ export function createClientRuntime(options) {
    * suggestion that was on screen comes back: asking for a different one and
    * getting none should not cost the one the user already had.
    */
-  function endWithoutOffer(patch) {
+  function endWithoutOffer(patch, resultKind = '', resultReason = '') {
     setAssist(patch)
     const fallback = manualFallback
     manualFallback = null
     if (fallback === null) return
     const current = latestEnv
+    // N19 / R28: When context-unavailable, never recover high-impact or approval-like fallback offers!
+    const blockedByMissingEvidence =
+      (resultReason === 'context-unavailable' || resultReason === 'context-read-failed') &&
+      isClientHighImpactText(fallback.record.text)
     if (
-      current === null || turnKeyOf(current) !== fallback.record.turnKey || fallback.record.expiresAt <= now() ||
+      blockedByMissingEvidence ||
+      current === null || invalidatedAnchors.has(anchorIdentityKey(current)) ||
+      turnKeyOf(current) !== fallback.record.turnKey || fallback.record.expiresAt <= now() ||
       fallback.record.completedEventSeq !== current.completedEventSeq || fallback.record.contextRevision !== current.contextRevision ||
       acceptedTurns.has(fallback.record.turnKey) || !eligibility(current).ok || !currentSessionVersion(fallback.record.sessionVersion)
     ) {
@@ -1523,6 +1567,7 @@ export function createClientRuntime(options) {
   function displayBlocker(env) {
     const state = assistStore.getSnapshot()
     if (conflictSource !== '' || state.status !== 'offered' || state.text === '') return 'no-current-offer'
+    if (env != null && invalidatedAnchors.has(anchorIdentityKey(env))) return 'stale-context'
     const check = eligibility(env)
     if (!check.ok) return check.reason
     if (state.expiresAt <= now()) return 'offer-expired'

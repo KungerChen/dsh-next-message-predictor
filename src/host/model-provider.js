@@ -89,28 +89,26 @@ export function createModelProvider(deps) {
   }
 
   /**
-   * 调用辅助模型。
-   * @param {{input: string, config: object, route: object, signal?: AbortSignal}} call
-   * @returns {Promise<{kind:'raw', text:string, usage?:object, finishKind:string, route:object, effort?:string, elapsedMs:number}
-   *   | {kind:'abstain', reason:string, detail?:string}
-   *   | {kind:'unavailable', reason:string, detail?:string}>}
+   * Prepare a model call without starting any stream or provider IO (N05, N08).
+   * Resolves the final route, `prepared.config` (`maxTokens`, `reasoningEffort`),
+   * and `modelInfo` BEFORE budget reservation so final token/window checks use the
+   * exact effective route.
    */
-  async function produce(call) {
-    const started = Date.now()
+  async function prepareOnly(call) {
     const llm = getLlm()
-    // `dispatched: false` on every return before the stream starts: nothing was
-    // sent to the provider, so the caller may release the budget reservation.
-    if (llm === undefined || llm === null) return { kind: 'unavailable', reason: 'llm-service-unavailable', dispatched: false }
+    if (llm === undefined || llm === null) return { ok: false, reason: 'llm-service-unavailable' }
     let route = call.route
-    if (!route.ok) return { kind: 'unavailable', reason: route.reason, dispatched: false }
-    const maxTokens = Math.max(1, Number(call.config.maxOutputTokens) || 256)
+    if (!route?.ok) return { ok: false, reason: route?.reason || 'no-route' }
+    const maxTokens = Math.max(1, Number(call.config?.maxOutputTokens) || 256)
     const signal = call.signal
-    if (signal?.aborted) return { kind: 'unavailable', reason: 'cancelled', dispatched: false }
+    if (signal?.aborted) return { ok: false, reason: 'cancelled' }
+    const allowFallback = call.allowFallback !== false
     let prepared
+    let resolvedModelInfo
     try {
       prepared = await llm.prepareCall({ provider: route.provider, model: route.model, maxTokens }, signal, (controls, model) => {
-        // 档位是为“指定模型”填写的；跟随会话模型时只当作偏好。
-        const picked = pickReasoningEffort(model, call.config.reasoningEffort, { strict: route.source === 'fixed' })
+        resolvedModelInfo = model
+        const picked = pickReasoningEffort(model, call.config?.reasoningEffort, { strict: route.source === 'fixed' })
         if (picked.ok === false) throw new Error(picked.reason)
         if (picked.effort === undefined) return controls
         return { ...controls, reasoningEffort: picked.effort }
@@ -118,9 +116,7 @@ export function createModelProvider(deps) {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       onEvent({ kind: 'llm-prepare-failed', reason: message.slice(0, 200) })
-      // O04: 固定路由不可用时回退到会话模型（只回退一次，不是模型重试）。
-      // 只对“路由不可用”类错误回退；显式配置错误（如不支持的 reasoning effort）直接报告。
-      const routeUnavailable = route.source === 'fixed' && isRouteUnavailableError(message)
+      const routeUnavailable = allowFallback && route.source === 'fixed' && isRouteUnavailableError(message)
       if (routeUnavailable) {
         const fallback = deps.getDefaultModel?.()
         if (
@@ -132,7 +128,8 @@ export function createModelProvider(deps) {
           onEvent({ kind: 'route-fallback', from: `${route.provider}/${route.model}`, to: `${fallback.provider}/${fallback.model}` })
           try {
             prepared = await llm.prepareCall({ provider: fallback.provider, model: fallback.model, maxTokens }, signal, (controls, model) => {
-              const picked = pickReasoningEffort(model, call.config.reasoningEffort, { strict: false })
+              resolvedModelInfo = model
+              const picked = pickReasoningEffort(model, call.config?.reasoningEffort, { strict: false })
               if (picked.ok === false) throw new Error(picked.reason)
               if (picked.effort === undefined) return controls
               return { ...controls, reasoningEffort: picked.effort }
@@ -140,23 +137,59 @@ export function createModelProvider(deps) {
             route = { ok: true, provider: fallback.provider, model: fallback.model, source: 'fallback-session' }
           } catch (fallbackError) {
             const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
-            return { kind: 'unavailable', reason: `fallback-failed:${fallbackMessage.slice(0, 120)}`, dispatched: false }
+            return { ok: false, reason: `fallback-failed:${fallbackMessage.slice(0, 120)}` }
           }
         } else {
-          return { kind: 'unavailable', reason: `prepare-failed:${message.slice(0, 120)}`, dispatched: false }
+          return { ok: false, reason: `prepare-failed:${message.slice(0, 120)}` }
         }
       } else {
-        return { kind: 'unavailable', reason: `prepare-failed:${message.slice(0, 120)}`, dispatched: false }
+        return { ok: false, reason: `prepare-failed:${message.slice(0, 120)}` }
       }
     }
-    if (signal?.aborted) return { kind: 'unavailable', reason: 'cancelled', dispatched: false }
+    if (signal?.aborted) return { ok: false, reason: 'cancelled' }
     if (prepared === null || typeof prepared !== 'object' || typeof prepared.stream !== 'function') {
-      return { kind: 'unavailable', reason: 'prepare-failed:no stream', dispatched: false }
+      return { ok: false, reason: 'prepare-failed:no stream' }
     }
+    const preparedConfig = prepared.config !== null && typeof prepared.config === 'object' ? prepared.config : {}
+    return {
+      ok: true,
+      prepared,
+      route,
+      plannedRoute: { provider: call.route.provider, model: call.route.model, source: call.route.source },
+      config: preparedConfig,
+      modelInfo: resolvedModelInfo ?? prepared.model ?? null,
+    }
+  }
+
+  /**
+   * 调用辅助模型。
+   * @param {{input: string, config: object, route: object, signal?: AbortSignal, preparedHandle?: object, allowFallback?: boolean}} call
+   * @returns {Promise<{kind:'raw', text:string, usage?:object, finishKind:string, route:object, effort?:string, elapsedMs:number}
+   *   | {kind:'abstain', reason:string, detail?:string}
+   *   | {kind:'unavailable', reason:string, detail?:string}>}
+   */
+  async function produce(call) {
+    const started = Date.now()
+    const signal = call.signal
+    const maxTokens = Math.max(1, Number(call.config.maxOutputTokens) || 256)
+    let prepared
+    let route
+    let plannedRoute
+    if (call.preparedHandle?.ok === true && call.preparedHandle.prepared) {
+      prepared = call.preparedHandle.prepared
+      route = call.preparedHandle.route
+      plannedRoute = call.preparedHandle.plannedRoute
+    } else {
+      const prep = await prepareOnly(call)
+      if (!prep.ok) return { kind: 'unavailable', reason: prep.reason, dispatched: false }
+      prepared = prep.prepared
+      route = prep.route
+      plannedRoute = prep.plannedRoute
+    }
+    if (signal?.aborted) return { kind: 'unavailable', reason: 'cancelled', dispatched: false }
     const preparedConfig = prepared.config !== null && typeof prepared.config === 'object' ? prepared.config : {}
     const effort = preparedConfig.reasoningEffort
     const callId = `nmp-call-${randomUUID()}`
-    const plannedRoute = { provider: call.route.provider, model: call.route.model, source: call.route.source }
     const actualRoute = { provider: route.provider, model: route.model, source: route.source }
     onEvent({
       kind: 'llm-dispatch',
@@ -263,5 +296,5 @@ export function createModelProvider(deps) {
     return { kind: 'raw', text, usage, normalizedUsage, finishKind, dispatched: true, callId, route: actualRoute, plannedRoute, effort, elapsedMs }
   }
 
-  return { produce, resolveRoute, previewRoute, pickReasoningEffort }
+  return { produce, prepareOnly, resolveRoute, previewRoute, pickReasoningEffort }
 }

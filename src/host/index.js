@@ -23,6 +23,7 @@ import { createPersistentLedger } from './budget-ledger.js'
 import { createResultsLog } from './results-log.js'
 import { createPredictorService } from './predictor-service.js'
 import { sessionStateForHost } from './session-state.js'
+import { PREDICTION_PURPOSE } from './host-feasibility.js'
 
 /**
  * Required host service: the browser HTTP carrier. Declaring it makes the
@@ -87,6 +88,19 @@ export function apply(ctx, rawConfig) {
     },
   })
   ctx.on('session/event', contextReader.noteEvent)
+  // N10: Subscribe to finalized tool results (non-text whitelisted enums only; zero mutation).
+  ctx.on('tools/result', contextReader.noteToolResult)
+  // §05 / Stage 1–2 host contract: exclude prediction auxiliary calls from DeepSeek session-log uploads
+  // so passing sessionId never appends `session-log-deepseek/delivery-accepted` to the main session.
+  const sessionLogDeepSeek = safeGet(ctx, 'sessionLogDeepSeek')
+  if (typeof sessionLogDeepSeek?.registerExclusion === 'function') {
+    try {
+      const disposeExclusion = sessionLogDeepSeek.registerExclusion((upload) => upload?.purpose === PREDICTION_PURPOSE)
+      if (typeof disposeExclusion === 'function') ctx.effect(() => disposeExclusion, 'next-message-predictor: session-log exclusion')
+    } catch {
+      /* optional host service */
+    }
+  }
 
   // 持久结果记录（O01）：每次请求一行，无正文；用户下一条消息只写匹配分数。
   const resultsLog = createResultsLog({

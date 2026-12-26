@@ -110,13 +110,17 @@ export function parseCandidatesJson(raw, options) {
 
 /**
  * Comparison key for the user's own phrases (session habit phrases and pinned
- * phrases): surrounding whitespace, runs of spaces, trailing punctuation and
- * letter case do not make two phrases different. The candidate ring is
- * de-duplicated with it, and the habit detection counts repeats with it.
+ * phrases): surrounding whitespace, runs of spaces, trailing statement punctuation
+ * and letter case do not make two phrases different. Question marks (? / ？) are
+ * preserved so a question ("提交并推送？") is never merged with an imperative command
+ * ("提交并推送") (V4.0 N19, R45).
  */
 export function normalizePhraseKey(text) {
   if (typeof text !== 'string') return ''
-  return text.trim().replace(/[ \t　]+/gu, ' ').replace(/[。．.！!？?～~，,、；;：:\s]+$/u, '').toLowerCase()
+  const trimmed = text.trim().replace(/[ \t　]+/gu, ' ')
+  const isQuestion = /[？?][。．.！!～~，,、；;：:\s]*$/u.test(trimmed)
+  const core = trimmed.replace(/[。．.！!？?～~，,、；;：:\s]+$/u, '').toLowerCase()
+  return isQuestion && core !== '' ? `${core}?` : core
 }
 
 /** UTF-8 size of a string in bytes (Node and browsers alike). */

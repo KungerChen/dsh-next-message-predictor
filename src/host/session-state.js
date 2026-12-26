@@ -5,7 +5,8 @@ import { OFFER_TTL_MS } from '../shared/config.js'
 const SESSION_STORES = Symbol.for('dsh-next-message-predictor.session-stores.v1')
 const MAX_PAUSE_SESSIONS = 4096
 const MAX_TERMINALS = 4096
-const MAX_OFFERS = 8192
+/** V4.0 N18: Authoritative bound on live offers holding temporary candidate text (200 groups). */
+export const MAX_ACTIVE_OFFER_GROUPS = 200
 const MAX_SEND_CLAIMS = 65536
 
 /**
@@ -27,11 +28,13 @@ export function sessionStateForHost(connection, profileDir) {
   return state
 }
 
-export function createSessionState({ now = Date.now } = {}) {
+export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIVE_OFFER_GROUPS } = {}) {
   const hostId = randomUUID()
   const pauses = new Map()
   const terminals = new Map()
   const projectedOffers = new Map()
+  const evictedOfferIds = new Set()
+  const offerLimit = Number.isInteger(maxActiveOffers) && maxActiveOffers > 0 ? maxActiveOffers : MAX_ACTIVE_OFFER_GROUPS
   // A granted turn is never reopened by an expiring offer, a disconnect, or a plugin reload.
   const sendClaims = new Set()
   const listeners = new Set()
@@ -88,15 +91,64 @@ export function createSessionState({ now = Date.now } = {}) {
     if (projectedOffers.has(offer.suggestionId)) return true
     prune(projectedOffers)
     prune(terminals)
+    const timestamp = now()
+    if (typeof offer.expiresAt !== 'number' || offer.expiresAt <= timestamp) return false
     const key = terminalKey(sessionId, turn)
     const previous = terminals.get(key)
-    // Keep the terminal slot available for every live offer. Releasing a
-    // slot early could let a late prediction replay an old cached offer.
-    if (projectedOffers.size >= MAX_OFFERS || (previous === undefined && terminals.size >= MAX_TERMINALS)) return false
+    if (previous === undefined && terminals.size >= MAX_TERMINALS) return false
+    // N18: Evict oldest live offer group(s) BEFORE registering the 201st group so
+    // the evicted group is immediately revoked across the Host and all windows.
+    while (projectedOffers.size >= offerLimit) {
+      const oldestId = projectedOffers.keys().next().value
+      if (oldestId === undefined) break
+      const evicted = projectedOffers.get(oldestId)
+      projectedOffers.delete(oldestId)
+      evictedOfferIds.add(oldestId)
+      if (evictedOfferIds.size > 4096) evictedOfferIds.delete(evictedOfferIds.values().next().value)
+      if (evicted !== undefined) {
+        const evictedKey = terminalKey(evicted.sessionId, evicted.turn)
+        const evictedTerm = terminals.get(evictedKey)
+        if (evictedTerm?.event !== 'accepted') {
+          terminals.set(evictedKey, {
+            event: evictedTerm?.event ?? '',
+            revision: ++sequence,
+            previousRevision: evicted.turnRevision,
+            pauseRevision: evicted.pauseRevision,
+            expiresAt: Math.max(evictedTerm?.expiresAt ?? 0, evicted.expiresAt),
+          })
+          publish(evicted.sessionId, evicted.turn)
+        }
+      }
+    }
     terminals.set(key, { ...previous, expiresAt: Math.max(previous?.expiresAt ?? 0, offer.expiresAt) })
     projectedOffers.set(offer.suggestionId, {
-      sessionId, turn, anchor, configRevision, expiresAt: offer.expiresAt, pauseRevision: state.pauseRevision, turnRevision: state.turnRevision,
+      sessionId,
+      turn,
+      anchor,
+      configRevision,
+      createdAt: timestamp,
+      expiresAt: offer.expiresAt,
+      pauseRevision: state.pauseRevision,
+      turnRevision: state.turnRevision,
     })
+    return true
+  }
+
+  /**
+   * Authoritative offer validity check (N18, R10, R44).
+   * Strictly expires at `now() >= offer.expiresAt`; independent of results-log state.
+   */
+  function isOfferValid(suggestionId, sessionId) {
+    const offer = projectedOffers.get(suggestionId)
+    if (offer === undefined) return false
+    if (sessionId !== undefined && offer.sessionId !== sessionId) return false
+    if (offer.expiresAt <= now()) {
+      projectedOffers.delete(suggestionId)
+      return false
+    }
+    const current = snapshot(offer.sessionId, offer.turn)
+    if (current.paused || current.pauseRevision !== offer.pauseRevision) return false
+    if (current.terminal === 'accepted') return false
     return true
   }
 
@@ -144,6 +196,11 @@ export function createSessionState({ now = Date.now } = {}) {
     resumedAt: (sessionId) => pauses.get(sessionId)?.resumedAt ?? 0,
     changePause,
     registerOffer,
+    isOfferValid,
+    activeOfferCount: () => {
+      prune(projectedOffers)
+      return projectedOffers.size
+    },
     sendableOffer,
     claimSend,
     finishOffer,

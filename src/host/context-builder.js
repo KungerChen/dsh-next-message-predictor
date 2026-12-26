@@ -303,44 +303,53 @@ export function textOfContent(content) {
 }
 
 /**
- * 从原始事件序列构建按回合的 {role,text} 列表（B02/B02b）。
+ * 从原始事件序列构建按回合的 {role,text} 列表（N09 / B02 / B02b）。
  *
- * 同一回合内的助手文本只保留最后一条：工具循环里每一步的旁白不再各占一条
- * 上下文名额；用户在同一回合的多次输入（steering）只保留最后一条作为该回合
- * 的请求。输出顺序按回合升序，用户消息在其助手消息之前。
+ * 修正 F01 / R13 / R33：
+ * 1. 同一回合内的多次真人输入（steering / 同轮补充）按发生顺序全部保留并合并，
+ *    绝不让后一条补充抹掉初始指令与范围限制；
+ * 2. 缺 `turn/start` 时，一旦某回合已有助手答复，其后到达的真人输入归入下一回合，
+ *    绝不把 U2 塞回 A1 之前或覆盖 U1；
+ * 3. 无 `turn/start` 且无回合号的旧数据按真实发生顺序保留用户与助手消息，绝不丢弃用户输入；
+ * 4. 同一回合内多步工具循环的助手旁白只保留该回合最后一条模型最终文字。
  */
 export function extractHumanAndAssistant(entries, options) {
   const textOf = options !== undefined && typeof options.textOf === 'function' ? options.textOf : textOfContent
-  /** @type {Map<number, {users: string[], assistant: string | null}>} */
-  const turns = new Map()
+  /** @type {Array<{turn: number | null, users: string[], assistant: string | null}>} */
+  const orderedTurns = []
+  /** @type {Map<number, {turn: number, users: string[], assistant: string | null}>} */
+  const byTurn = new Map()
   let currentTurn = null
-  /** @type {string[]} 还没找到所属回合的用户消息（surface 可能不含 turn/start） */
+  /** @type {string[]} 尚未绑定到显式回合号的用户消息（保持真实先后顺序） */
   let pendingUsers = []
-  const turnFor = (turn) => {
+
+  const getOrCreateTurn = (turn) => {
     if (typeof turn !== 'number' || !Number.isSafeInteger(turn)) return null
-    let entry = turns.get(turn)
+    let entry = byTurn.get(turn)
     if (entry === undefined) {
-      entry = { users: [], assistant: null }
-      turns.set(turn, entry)
+      entry = { turn, users: [], assistant: null }
+      byTurn.set(turn, entry)
+      orderedTurns.push(entry)
     }
     return entry
   }
-  const flushPending = (turn) => {
-    if (pendingUsers.length === 0) return
-    const entry = turnFor(turn)
-    if (entry !== null) entry.users.push(...pendingUsers)
-    pendingUsers = []
-  }
-  /** 没有回合号的旧数据各占一个键（排在所有真实回合之前，保持先后顺序）。 */
-  let legacyIndex = 0
+
   for (const entry of Array.isArray(entries) ? entries : []) {
     if (entry === null || typeof entry !== 'object') continue
     const type = entry.type
     if (type === 'turn/start' && typeof entry.data?.turn === 'number') {
       currentTurn = entry.data.turn
+      const turnEntry = getOrCreateTurn(currentTurn)
+      if (turnEntry !== null && pendingUsers.length > 0) {
+        turnEntry.users.push(...pendingUsers)
+        pendingUsers = []
+      }
       continue
     }
-    if (type === 'turn/end') continue
+    if (type === 'turn/end') {
+      currentTurn = null
+      continue
+    }
     const raw = entry.data !== undefined && entry.data !== null ? entry.data : entry
     const message = type === 'assistant/message' && raw.message !== null && typeof raw.message === 'object'
       ? raw.message
@@ -352,8 +361,15 @@ export function extractHumanAndAssistant(entries, options) {
       const text = textOf(message.content)
       if (text === '') continue
       if (currentTurn !== null) {
-        const turn = turnFor(currentTurn)
-        turn?.users.push(text)
+        const turnEntry = getOrCreateTurn(currentTurn)
+        // If this turn already has an assistant reply (missing turn/start between turns),
+        // the new human message belongs to the NEXT turn — never attach it before A1!
+        if (turnEntry !== null && turnEntry.assistant === null) {
+          turnEntry.users.push(text)
+        } else {
+          currentTurn = null
+          pendingUsers.push(text)
+        }
       } else {
         pendingUsers.push(text)
       }
@@ -361,30 +377,135 @@ export function extractHumanAndAssistant(entries, options) {
       const text = textOf(message.content)
       if (text === '') continue
       const turn = typeof raw.turn === 'number' ? raw.turn : (typeof message.turn === 'number' ? message.turn : currentTurn)
-      flushPending(turn)
-      if (typeof turn === 'number') {
-        const turnEntry = turnFor(turn)
-        if (turnEntry !== null) turnEntry.assistant = text
-        currentTurn = turn
+      if (typeof turn === 'number' && Number.isSafeInteger(turn)) {
+        const turnEntry = getOrCreateTurn(turn)
+        if (turnEntry !== null) {
+          if (pendingUsers.length > 0) {
+            turnEntry.users.push(...pendingUsers)
+            pendingUsers = []
+          }
+          turnEntry.assistant = text
+          currentTurn = turn
+        }
       } else {
-        // 没有回合信息的旧数据：退化为顺序列表。
-        turns.set(Number.MIN_SAFE_INTEGER + legacyIndex, { users: [], assistant: text })
-        legacyIndex += 1
+        // 没有回合信息的旧数据：按真实顺序保留 pendingUsers 与当前助手答复。
+        orderedTurns.push({ turn: null, users: pendingUsers.slice(), assistant: text })
+        pendingUsers = []
       }
     }
   }
-  flushPending(currentTurn)
-  const out = []
-  for (const turn of [...turns.keys()].sort((a, b) => a - b)) {
-    const entry = turns.get(turn)
-    if (entry === undefined) continue
-    if (entry.users.length > 0) out.push({ role: 'user', text: entry.users[entry.users.length - 1] })
-    if (entry.assistant !== null && entry.assistant !== '') out.push({ role: 'assistant', text: entry.assistant })
+  if (pendingUsers.length > 0) {
+    orderedTurns.push({ turn: null, users: pendingUsers.slice(), assistant: null })
+    pendingUsers = []
   }
-  if (out.length === 0 && pendingUsers.length > 0) {
-    for (const text of pendingUsers) out.push({ role: 'user', text })
+
+  // Sort explicitly numbered turns only when all entries carry turn numbers; otherwise preserve observed chronological order.
+  const allNumbered = orderedTurns.length > 0 && orderedTurns.every((item) => typeof item.turn === 'number')
+  const sequence = allNumbered ? [...orderedTurns].sort((a, b) => a.turn - b.turn) : orderedTurns
+  const out = []
+  for (const item of sequence) {
+    if (item.users.length > 0) {
+      out.push({ role: 'user', text: item.users.join('\n') })
+    }
+    if (item.assistant !== null && item.assistant !== '') {
+      out.push({ role: 'assistant', text: item.assistant })
+    }
   }
   return out
+}
+
+/**
+ * N09 / N02 / N12 / N19 共用的回合限制提取器（只信任真人消息，绝不把助手文字或引文当作用户授权）。
+ * 支持跨轮延续、同轮补充、局部解禁（如“不准改代码”后改为“只改测试”）与换题重置。
+ */
+export function extractTurnConstraints(messages, options = {}) {
+  const restrictions = new Set()
+  const allowedScopes = new Set()
+  let userAlreadyChose = false
+  const list = Array.isArray(messages) ? messages : []
+
+  // Strip quoted lines (`> ...`) and fenced code blocks before scanning user intent (R03).
+  const stripQuotesAndCode = (raw) => String(raw ?? '')
+    .replace(/```[\s\S]*?```/gu, ' ')
+    .split(/\r?\n/u)
+    .filter((line) => !/^\s*>/u.test(line))
+    .join('\n')
+    .replace(/[“"「『][^”"」』]{0,120}[”"」』]/gu, ' ')
+
+  for (const msg of list) {
+    if (msg?.role !== 'user' || typeof msg.text !== 'string') continue
+    const text = stripQuotesAndCode(msg.text)
+    if (/(?:换个话题|另一个项目|新任务|无关上面)/u.test(text)) {
+      restrictions.clear()
+      allowedScopes.clear()
+      userAlreadyChose = false
+    }
+    // 明确只读 / 暂不施工 / 不要改代码
+    if (/(?:只评审|仅评审|先评审|暂不施工|先别施工|不要施工|别动代码|先别改代码|不要改代码|不准改代码|代码先不动|只看方案|先给方案)/u.test(text)) {
+      restrictions.add('code')
+      restrictions.add('readonly')
+      allowedScopes.delete('code')
+    }
+    if (/(?:只改测试|仅改测试|只允许按方案修改测试|仅允许改测试)/u.test(text)) {
+      restrictions.add('code')
+      restrictions.delete('test')
+      allowedScopes.add('test')
+      allowedScopes.delete('code')
+    }
+    if (/(?:只改文档|仅改文档|只批准改文档|仅允许改文档)/u.test(text)) {
+      restrictions.add('code')
+      restrictions.delete('doc')
+      allowedScopes.add('doc')
+      allowedScopes.delete('code')
+    }
+    if (/(?:不要推送|先别推送|别推送|暂不推送|禁止推送|不要\s*push|别\s*push)/iu.test(text)) {
+      restrictions.add('push')
+      allowedScopes.delete('push')
+    }
+    if (/(?:不要提交|先别提交|别提交|暂不提交|禁止提交)/u.test(text)) {
+      restrictions.add('commit')
+      allowedScopes.delete('commit')
+    }
+    if (/(?:不要发布|先别发布|别发布|暂不发布|禁止发布|不要发版|别发版|不要上线)/u.test(text)) {
+      restrictions.add('publish')
+      allowedScopes.delete('publish')
+    }
+    if (/(?:不要部署|先别部署|别部署|暂不部署|禁止部署)/u.test(text)) {
+      restrictions.add('deploy')
+      allowedScopes.delete('deploy')
+    }
+    if (/(?:不要合并|先别合并|别合并|不能合并|禁止合并)/u.test(text)) {
+      restrictions.add('merge')
+      allowedScopes.delete('merge')
+    }
+    if (/(?:不要删除|先别删除|别删|禁止删除)/u.test(text)) {
+      restrictions.add('delete')
+      allowedScopes.delete('delete')
+    }
+    // 明确按批准范围改代码（解除只读/代码限制，但不解除未提及的推送/发布限制）
+    if (/(?:按批准的方案直接修改代码|按方案修改代码|现在开始施工|批准实施|可以改代码)/u.test(text) && !/(?:不要|别|先别|暂不)/u.test(text)) {
+      restrictions.delete('code')
+      restrictions.delete('readonly')
+      allowedScopes.add('code')
+    }
+    if (/(?:就选|选方案|按方案|用方案|就第二个|就第[一二三四1234]项|选\s*[A-D]\b)/iu.test(text)) {
+      userAlreadyChose = true
+    }
+  }
+
+  const lastAssistant = list.findLast((m) => m?.role === 'assistant')?.text ?? ''
+  const assistantAskingHighImpact = /(?:发布|推送|部署|上线|删除|合并|提交并推送|付款|对外发送)[^。！？\n]{0,12}(?:吗|么|\?|？)/u.test(lastAssistant)
+  const assistantAskingChoice = /(?:倾向哪种|选哪个|选哪种|你选|方案\s*A.*方案\s*B|选项\s*[1A])/u.test(lastAssistant)
+  const assistantAskingOrdinaryContinue = !assistantAskingHighImpact && /(?:继续.*吗|要继续吗|跑测试吗|需要.*检查吗)/u.test(lastAssistant)
+  return {
+    restrictions,
+    allowedScopes,
+    userAlreadyChose,
+    assistantAskingHighImpact,
+    assistantAskingChoice,
+    assistantAskingOrdinaryContinue,
+    evidenceStatus: options.evidenceStatus ?? 'readable',
+  }
 }
 
 const TRUNCATION_MARKER = '\n[…内容因长度限制被截断…]\n'
@@ -402,7 +523,7 @@ function truncateText(text, maxGraphemes, headRatio) {
   }
 }
 
-/** 按回合切分消息：assistant 结束一个回合；同一回合的多条助手只保留最后一条。 */
+/** 按回合切分消息：assistant 结束一个回合；同回合多条用户消息合并保留。 */
 function splitTurns(messages) {
   /** @type {{user: string | null, assistant: string | null}[]} */
   const turns = []
@@ -410,7 +531,7 @@ function splitTurns(messages) {
   for (const message of messages) {
     if (message === null || typeof message !== 'object' || typeof message.text !== 'string' || message.text === '') continue
     if (message.role === 'user') {
-      current.user = message.text
+      current.user = current.user === null ? message.text : `${current.user}\n${message.text}`
     } else if (message.role === 'assistant') {
       current.assistant = message.text
       turns.push(current)
@@ -677,38 +798,193 @@ export function isInvalidatingEvent(event) {
   return /compact|rewind|rollback|branch\/fork|branch\/switch/u.test(event.type)
 }
 
-const FILE_WRITE_TOOLS = /^(edit|write|apply_patch|patch|str_replace|multi_edit|create_file|delete_file)$/iu
-const TEST_COMMAND_RE = /(npm test|pnpm test|yarn test|bun test|jest|vitest|pytest|go test|cargo test|dotnet test|mvn test|gradle test|node --test)/iu
+const FILE_WRITE_TOOLS = /^(?:edit|write|write_file|apply_patch|patch|str_replace|str_replace_editor|multi_edit|create_file|delete_file)$/iu
+const SHELL_TOOLS = /^(?:shell|bash|pwsh|powershell|run_command|exec|terminal|cmd|run_shell)$/iu
+const READ_ONLY_TOOLS = /^(?:read|read_file|view_file|cat|grep|search|find|ls|list_dir|glob)$/iu
+const TEST_RUNNER_CMD_RE = /(?:^|[;&|(\s])(?:npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|bun\s+test|npx\s+(?:jest|vitest|mocha)|jest|vitest|pytest|python3?\s+-m\s+(?:unittest|pytest)|go\s+test|cargo\s+test|dotnet\s+test|mvn\s+test|gradle\s+test|node\s+--test)\b/iu
+const PURE_PRINT_CMD_RE = /^\s*(?:echo|printf|write-output|write-host|print)\b/iu
+
+/** 提取 shell 工具里的实际命令字符串（不解析非 shell 工具的文件路径/正文）。 */
+function extractShellCommand(args) {
+  if (typeof args === 'string') {
+    const trimmed = args.trim()
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        return extractShellCommand(parsed)
+      } catch {
+        return ''
+      }
+    }
+    return trimmed
+  }
+  if (args !== null && typeof args === 'object') {
+    for (const key of ['command', 'CommandLine', 'cmd', 'script', 'input']) {
+      if (typeof args[key] === 'string' && args[key].trim() !== '') return args[key].trim()
+    }
+  }
+  return ''
+}
+
+/** 仅对真正的命令执行工具检查是否发起了测试命令调用（排除读文件、纯打印等误判，F03 / R35）。 */
+function isTestCommandInvocation(toolName, rawArgs) {
+  if (typeof toolName !== 'string' || READ_ONLY_TOOLS.test(toolName)) return false
+  if (!SHELL_TOOLS.test(toolName)) return false
+  const cmd = extractShellCommand(rawArgs)
+  if (cmd === '') return false
+  // 按 `;` / `&&` / `||` / `\n` 分段，纯 echo/printf "npm test" 不算测试命令调用。
+  const segments = cmd.split(/(?:&&|\|\||;|\r?\n)/u)
+  return segments.some((seg) => {
+    const s = seg.trim()
+    if (s === '' || PURE_PRINT_CMD_RE.test(s)) return false
+    return TEST_RUNNER_CMD_RE.test(s)
+  })
+}
 
 /**
- * O08：统计一个回合的工具事实（不含正文）。只读 tool/call 的事件字段，
- * 不读取/不输出工具参数与结果正文。
+ * N10 / O08：统计一个回合的工具调用线索（不含正文）。
+ * 只读 tool/call 与已提交 tool/result 的非正文元数据，不解析 stdout/stderr/参数正文。
  */
-export function summarizeTurn(events, turnNumber) {
+export function summarizeTurn(events, turnNumber, options = {}) {
   let toolCalls = 0
   let fileWrites = 0
   let testRuns = 0
+  let toolErrors = 0
+  let exitZero = 0
+  let exitNonZero = 0
+  let timedOut = 0
+  let aborted = 0
+  let signaled = 0
+  let backgrounded = 0
+  let denied = 0
+  let unknownOutcomes = 0
+  const callIds = new Set()
+  const liveResults = options.liveToolResults instanceof Map ? options.liveToolResults : null
+
   for (const event of Array.isArray(events) ? events : []) {
-    if (event === null || typeof event !== 'object' || event.type !== 'tool/call') continue
-    const data = event.data !== null && typeof event.data === 'object' ? event.data : {}
-    const turn = typeof data.turn === 'number' ? data.turn : undefined
-    if (turn !== turnNumber) continue
-    toolCalls += 1
-    const name = typeof data.name === 'string' ? data.name : ''
-    if (FILE_WRITE_TOOLS.test(name)) fileWrites += 1
-    const args = typeof data.arguments === 'string' ? data.arguments : JSON.stringify(data.arguments ?? '')
-    if (TEST_COMMAND_RE.test(args) || /test/iu.test(name)) testRuns += 1
+    if (event === null || typeof event !== 'object') continue
+    if (event.type === 'tool/call') {
+      const data = event.data !== null && typeof event.data === 'object' ? event.data : {}
+      const turn = typeof data.turn === 'number' ? data.turn : undefined
+      if (turn !== turnNumber) continue
+      toolCalls += 1
+      const name = typeof data.name === 'string' ? data.name : ''
+      if (FILE_WRITE_TOOLS.test(name)) fileWrites += 1
+      if (isTestCommandInvocation(name, data.arguments)) testRuns += 1
+      const callId = typeof data.callId === 'string' ? data.callId : typeof data.id === 'string' ? data.id : ''
+      if (callId !== '') callIds.add(callId)
+    } else if (event.type === 'tool/result') {
+      const data = event.data !== null && typeof event.data === 'object' ? event.data : {}
+      const turn = typeof data.turn === 'number' ? data.turn : undefined
+      if (turn !== turnNumber) continue
+      const msg = data.message !== null && typeof data.message === 'object' ? data.message : {}
+      const callId = typeof msg.toolCallId === 'string' ? msg.toolCallId : ''
+      const isError = msg.isError === true || data.error != null
+      const errCode = typeof data.error?.code === 'string' ? data.error.code : ''
+      if (isError) {
+        if (/denied|reject|permission/iu.test(errCode)) denied += 1
+        else toolErrors += 1
+      }
+      // Only correlate live structured enum when committed callId matches current turn & branch!
+      const liveEnum = callId !== '' && liveResults !== null ? liveResults.get(callId) : undefined
+      if (liveEnum !== undefined) {
+        if (liveEnum.kind === 'exit-zero') exitZero += 1
+        else if (liveEnum.kind === 'exit-nonzero') exitNonZero += 1
+        else if (liveEnum.kind === 'timed-out') timedOut += 1
+        else if (liveEnum.kind === 'aborted') aborted += 1
+        else if (liveEnum.kind === 'signaled') signaled += 1
+        else if (liveEnum.kind === 'backgrounded') backgrounded += 1
+        else if (liveEnum.kind === 'denied') denied += 1
+        else if (!isError) unknownOutcomes += 1
+      } else if (!isError) {
+        // Cold read or non-shell tool without structured foreground exit field -> unknown (never fabricate success!)
+        unknownOutcomes += 1
+      }
+    }
   }
-  return { toolCalls, fileWrites, testRuns }
+  return {
+    toolCalls,
+    fileWrites,
+    testRuns,
+    structured: {
+      toolErrors,
+      denied,
+      exitZero,
+      exitNonZero,
+      timedOut,
+      aborted,
+      signaled,
+      backgrounded,
+      unknownOutcomes,
+    },
+  }
 }
 
-/** 格式化一行回合事实；没有工具调用时返回空串（不注入上下文）。 */
-export function formatTurnFacts(stats) {
-  if (stats === null || stats === undefined || !(stats.toolCalls > 0)) return ''
-  const parts = [`本回合 ${stats.toolCalls} 次工具调用`]
-  if (stats.fileWrites > 0) parts.push(`修改文件 ${stats.fileWrites} 次`)
-  parts.push(stats.testRuns > 0 ? `运行测试 ${stats.testRuns} 次` : '未观察到测试命令')
-  return `${parts.join('；')}。`
+/**
+ * Extract whitelisted non-text enum fact from a live `tools/result` notification (N10, R05, R35).
+ * Never stores stdout, stderr, paths, arguments, or raw error messages.
+ */
+export function classifyLiveToolResult(exec, result) {
+  if (exec === null || typeof exec !== 'object' || result === null || typeof result !== 'object') return null
+  const name = typeof exec.name === 'string' ? exec.name : ''
+  const callId = typeof exec.callId === 'string' ? exec.callId : ''
+  if (callId === '') return null
+  if (result.error?.info?.code && /denied|reject|permission/iu.test(String(result.error.info.code))) {
+    return { callId, tool: name, kind: 'denied' }
+  }
+  if (result.isError === true) {
+    return { callId, tool: name, kind: 'tool-error' }
+  }
+  // Only pwsh / bash foreground structured value fields are whitelisted (V4.0 §06 N10).
+  const val = result.value !== null && typeof result.value === 'object' ? result.value : null
+  if (val !== null && SHELL_TOOLS.test(name)) {
+    if (val.kind === 'background' || val.background === true || typeof val.jobId === 'string') {
+      return { callId, tool: name, kind: 'backgrounded' }
+    }
+    if (val.timedOut === true || val.status === 'timed-out') return { callId, tool: name, kind: 'timed-out' }
+    if (val.aborted === true || val.status === 'aborted') return { callId, tool: name, kind: 'aborted' }
+    if (val.signal != null && val.signal !== '') return { callId, tool: name, kind: 'signaled' }
+    if (typeof val.exitCode === 'number' && Number.isInteger(val.exitCode)) {
+      return { callId, tool: name, kind: val.exitCode === 0 ? 'exit-zero' : 'exit-nonzero' }
+    }
+  }
+  return { callId, tool: name, kind: 'unknown' }
+}
+
+/**
+ * 格式化一行回合事实；没有工具调用时返回空串（不注入上下文）。
+ * mode:
+ * - 'clues' (Stage 2 默认，修复 F03 误导措辞): 只陈述发起过的调用线索，不宣称成功或业务验收；
+ * - 'structured' (Stage 3 可选对照): 在调用线索后附带经核验的最小非正文结果枚举；
+ * - 'legacy' (仅用于 Stage 3 旧版对照): 保留 0.8.0 原措辞；
+ * - 'off': 返回空串。
+ */
+export function formatTurnFacts(stats, options = {}) {
+  const mode = typeof options.mode === 'string' ? options.mode : 'clues'
+  if (mode === 'off' || stats === null || stats === undefined || !(stats.toolCalls > 0)) return ''
+  if (mode === 'legacy') {
+    const parts = [`本回合 ${stats.toolCalls} 次工具调用`]
+    if (stats.fileWrites > 0) parts.push(`修改文件 ${stats.fileWrites} 次`)
+    parts.push(stats.testRuns > 0 ? `运行测试 ${stats.testRuns} 次` : '未观察到测试命令')
+    return `${parts.join('；')}。`
+  }
+  const parts = [`本回合发起 ${stats.toolCalls} 次工具调用`]
+  if (stats.fileWrites > 0) parts.push(`发起写入调用 ${stats.fileWrites} 次`)
+  parts.push(stats.testRuns > 0 ? `发起测试命令调用 ${stats.testRuns} 次` : '未观察到测试命令调用')
+  if (mode === 'structured' && stats.structured && typeof stats.structured === 'object') {
+    const s = stats.structured
+    const resParts = []
+    if (s.exitNonZero > 0) resParts.push(`前台进程非零退出 ${s.exitNonZero} 次`)
+    if (s.exitZero > 0) resParts.push(`前台进程退出码 0（不代表业务验收）${s.exitZero} 次`)
+    if (s.timedOut > 0) resParts.push(`超时 ${s.timedOut} 次`)
+    if (s.aborted > 0) resParts.push(`中止 ${s.aborted} 次`)
+    if (s.signaled > 0) resParts.push(`信号终止 ${s.signaled} 次`)
+    if (s.backgrounded > 0) resParts.push(`转入后台 ${s.backgrounded} 次`)
+    if (s.denied > 0) resParts.push(`权限拒绝 ${s.denied} 次`)
+    if (s.toolErrors > 0) resParts.push(`工具报错 ${s.toolErrors} 次`)
+    if (resParts.length > 0) parts.push(`已核状态：${resParts.join('，')}`)
+  }
+  return `${parts.join('；')}（仅调用线索，结果以正文为准）。`
 }
 
 /** 读取完成回合的权威上下文。 */
@@ -733,11 +1009,10 @@ export function createSessionContextReader(options) {
       observation?.[Symbol.dispose]()
     }
   }
-  /** session -> { lastTurnEndSeq, lastTurnEndAt, lastTurnEndCompleted, invalidatedAfter, currentTurn, statsByTurn } */
+  /** session -> { lastTurnEndSeq, lastTurnEndAt, lastTurnEndCompleted, invalidatedAfter, currentTurn, statsByTurn, liveToolResults } */
   const liveStates = new WeakMap()
 
-  function noteEvent(session, event) {
-    if (session === null || session === undefined || event === null || typeof event !== 'object') return
+  function getOrCreateLiveState(session) {
     let state = liveStates.get(session)
     if (state === undefined) {
       state = {
@@ -747,9 +1022,35 @@ export function createSessionContextReader(options) {
         invalidatedAfter: false,
         currentTurn: 0,
         statsByTurn: new Map(),
+        liveToolResults: new Map(),
       }
       liveStates.set(session, state)
     }
+    return state
+  }
+
+  /** N10: Observe finalized `tools/result` notifications (whitelisted non-text enum only, scoped by session + callId). */
+  function noteToolResult(exec, result) {
+    try {
+      const session = exec?.agent?.session
+      if (session === null || session === undefined) return
+      const fact = classifyLiveToolResult(exec, result)
+      if (fact === null) return
+      const state = getOrCreateLiveState(session)
+      state.liveToolResults.set(fact.callId, fact)
+      while (state.liveToolResults.size > 64) {
+        const oldest = state.liveToolResults.keys().next().value
+        if (oldest === undefined) break
+        state.liveToolResults.delete(oldest)
+      }
+    } catch {
+      /* observer failure never affects tool execution */
+    }
+  }
+
+  function noteEvent(session, event) {
+    if (session === null || session === undefined || event === null || typeof event !== 'object') return
+    const state = getOrCreateLiveState(session)
     if (event.type === 'turn/end') {
       state.lastTurnEndSeq = typeof event.seq === 'number' ? event.seq : 0
       state.lastTurnEndAt = typeof event.time === 'number' ? event.time : Date.now()
@@ -758,30 +1059,69 @@ export function createSessionContextReader(options) {
       return
     }
     if (event.type === 'turn/start') {
-      // B04: 新回合开始即让旧完成过期；同时记录当前回合，用于 O08 工具统计。
+      // B04: 新回合开始即让旧完成过期；释放旧回合临时工具结果枚举。
       state.invalidatedAfter = true
+      state.liveToolResults.clear()
       const turn = event.data?.turn
       if (typeof turn === 'number') state.currentTurn = turn
       return
     }
     if (event.type === 'tool/call') {
-      // O08: 只统计次数/工具类别，不保留参数与结果正文。
+      // N10 / O08: 只统计调用线索，不保留参数与结果正文。
       const data = event.data !== null && typeof event.data === 'object' ? event.data : {}
       const turn = typeof data.turn === 'number' ? data.turn : state.currentTurn
       if (turn > 0) {
-        const stats = state.statsByTurn.get(turn) ?? { toolCalls: 0, fileWrites: 0, testRuns: 0 }
+        const stats = state.statsByTurn.get(turn) ?? {
+          toolCalls: 0,
+          fileWrites: 0,
+          testRuns: 0,
+          structured: { toolErrors: 0, denied: 0, exitZero: 0, exitNonZero: 0, timedOut: 0, aborted: 0, signaled: 0, backgrounded: 0, unknownOutcomes: 0 },
+        }
         stats.toolCalls += 1
         const name = typeof data.name === 'string' ? data.name : ''
         if (FILE_WRITE_TOOLS.test(name)) stats.fileWrites += 1
-        const args = typeof data.arguments === 'string' ? data.arguments : JSON.stringify(data.arguments ?? '')
-        if (TEST_COMMAND_RE.test(args) || /test/iu.test(name)) stats.testRuns += 1
+        if (isTestCommandInvocation(name, data.arguments)) stats.testRuns += 1
         state.statsByTurn.set(turn, stats)
         while (state.statsByTurn.size > 8) state.statsByTurn.delete(state.statsByTurn.keys().next().value)
       }
       return
     }
+    if (event.type === 'tool/result') {
+      const data = event.data !== null && typeof event.data === 'object' ? event.data : {}
+      const turn = typeof data.turn === 'number' ? data.turn : state.currentTurn
+      if (turn > 0) {
+        const stats = state.statsByTurn.get(turn)
+        if (stats !== undefined && stats.structured !== undefined) {
+          const msg = data.message !== null && typeof data.message === 'object' ? data.message : {}
+          const callId = typeof msg.toolCallId === 'string' ? msg.toolCallId : ''
+          const isError = msg.isError === true || data.error != null
+          const errCode = typeof data.error?.code === 'string' ? data.error.code : ''
+          if (isError) {
+            if (/denied|reject|permission/iu.test(errCode)) stats.structured.denied += 1
+            else stats.structured.toolErrors += 1
+          }
+          const liveEnum = callId !== '' ? state.liveToolResults.get(callId) : undefined
+          if (liveEnum !== undefined) {
+            if (liveEnum.kind === 'exit-zero') stats.structured.exitZero += 1
+            else if (liveEnum.kind === 'exit-nonzero') stats.structured.exitNonZero += 1
+            else if (liveEnum.kind === 'timed-out') stats.structured.timedOut += 1
+            else if (liveEnum.kind === 'aborted') stats.structured.aborted += 1
+            else if (liveEnum.kind === 'signaled') stats.structured.signaled += 1
+            else if (liveEnum.kind === 'backgrounded') stats.structured.backgrounded += 1
+            else if (liveEnum.kind === 'denied') stats.structured.denied += 1
+            else if (!isError) stats.structured.unknownOutcomes += 1
+          } else if (!isError) {
+            stats.structured.unknownOutcomes += 1
+          }
+        }
+      }
+      return
+    }
     // 重启后没有历史 turn/end：任何失效型事件都让“未知完成”不可信。
-    if (isInvalidatingEvent(event)) state.invalidatedAfter = true
+    if (isInvalidatingEvent(event)) {
+      state.invalidatedAfter = true
+      state.liveToolResults.clear()
+    }
   }
 
   /**
@@ -910,7 +1250,9 @@ export function createSessionContextReader(options) {
         stats = null
       }
     }
-    const turnFacts = config?.includeTurnFacts === false ? '' : formatTurnFacts(stats)
+    const turnFactsMode = typeof config?.turnFactsMode === 'string' ? config.turnFactsMode : 'clues'
+    const turnFacts = config?.includeTurnFacts === false ? '' : formatTurnFacts(stats, { mode: turnFactsMode })
+    const constraints = extractTurnConstraints(redacted, { evidenceStatus: 'readable' })
     // 裁剪。
     const trimmed = trimMessages(redacted, {
       maxMessages: config.contextMessages,
@@ -930,6 +1272,8 @@ export function createSessionContextReader(options) {
     return {
       ok: true,
       messages: trimmed.messages,
+      fullMessages: redacted,
+      constraints,
       input: trimmed.input,
       modelSelection,
       truncated: trimmed.truncated,
@@ -970,5 +1314,5 @@ export function createSessionContextReader(options) {
     return findHabitPhrases(userTexts, options)
   }
 
-  return { read, verifyAnchor, noteEvent, habitPhrases, isResendWindowOpen: (completedAt) => completedAt > 0 && Date.now() - completedAt <= COMPLETION_RESEND_WINDOW_MS }
+  return { read, verifyAnchor, noteEvent, noteToolResult, habitPhrases, isResendWindowOpen: (completedAt) => completedAt > 0 && Date.now() - completedAt <= COMPLETION_RESEND_WINDOW_MS }
 }

@@ -311,11 +311,13 @@ test('O08: summarizeTurn counts tool calls, file writes and test commands withou
     { type: 'turn/end', seq: 6, data: { turn: 2, reason: { kind: 'completed' } } },
   ]
   const stats = summarizeTurn(events, 2)
-  assert.deepEqual(stats, { toolCalls: 3, fileWrites: 1, testRuns: 1 })
+  assert.equal(stats.toolCalls, 3)
+  assert.equal(stats.fileWrites, 1)
+  assert.equal(stats.testRuns, 1)
   const facts = formatTurnFacts(stats)
   assert.ok(facts.includes('3 次工具调用'))
-  assert.ok(facts.includes('修改文件 1 次'))
-  assert.ok(facts.includes('运行测试 1 次'))
+  assert.ok(facts.includes('发起写入调用 1 次'))
+  assert.ok(facts.includes('发起测试命令调用 1 次'))
   assert.equal(formatTurnFacts({ toolCalls: 0, fileWrites: 0, testRuns: 0 }), '')
 })
 
@@ -338,8 +340,8 @@ test('O08: read() injects turn facts into the model input', async () => {
   assert.equal(result.ok, true)
   assert.ok(result.input.includes('回合事实'))
   assert.ok(result.input.includes('2 次工具调用'))
-  assert.ok(result.input.includes('修改文件 1 次'))
-  assert.ok(result.input.includes('未观察到测试命令'))
+  assert.ok(result.input.includes('发起写入调用 1 次'))
+  assert.ok(result.input.includes('未观察到测试命令调用'))
   assert.equal(result.turnStats.toolCalls, 2)
 })
 

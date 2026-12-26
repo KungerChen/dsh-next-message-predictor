@@ -171,6 +171,8 @@ test('Stage 1 (N07/N08/R39): dual-window shared call & 0/1/2 exiting windows wit
       if (exitCount >= 2) await service.handle({ schemaVersion: 1, operation: 'release', requestId: `r2-${exitCount}` })
       releaseModel()
       await Promise.all([p1, p2])
+      // Allow background production finish (when all waiters left) to settle ledger & recordCall
+      await new Promise((r) => setTimeout(r, 30))
       await results.flush()
       const summary = await results.summary(7)
       assert.equal(modelCalls, 1, `exitCount=${exitCount}: model called once`)
@@ -589,36 +591,9 @@ test('Stage 1 (N21/R42): client registers opportunity before triggerDelayMs and 
   runtime.dispose()
 })
 
-// ── 7. Baseline 0.8.0 Failure Evidence Snapshot (R13, R33, R34, R35, R36, R37) ──
+// ── 7. Post-Stage-2 Reference Check (baseline 0.8.0 failure evidence archived at Stage 1 commit 3b44c93) ──
 
-test('Stage 1 Baseline Evidence (0.8.0): captures deterministic pre-fix failure behaviors & positive controls', () => {
-  // R33 positive control (with turn/start) vs failure (same-turn steering drops U1; missing turn/start misorders U2 before A1)
-  const u1 = { type: 'user/message', seq: 1, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这次只评审，暂不施工' }] } }
-  const u2 = { type: 'user/message', seq: 2, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '再补看一下成本' }] } }
-  const a1 = { type: 'assistant/message', seq: 3, data: { turn: 1, message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '已评审。' }] } } }
-  const a2 = { type: 'assistant/message', seq: 4, data: { turn: 2, message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '已查成本。' }] } } }
-
-  const withTurnStart = extractHumanAndAssistant([
-    { type: 'turn/start', seq: 0, data: { turn: 1 } }, u1, a1,
-    { type: 'turn/start', seq: 3, data: { turn: 2 } }, u2, a2,
-  ])
-  assert.equal(withTurnStart.length, 4, 'positive control with turn/start preserves U1->A1->U2->A2')
-
-  const sameTurnSteering = extractHumanAndAssistant([
-    { type: 'turn/start', seq: 0, data: { turn: 1 } }, u1, u2, a2,
-  ])
-  assert.equal(sameTurnSteering.filter((m) => m.role === 'user').length, 1, '0.8.0 baseline drops U1 in same-turn steering')
-  assert.ok(!sameTurnSteering[0].text.includes('暂不施工'))
-
-  // R35 baseline tool misclassification
-  const statsReadPytest = summarizeTurn([{ type: 'tool/call', data: { turn: 1, name: 'read_file', arguments: { path: 'docs/pytest-guide.md' } } }], 1)
-  assert.equal(formatTurnFacts(statsReadPytest), '本回合 1 次工具调用；运行测试 1 次。', '0.8.0 baseline misclassifies reading pytest doc as test run')
-
-  // R36 baseline semantic-filter false positive & false negative
-  assert.equal(semanticViolation('为什么这次没有建议？', '已完成排查。'), 'meta-talk', '0.8.0 baseline false-positive rejects meta question')
-  assert.equal(semanticViolation('直接推送', '可以推送吗？'), null, '0.8.0 baseline false-negative allows high-impact approval')
-
-  // R37 baseline parser divergence on array [tooLong, valid]
+test('Stage 1 Baseline Reference: parser divergence on array [tooLong, valid] remains explicitly observable (R37)', () => {
   const rawArr = JSON.stringify({ suggestions: ['字'.repeat(65), '继续补验'] })
   assert.equal(parsePredictionJson(rawArr, { maxGraphemes: 60 }).ok, false)
   assert.deepEqual(parseCandidatesJson(rawArr, { maxGraphemes: 60, maxCandidates: 1 }), { ok: true, suggestions: ['继续补验'] })

@@ -35,6 +35,24 @@ import { nmpPrepareComposerUndo } from './editor-history.js'
 
 const EMPTY_NODES = []
 
+/**
+ * N20 (R23 / R30 / R46): Verify from actual rendered layout whether the full suggestion
+ * text is visible without two-line clamp or overflow. When unmeasurable or clipped, returns
+ * false so send-on-Tab downgrades strictly to draft-only fill (never direct submit).
+ */
+export function nmpIsFullPreviewVisible(textEl) {
+  if (textEl === null || textEl === undefined) return false
+  if (textEl.isConnected === false) return false
+  const sh = Number(textEl.scrollHeight)
+  const ch = Number(textEl.clientHeight)
+  const sw = Number(textEl.scrollWidth)
+  const cw = Number(textEl.clientWidth)
+  if (!Number.isFinite(sh) || !Number.isFinite(ch) || !Number.isFinite(sw) || !Number.isFinite(cw)) return false
+  if (ch <= 0 || cw <= 0) return false
+  if (sh > ch + 1 || sw > cw + 1) return false
+  return true
+}
+
 function nmpReadAdoption(runtime, painted, card, input) {
   if (!painted || input === null || !input.isConnected || !editorHasFocus(input)) return null
   if (input.querySelector?.('[data-composer-quote], [data-composer-chip]')) return null
@@ -102,12 +120,17 @@ export function nmpFallbackToDraft({ runtime, painted, card, input, actions, rea
   return inserted
 }
 
-/** Wait for one Host grant without allowing a stale gesture to reach the editor. */
-export async function nmpClaimAndAdopt({ runtime, painted, card, input, actions, signal, isCurrent }) {
+/** Wait for one Host grant without allowing a stale gesture or truncated preview to submit (N20/R30/R46). */
+export async function nmpClaimAndAdopt({ runtime, painted, card, input, actions, signal, isCurrent, checkFullPreview }) {
   const started = performance.now()
   const reason = await runtime.claimSend(painted, signal)
   if (signal.aborted || !isCurrent() || performance.now() - started >= SEND_CLAIM_TIMEOUT_MS ||
     input !== findInput(card) || nmpReadAdoption(runtime, painted, card, input) === null) return
+  if (typeof checkFullPreview === 'function' && checkFullPreview() !== true) {
+    // Preview narrowed / truncated while waiting for Host grant: never submit; fill draft only if still valid.
+    nmpFallbackToDraft({ runtime, painted, card, input, actions, reason: 'send-draft-only' })
+    return
+  }
   if (reason === '') {
     // The Host already consumed this turn's grant: insert and submit exactly once;
     // if the insertion is refused, say so instead of failing silently.
@@ -146,6 +169,7 @@ export function createOverlayComponent(react, runtime, t) {
     const sendingRef = useRef(null)
     const [geometry, setGeometry] = useState(null)
     const [fit, setFit] = useState(null)
+    const [fullPreview, setFullPreview] = useState(true)
     const [env, setEnv] = useState(null)
 
     if (typeof useChat !== 'function' || typeof useSession !== 'function' || typeof useInput !== 'function') {
@@ -405,9 +429,11 @@ export function createOverlayComponent(react, runtime, t) {
     useLayoutEffect(() => {
       if (!visible || geometry === null) {
         setFit(null)
+        setFullPreview(false)
         return
       }
       setFit({ suggestionId: assist.suggestionId, geometry })
+      setFullPreview(nmpIsFullPreviewVisible(textRef.current))
     }, [visible, geometry, assist.text, assist.suggestionId])
 
     const showGhost = visible && fit !== null && fit.suggestionId === assist.suggestionId && fit.geometry === geometry
@@ -454,7 +480,10 @@ export function createOverlayComponent(react, runtime, t) {
       const input = findInput(card)
       const actions = inputActionsRef.current
       const config = runtime.configStore.getSnapshot()
-      const send = !draftOnly && config.config.sendOnTab === true
+      // N20 (R23 / R46): Never upgrade a draft-only preview to direct send in the same operation;
+      // require BOTH rendered fullPreview at prompt time AND live full-preview check at gesture time.
+      const previewCompleteNow = fullPreview && nmpIsFullPreviewVisible(textRef.current)
+      const send = !draftOnly && config.config.sendOnTab === true && previewCompleteNow
       const stopKey = () => {
         event?.preventDefault()
         event?.stopPropagation()
@@ -470,7 +499,7 @@ export function createOverlayComponent(react, runtime, t) {
         config.capabilities.sendClaim !== true) {
         if (nmpAdoptSuggestion({ runtime, painted, card, actions })) {
           stopKey()
-          if (send) runtime.noteSendFeedback(painted.sessionId, 'send-draft-only')
+          if (!draftOnly && config.config.sendOnTab === true) runtime.noteSendFeedback(painted.sessionId, 'send-draft-only')
         }
         return
       }
@@ -523,7 +552,16 @@ export function createOverlayComponent(react, runtime, t) {
         if (sendingRef.current === aborter) sendingRef.current = null
       }
       signal.addEventListener('abort', cleanup, { once: true })
-      void nmpClaimAndAdopt({ runtime, painted, card, input, actions, signal, isCurrent })
+      void nmpClaimAndAdopt({
+        runtime,
+        painted,
+        card,
+        input,
+        actions,
+        signal,
+        isCurrent,
+        checkFullPreview: () => nmpIsFullPreviewVisible(textRef.current),
+      })
         .catch(() => { if (isCurrent()) runtime.noteSendFeedback(painted.sessionId, 'send-interrupted') })
         .finally(cleanup)
     }
@@ -594,7 +632,7 @@ export function createOverlayComponent(react, runtime, t) {
     }, [])
 
     const sendOnTab = configState.config.sendOnTab === true
-    const willSend = sendOnTab && configState.capabilities.sendClaim === true &&
+    const willSend = sendOnTab && fullPreview && configState.capabilities.sendClaim === true &&
       typeof inputActions?.submit === 'function' && !assist.text.trimStart().startsWith('/')
     const announce = configState.config.announceSuggestions !== false
     // Nothing left to switch to and no manual predictions left on this reply.
