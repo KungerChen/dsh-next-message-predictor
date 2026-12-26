@@ -98,7 +98,7 @@ const LOAD_TRACE = `(() => {
   let last = ''
   setInterval(() => {
     try {
-      const row = [...document.querySelectorAll('button[class*="panelRow"]')].find((b) => b.querySelector('svg[focusable="false"]'))
+      const row = [...document.querySelectorAll('button[class*="panelRow"]')].find((b) => b.querySelector('[data-nmp-icon]'))
       const api = window.__nextMessagePredictor
       const o = {
         lang: document.documentElement.lang,
@@ -116,9 +116,9 @@ const LOAD_TRACE = `(() => {
 const OBSERVE = `(() => {
   const text = (el) => (el ? (el.innerText ?? el.textContent ?? '').trim() : null)
   const dialog = document.querySelector('[role="dialog"][data-shortcut-modal="settings"]')
-  // The plugin's own icon is the only svg with focusable="false" in a nav button / sidebar row.
-  const navButton = dialog ? [...dialog.querySelectorAll('nav button')].find((b) => b.querySelector('svg[focusable="false"]')) : null
-  const row = [...document.querySelectorAll('button[class*="panelRow"]')].find((b) => b.querySelector('svg[focusable="false"]'))
+  // Match the plugin's own icon marker directly rather than relying on SVG focusable attributes.
+  const navButton = dialog ? [...dialog.querySelectorAll('nav button')].find((b) => b.querySelector('[data-nmp-icon]')) : null
+  const row = [...document.querySelectorAll('button[class*="panelRow"]')].find((b) => b.querySelector('[data-nmp-icon]'))
   const panelTitle = document.querySelector('[data-nmp-panel] [data-nmp-setting="header"] h2')
   const sectionTitle = dialog ? dialog.querySelector('[data-nmp-setting="header"] h2') : null
   const predict = document.querySelector('[data-nmp-predict]')
@@ -255,7 +255,7 @@ async function main() {
   /** Back to the conversation (the input box is where "Predict" lives) when the plugin's panel is open. */
   const leavePanel = async () => {
     if ((await page.locator('[data-nmp-panel]').count()) === 0) return
-    await page.locator('button[class*="panelRow"]:has(svg[focusable="false"])').first().click().catch(() => {})
+    await page.locator('button[class*="panelRow"]:has([data-nmp-icon])').first().click().catch(() => {})
     await sleep(700)
     if ((await page.locator('[data-nmp-panel]').count()) === 0) {
       report.leavePanel.sidebarToggle += 1
@@ -292,40 +292,62 @@ async function main() {
     await settingsDialog.locator('button[aria-haspopup="menu"]').filter({ hasText: LANGUAGE_BUTTON_TEXT }).click()
     // Armed: t0 is stamped by the very click that picks the language.
     await page.evaluate(
-      ({ sample, settle, observeSource }) => {
+      ({ sample, settle }) => {
+        const readSnapshot = () => {
+          const text = (el) => (el ? (el.innerText ?? el.textContent ?? '').trim() : null)
+          const dialog = document.querySelector('[role="dialog"][data-shortcut-modal="settings"]')
+          const navButton = dialog ? [...dialog.querySelectorAll('nav button')].find((b) => b.querySelector('[data-nmp-icon]')) : null
+          const row = [...document.querySelectorAll('button[class*="panelRow"]')].find((b) => b.querySelector('[data-nmp-icon]'))
+          const panelTitle = document.querySelector('[data-nmp-panel] [data-nmp-setting="header"] h2')
+          const sectionTitle = dialog ? dialog.querySelector('[data-nmp-setting="header"] h2') : null
+          const predict = document.querySelector('[data-nmp-predict]')
+          const api = window.__nextMessagePredictor
+          return {
+            htmlLang: document.documentElement.lang,
+            plugin: api && api.language ? api.language() : null,
+            nav: text(navButton),
+            sidebar: row ? (row.getAttribute('aria-label') ?? text(row)) : null,
+            panelTitle: text(panelTitle),
+            sectionTitle: text(sectionTitle),
+            predict: text(predict),
+            dshNav: dialog ? text(dialog.querySelectorAll('nav button')[1]) : null,
+          }
+        }
         const probe = { t0: null, langAt: null, atLang: null, series: [], done: false }
         window.__i18nProbe = probe
         document.addEventListener('click', () => { probe.t0 = performance.now() }, { capture: true, once: true })
         // The exact moment <html lang> changes (the plugin's observer sees the same event).
-        new MutationObserver(() => {
+        const observer = new MutationObserver(() => {
           if (probe.t0 === null || probe.langAt !== null) return
           probe.langAt = Math.round(performance.now() - probe.t0)
           // The plugin's own observer on <html lang> was registered earlier, so it has run by now.
-          try { probe.atLang = (0, eval)(observeSource) } catch { probe.atLang = null }
-        }).observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] })
+          try { probe.atLang = readSnapshot() } catch { probe.atLang = null }
+        })
+        observer.observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] })
         let last = ''
+        const finish = () => {
+          probe.done = true
+          clearInterval(timer)
+          observer.disconnect()
+        }
         const timer = setInterval(() => {
           if (probe.t0 === null) return
           try {
-            const snap = (0, eval)(observeSource)
+            const snap = readSnapshot()
             const text = JSON.stringify(snap)
             const now = Math.round(performance.now() - probe.t0)
             if (text !== last) {
               last = text
               probe.series.push({ at: now, ...snap })
             }
-            if (now >= settle) {
-              probe.done = true
-              clearInterval(timer)
-            }
+            if (now >= settle) finish()
           } catch (error) {
             probe.series.push({ at: -1, error: String(error) })
-            probe.done = true
-            clearInterval(timer)
+            finish()
           }
         }, sample)
       },
-      { sample: 20, settle: opts.settle, observeSource: OBSERVE },
+      { sample: 20, settle: opts.settle },
     )
     const before = await observe()
     await page.getByRole('menuitem', { name: DSH_LANGUAGES[id], exact: true }).click()
@@ -484,7 +506,7 @@ async function main() {
       await page.evaluate(() => document.documentElement.setAttribute('lang', 'fr'))
       await sleep(2600)
       const during = await observe()
-      await page.evaluate(() => document.documentElement.setAttribute('lang', 'zh-CN'))
+      await page.evaluate((lang) => document.documentElement.setAttribute('lang', lang), before.htmlLang || 'zh-CN')
       await sleep(300)
       const after = await observe()
       return {

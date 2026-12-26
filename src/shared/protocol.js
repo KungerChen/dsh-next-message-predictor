@@ -91,14 +91,14 @@ export function validateTurnAnchor(anchor) {
   if (!isPlainRecord(anchor)) return 'anchor must be a plain object'
   if (!isId(anchor.sessionId)) return 'anchor.sessionId is required'
   if (!isSessionId(anchor.sessionId)) return 'anchor.sessionId is not a valid id'
-  if (typeof anchor.branchEpoch !== 'string' || anchor.branchEpoch.length > MAX_ANCHOR_STRING) {
+  if (typeof anchor.branchEpoch !== 'string' || anchor.branchEpoch.length > MAX_ANCHOR_STRING || /[\u0000-\u001f\u007f]/u.test(anchor.branchEpoch)) {
     return 'anchor.branchEpoch must be a string'
   }
   if (!isId(anchor.turnId)) return 'anchor.turnId is required'
   if (!Number.isSafeInteger(anchor.completedEventSeq) || anchor.completedEventSeq < 0) {
     return 'anchor.completedEventSeq must be a non-negative integer'
   }
-  if (typeof anchor.contextRevision !== 'string' || anchor.contextRevision.length > MAX_ANCHOR_STRING) {
+  if (typeof anchor.contextRevision !== 'string' || anchor.contextRevision.length > MAX_ANCHOR_STRING || /[\u0000-\u001f\u007f]/u.test(anchor.contextRevision)) {
     return 'anchor.contextRevision must be a string'
   }
   return ''
@@ -131,6 +131,9 @@ export function validatePredictRequest(raw) {
   if (raw.attempt !== undefined && (!Number.isInteger(raw.attempt) || raw.attempt < 0 || raw.attempt > 9)) {
     return { ok: false, error: 'attempt must be an integer between 0 and 9' }
   }
+  if (raw.cacheOnly !== undefined && typeof raw.cacheOnly !== 'boolean') {
+    return { ok: false, error: 'cacheOnly must be a boolean' }
+  }
   return {
     ok: true,
     request: {
@@ -155,6 +158,7 @@ export function validatePredictRequest(raw) {
       }),
       trigger: raw.trigger,
       attempt: raw.trigger === TRIGGER_MANUAL && Number.isInteger(raw.attempt) ? raw.attempt : 0,
+      ...(raw.cacheOnly === true ? { cacheOnly: true } : {}),
     },
   }
 }

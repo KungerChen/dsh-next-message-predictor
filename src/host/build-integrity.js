@@ -35,7 +35,8 @@ export function computeBuildId(root) {
 }
 
 export function sha256File(path) {
-  return createHash('sha256').update(readFileSync(path)).digest('hex')
+  const normalized = readFileSync(path, 'utf8').replace(/\r\n/g, '\n')
+  return createHash('sha256').update(Buffer.from(normalized, 'utf8')).digest('hex')
 }
 
 export function inspectLocalBuild(profileDir, canReload, loadedRoot = LOADED_ROOT, runningId) {

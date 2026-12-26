@@ -14,10 +14,13 @@ await mkdir(out, { recursive: true })
 const browser = await loadPlaywright().module.chromium.connectOverCDP(cdp)
 const report = { layer: 'native Electron, Playwright CDP input', checks: [], error: null }
 const check = (name, condition) => { report.checks.push({ name, pass: Boolean(condition) }); assert.ok(condition, name) }
+let page = null
+let originalFocus = null
 try {
-  const page = browser.contexts().flatMap((context) => context.pages()).find((candidate) => candidate.url().startsWith('dsh-app:'))
+  page = browser.contexts().flatMap((context) => context.pages()).find((candidate) => candidate.url().startsWith('dsh-app:'))
   assert.ok(page, 'native desktop page')
   await page.waitForFunction(() => window.__nextMessagePredictor?.state()?.session?.available && document.querySelector('[data-nmp-session-toggle]'))
+  originalFocus = await page.evaluate(() => window.__nextMessagePredictor?.state()?.config?.config?.requireInputFocus ?? null)
   check('isolated mock selected', await page.getByRole('button', { name: /Select model, current Mock 1|选择模型.*Mock 1/i }).count() > 0)
   const button = page.locator('[data-nmp-session-toggle]')
   check('session starts unpaused', await button.getAttribute('aria-pressed') === 'false')
@@ -59,6 +62,11 @@ try {
   report.error = error instanceof Error ? error.message : String(error)
   process.exitCode = 1
 } finally {
+  if (page && typeof originalFocus === 'boolean') {
+    await page.evaluate(async (value) => {
+      await fetch('/api/next-message-predictor/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ schemaVersion: 1, operation: 'config.set', patch: { requireInputFocus: value } }) })
+    }, originalFocus).catch(() => {})
+  }
   await writeFile(join(out, 'desktop-session.json'), JSON.stringify(report, null, 2))
   await browser.close()
 }

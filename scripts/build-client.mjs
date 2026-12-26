@@ -43,7 +43,7 @@ const INPUTS = [
 
 /** Remove ES module import statements (single- and multi-line). */
 function stripImports(source) {
-  return source.replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];?[ \t]*$/gm, '')
+  return source.replace(/^import\s+[^;]*?\s+from\s+['"][^'"]+['"];?[ \t]*$/gm, '')
 }
 
 /** Remove `export ` keywords so declarations land in the factory scope. */
@@ -95,7 +95,7 @@ const declared = new Map([
 ])
 for (const relative of INPUTS) {
   const absolute = join(root, relative)
-  const raw = relative === 'src/shared/build-id.js' ? buildIdSource : readFileSync(absolute, 'utf8')
+  const raw = (relative === 'src/shared/build-id.js' ? buildIdSource : readFileSync(absolute, 'utf8')).replace(/\r\n/g, '\n')
   const body = stripExports(stripImports(raw)).trim()
   if (body === '') throw new Error(`empty module after stripping: ${relative}`)
   if (/^\s*(import|export)\s/m.test(body)) throw new Error(`import/export left after stripping: ${relative}`)

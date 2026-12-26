@@ -220,7 +220,7 @@ export function parseShortcut(value) {
   const parts = value.split('+')
   const code = parts.pop()
   if (typeof code !== 'string' || !/^[A-Za-z][A-Za-z0-9]*$/u.test(code)) return null
-  if (SHORTCUT_RESERVED_CODES.includes(code) || /^(Control|Alt|Shift|Meta|OS)(Left|Right)?$/u.test(code)) return null
+  if (SHORTCUT_RESERVED_CODES.includes(code) || /^(Control|Alt|Shift|Meta|OS|AltGraph)(Left|Right)?$/u.test(code)) return null
   const mods = { ctrl: false, alt: false, shift: false, meta: false }
   for (const part of parts) {
     if (!SHORTCUT_MODIFIERS.includes(part)) return null
@@ -267,7 +267,9 @@ export function formatShortcut(value) {
   if (parsed.ctrl) parts.push('Ctrl')
   if (parsed.alt) parts.push('Alt')
   if (parsed.shift) parts.push('Shift')
-  if (parsed.meta) parts.push('Win')
+  const isMac = (typeof globalThis.navigator?.platform === 'string' && /Mac/i.test(globalThis.navigator.platform)) ||
+    (typeof globalThis.process?.platform === 'string' && globalThis.process.platform === 'darwin')
+  if (parsed.meta) parts.push(isMac ? 'Cmd' : 'Win')
   const code = parsed.code
   const label = SHORTCUT_KEY_LABELS[code] ?? (/^Key[A-Z]$/u.test(code) ? code.slice(3) : /^Digit[0-9]$/u.test(code) ? code.slice(5) : /^Numpad/u.test(code) ? `Num${code.slice(6)}` : code)
   parts.push(label)
@@ -400,6 +402,9 @@ export function checkConfigField(key, value) {
   if (hasOwn(STRING_FIELDS, key)) {
     if (typeof value !== 'string') return { ok: false, error: `${key} must be a string` }
     if (value.length > STRING_FIELDS[key]) return { ok: false, error: `${key} is too long` }
+    if (key !== 'fakeSuggestion' && /[\u0000-\u001f\u007f]/u.test(value)) {
+      return { ok: false, error: `${key} contains invalid control characters` }
+    }
     if (key === 'budgetTimeZone' && value !== '' && !isValidTimeZone(value)) {
       return { ok: false, error: `${key} must be an IANA time zone` }
     }

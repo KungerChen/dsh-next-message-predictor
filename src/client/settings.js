@@ -89,7 +89,7 @@ const NMP_KBD_STYLE = {
 const NMP_ADVANCED_FIELDS = [
   'triggerDelayMs', 'autoWindowMinutes', 'manualLimit', 'candidateCount', 'habitMinCount',
   'contextMessages', 'targetInputTokens', 'maxContextCodePoints', 'includeTurnFacts', 'redactSecrets', 'reuseMainPrefix',
-  'maxSuggestionGraphemes', 'maxOutputTokens', 'timeoutMs', 'dailyRequestLimit', 'dailyTokenBudget', 'announceSuggestions', 'sendOnTab',
+  'maxSuggestionGraphemes', 'maxOutputTokens', 'timeoutMs', 'dailyRequestLimit', 'dailyTokenBudget', 'announceSuggestions', 'fakeSuggestion', 'sendOnTab',
 ]
 
 /** 1234567 -> "1,234,567"; non-numbers -> "—". */
@@ -179,15 +179,21 @@ function nmpReadSavedMessage() {
     const raw = globalThis.sessionStorage?.getItem(NMP_SAVED_MESSAGE_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw)
-    if (parsed == null || typeof parsed !== 'object' || typeof parsed.text !== 'string') return null
+    if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.text !== 'string') return null
+    if (parsed.ok !== true) {
+      globalThis.sessionStorage?.removeItem(NMP_SAVED_MESSAGE_KEY)
+      return null
+    }
     if (typeof parsed.expiresAt === 'number' && Date.now() >= parsed.expiresAt) {
       globalThis.sessionStorage?.removeItem(NMP_SAVED_MESSAGE_KEY)
       return null
     }
+    const undo = parsed.undo !== null && typeof parsed.undo === 'object' && !Array.isArray(parsed.undo) ? parsed.undo : null
     return {
-      ok: parsed.ok === true,
+      ok: true,
       text: parsed.text,
-      undo: parsed.undo && typeof parsed.undo === 'object' ? parsed.undo : null,
+      undo,
+      revision: typeof parsed.revision === 'number' && Number.isFinite(parsed.revision) ? parsed.revision : undefined,
       scope: typeof parsed.scope === 'string' ? parsed.scope : undefined,
       expiresAt: typeof parsed.expiresAt === 'number' ? parsed.expiresAt : undefined,
     }
@@ -197,7 +203,8 @@ function nmpReadSavedMessage() {
 }
 function nmpWriteSavedMessage(msg) {
   try {
-    if (msg === null || msg === undefined) {
+    // Only persist successful banners (e.g. Undo) across reload remounts; never persist transient errors.
+    if (msg === null || msg === undefined || msg.ok !== true) {
       globalThis.sessionStorage?.removeItem(NMP_SAVED_MESSAGE_KEY)
     } else {
       globalThis.sessionStorage?.setItem(NMP_SAVED_MESSAGE_KEY, JSON.stringify(msg))
@@ -231,6 +238,10 @@ function createHelpComponent(react) {
             event.preventDefault()
             event.stopPropagation()
             setOpen(false)
+          } else if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            event.stopPropagation()
+            setOpen((v) => !v)
           }
         },
         onMouseEnter: () => setOpen(true),
@@ -247,15 +258,13 @@ function createHelpComponent(react) {
           height: '15px',
           marginLeft: '6px',
           borderRadius: '50%',
-          border: '1px solid var(--dsw-alias-border-l2)',
+          border: `1px solid ${open ? NMP_ACCENT : 'var(--dsw-alias-border-l2)'}`,
           color: open ? NMP_ACCENT : 'var(--dsw-alias-label-tertiary)',
-          borderColor: open ? NMP_ACCENT : 'var(--dsw-alias-border-l2)',
           fontSize: '10px',
           lineHeight: 1,
           fontWeight: 600,
           cursor: 'help',
           verticalAlign: 'middle',
-          outline: 'none',
         },
       },
       '?',
@@ -385,17 +394,28 @@ export function createSettingsComponent(react, runtime, t) {
       setBusy(true)
       setMessage(null)
       const result = await runtime.saveConfig(patch)
-      if (!mountedRef.current) return result
-      setBusy(false)
       // A note about a shortcut that was just changed must name the new one.
       const label = typeof patch.predictShortcut === 'string' ? formatShortcut(patch.predictShortcut) : keyLabel
       const undo = options?.undo ?? null
       const ttl = undo ? 10000 : 4000
-      setMessage(
-        result.ok === true
-          ? { ok: true, text: typeof options?.text === 'string' ? options.text : t(successKey).split('{key}').join(label), undo, expiresAt: Date.now() + ttl }
-          : { ok: false, text: `${t('settings.saveFailed')}${t('settings.colon')}${nmpSaveError(t, result.error)}`, undo: null },
-      )
+      const savedRevision = typeof result?.value?.configRevision === 'number' && Number.isFinite(result.value.configRevision)
+        ? result.value.configRevision
+        : undefined
+      const nextMsg = result.ok === true
+        ? {
+            ok: true,
+            text: typeof options?.text === 'string' ? options.text : t(successKey).split('{key}').join(label),
+            undo,
+            revision: savedRevision,
+            expiresAt: Date.now() + ttl,
+          }
+        : { ok: false, text: `${t('settings.saveFailed')}${t('settings.colon')}${nmpSaveError(t, result.error)}`, undo: null }
+      // Persist successful save banner (including Undo) BEFORE mountedRef check so
+      // a Host-triggered immediate reload/remount still displays it.
+      nmpWriteSavedMessage(nextMsg)
+      if (!mountedRef.current) return result
+      setBusy(false)
+      setMessageState(nextMsg)
       return result
     }
 
@@ -471,11 +491,14 @@ export function createSettingsComponent(react, runtime, t) {
         if (target && typeof target.closest === 'function' && target.closest('[data-nmp-setting="predictShortcut"]')) return
         setRecording(false)
       }
+      const onBlur = () => setRecording(false)
       window.addEventListener('keydown', onKeyDown, true)
       window.addEventListener('pointerdown', onPointerDown, true)
+      window.addEventListener('blur', onBlur)
       return () => {
         window.removeEventListener('keydown', onKeyDown, true)
         window.removeEventListener('pointerdown', onPointerDown, true)
+        window.removeEventListener('blur', onBlur)
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [recording, config.predictShortcut])
@@ -533,12 +556,18 @@ export function createSettingsComponent(react, runtime, t) {
     const routeIncomplete = pendingRoute.modelMode === 'fixed' && (pendingRoute.provider === '' || pendingRoute.model === '')
     const isRecommended = Object.keys(RECOMMENDED_ROUTE).every((key) => config[key] === RECOMMENDED_ROUTE[key])
 
+    const cancelRouteTest = () => {
+      routeTestSeqRef.current += 1
+      setTestingRoute(false)
+      setRouteTestResult(null)
+    }
+
     const resetRouteForm = () => {
       setModeText(null)
       setProviderText(null)
       setModelText(null)
       setEffortText(null)
-      setRouteTestResult(null)
+      cancelRouteTest()
     }
 
     const runRouteTest = () => {
@@ -546,11 +575,18 @@ export function createSettingsComponent(react, runtime, t) {
       const seq = ++routeTestSeqRef.current
       setTestingRoute(true)
       setRouteTestResult(null)
-      void runtime.testRoute(pendingRoute).then((res) => {
-        if (!mountedRef.current || seq !== routeTestSeqRef.current) return
-        setTestingRoute(false)
-        setRouteTestResult(res)
-      })
+      void Promise.resolve()
+        .then(() => runtime.testRoute(pendingRoute))
+        .then((res) => {
+          if (!mountedRef.current || seq !== routeTestSeqRef.current) return
+          setTestingRoute(false)
+          setRouteTestResult(res)
+        })
+        .catch(() => {
+          if (!mountedRef.current || seq !== routeTestSeqRef.current) return
+          setTestingRoute(false)
+          setRouteTestResult({ ok: false, error: 'route-unavailable' })
+        })
     }
 
     const saveRoute = () => {
@@ -698,10 +734,13 @@ export function createSettingsComponent(react, runtime, t) {
             step: limits.step,
             'data-nmp-setting': field,
             'aria-label': t(`settings.${field}`),
-            style: { ...FIELD_STYLE, width: '112px', borderColor: error !== '' ? NMP_DANGER : risky ? NMP_WARNING : FIELD_STYLE.border.split(' ').slice(2).join(' ') },
+            style: { ...FIELD_STYLE, width: '112px', border: `1px solid ${error !== '' ? NMP_DANGER : risky ? NMP_WARNING : 'var(--dsw-alias-border-l2)'}` },
             value: drafts[field] === undefined ? String(config[field]) : drafts[field],
             disabled: busy,
-            onChange: (event) => setDrafts((previous) => ({ ...previous, [field]: event.target.value })),
+            onChange: (event) => {
+              setDrafts((previous) => ({ ...previous, [field]: event.target.value }))
+              if (fieldErrors[field]) setFieldErrors((previous) => ({ ...previous, [field]: '' }))
+            },
             onBlur: () => saveNumber(field),
             onKeyDown: onEnter(() => saveNumber(field)),
           }),
@@ -791,7 +830,7 @@ export function createSettingsComponent(react, runtime, t) {
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: '6px',
-                      ...(sidebarOn ? {} : { borderColor: NMP_ACCENT, color: NMP_ACCENT }),
+                      ...(sidebarOn ? {} : { border: `1px solid ${NMP_ACCENT}`, color: NMP_ACCENT }),
                     },
                   },
                   nmpSidebarIcon(h, sidebarOn),
@@ -837,7 +876,7 @@ export function createSettingsComponent(react, runtime, t) {
       rows.push(
         h(
           'div',
-          { style: { ...CARD_STYLE, gap: '4px', borderColor: NMP_DANGER, fontSize: '13px', color: NMP_DANGER } },
+          { style: { ...CARD_STYLE, gap: '4px', border: `1px solid ${NMP_DANGER}`, fontSize: '13px', color: NMP_DANGER } },
           h('div', null, t('settings.hostUnavailable')),
           h('div', { 'data-nmp-setting': 'hostError', style: { fontSize: '12px' } }, nmpCodeLabel(t, 'reason', configState.hostError)),
         ),
@@ -845,6 +884,8 @@ export function createSettingsComponent(react, runtime, t) {
     }
 
     // Ledger recovery reports its outcome next to the recovery controls.
+    const canUndoMessage = message !== null && message.ok === true && message.undo !== null &&
+      (message.revision === undefined || configState.revision === message.revision)
     if (message !== null && message.scope !== 'ledger') {
       rows.push(
         h(
@@ -865,7 +906,7 @@ export function createSettingsComponent(react, runtime, t) {
             },
           },
           h('span', { style: { minWidth: 0, overflowWrap: 'anywhere' } }, message.text),
-          message.ok && message.undo
+          canUndoMessage
             ? h(
                 'button',
                 { type: 'button', 'data-nmp-setting': 'undo', disabled: busy, onClick: undoLast, style: { ...buttonStyle(busy), height: '26px', flex: 'none' } },
@@ -943,6 +984,7 @@ export function createSettingsComponent(react, runtime, t) {
           'data-nmp-setting': 'sendOnTabConfirm',
           role: 'group',
           'aria-label': t('settings.sendOnTab'),
+          onKeyDown: (event) => { if (event.key === 'Escape') setConfirmSend(false) },
           style: { padding: '10px 12px', borderRadius: '8px', border: `1px solid ${NMP_DANGER}`, fontSize: '12px', lineHeight: '18px' },
         },
           h('div', { role: 'alert' }, t('settings.sendOnTabWarning')),
@@ -985,7 +1027,7 @@ export function createSettingsComponent(react, runtime, t) {
                   ...buttonStyle(busy || !enabled),
                   minWidth: '96px',
                   fontFamily: recording ? 'inherit' : 'var(--ds-font-family-code, monospace)',
-                  borderColor: recording ? NMP_ACCENT : 'var(--dsw-alias-border-l2)',
+                  border: `1px solid ${recording ? NMP_ACCENT : 'var(--dsw-alias-border-l2)'}`,
                   color: recording ? NMP_ACCENT : 'var(--dsw-alias-label-primary)',
                 },
               },
@@ -1152,6 +1194,7 @@ export function createSettingsComponent(react, runtime, t) {
     }
     const discardPinned = () => {
       setPinnedDraft(null)
+      setPinnedText('')
       setPinnedError('')
     }
     const savePinned = () => {
@@ -1213,7 +1256,7 @@ export function createSettingsComponent(react, runtime, t) {
           'data-nmp-setting': 'pinnedInput',
           'aria-label': t('settings.pinned'),
           placeholder: t('settings.pinnedPlaceholder'),
-          style: { ...FIELD_STYLE, borderColor: pinnedError !== '' ? NMP_DANGER : FIELD_STYLE.border.split(' ').slice(2).join(' ') },
+          style: { ...FIELD_STYLE, border: `1px solid ${pinnedError !== '' ? NMP_DANGER : 'var(--dsw-alias-border-l2)'}` },
           value: pinnedText,
           maxLength: 200,
           disabled: busy,
@@ -1257,7 +1300,7 @@ export function createSettingsComponent(react, runtime, t) {
             h('button', { type: 'button', 'data-nmp-setting': 'pinnedDiscard', disabled: busy, onClick: discardPinned, style: buttonStyle(busy) }, t('settings.discard')),
             h(
               'button',
-              { type: 'button', 'data-nmp-setting': 'pinnedSave', disabled: busy, onClick: savePinned, style: { ...buttonStyle(busy), borderColor: NMP_ACCENT, color: NMP_ACCENT } },
+              { type: 'button', 'data-nmp-setting': 'pinnedSave', disabled: busy, onClick: savePinned, style: { ...buttonStyle(busy), border: `1px solid ${NMP_ACCENT}`, color: NMP_ACCENT } },
               t('settings.save'),
             ),
           )
@@ -1308,25 +1351,29 @@ export function createSettingsComponent(react, runtime, t) {
         `${t(routeLabels[route.source] ?? 'settings.routeFixed')}${route.provider} / ${route.model}${route.reasoningEffort ? `${t('settings.routeEffortInline')}${route.reasoningEffort}` : ''}`,
       )
     }
-    const routeField = (name, label, value, setter, placeholder, align) =>
-      h(
-        'label',
+    const routeField = (name, label, value, setter, placeholder, maxLen, align) => {
+      const inputId = `nmp-route-${name}`
+      return h(
+        'div',
         { style: NMP_LABEL_STYLE },
-        h('span', { style: { display: 'flex', alignItems: 'center' } }, label, help(name, align)),
+        h('div', { style: { display: 'flex', alignItems: 'center' } }, h('label', { htmlFor: inputId }, label), help(name, align)),
         h('input', {
+          id: inputId,
           type: 'text',
           'data-nmp-setting': name,
           style: FIELD_STYLE,
           value,
           placeholder,
+          maxLength: maxLen,
           disabled: busy,
           onChange: (event) => {
             setter(event.target.value)
-            setRouteTestResult(null)
+            cancelRouteTest()
           },
           onKeyDown: onEnter(saveRoute),
         }),
       )
+    }
     rows.push(
       h(
         'div',
@@ -1346,7 +1393,7 @@ export function createSettingsComponent(react, runtime, t) {
             value: pendingRoute.modelMode,
             disabled: busy,
             onChange: (event) => {
-              setRouteTestResult(null)
+              cancelRouteTest()
               changeModelMode(event.target.value)
             },
           },
@@ -1357,9 +1404,9 @@ export function createSettingsComponent(react, runtime, t) {
           ? h(
               'div',
               { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '12px' } },
-              routeField('provider', t('settings.routeProvider'), providerText === null ? config.provider : providerText, setProviderText, RECOMMENDED_ROUTE.provider),
-              routeField('model', t('settings.routeModel'), modelText === null ? config.model : modelText, setModelText, RECOMMENDED_ROUTE.model, 'right'),
-              routeField('reasoningEffort', t('settings.routeEffort'), effortText === null ? config.reasoningEffort : effortText, setEffortText, t('settings.routeEffortAuto'), 'right'),
+              routeField('provider', t('settings.routeProvider'), providerText === null ? config.provider : providerText, setProviderText, RECOMMENDED_ROUTE.provider, 120),
+              routeField('model', t('settings.routeModel'), modelText === null ? config.model : modelText, setModelText, RECOMMENDED_ROUTE.model, 120, 'right'),
+              routeField('reasoningEffort', t('settings.routeEffort'), effortText === null ? config.reasoningEffort : effortText, setEffortText, t('settings.routeEffortAuto'), 60, 'right'),
             )
           : null,
         // Route test live result banner (zero-token prepareOnly check).
@@ -1368,15 +1415,22 @@ export function createSettingsComponent(react, runtime, t) {
               const ok = routeTestResult.ok === true && routeTestResult.value?.valid === true
               const val = routeTestResult.value ?? {}
               const isFallback = ok && val.source === 'fallback-session'
-              const cwText = typeof val.contextWindow === 'number' && val.contextWindow > 0
-                ? t('settings.routeTestContext').split('{n}').join(val.contextWindow >= 1000 ? `${Math.round(val.contextWindow / 1000)}k` : String(val.contextWindow))
+              const isFixedTest = ok && val.source === 'fixed-test'
+              const cw = Number(val.contextWindow)
+              const cwText = Number.isFinite(cw) && cw > 0
+                ? t('settings.routeTestContext').split('{n}').join(cw >= 1000 ? `${Math.round(cw / 1000)}k` : String(cw))
                 : ''
-              const effortsText = Array.isArray(val.supportedEfforts) && val.supportedEfforts.length > 0
-                ? t('settings.routeTestEfforts').split('{list}').join(val.supportedEfforts.join('/'))
+              const efforts = Array.isArray(val.supportedEfforts)
+                ? val.supportedEfforts.filter((e) => typeof e === 'string' && e !== '')
+                : []
+              const effortsText = efforts.length > 0
+                ? t('settings.routeTestEfforts').split('{list}').join(efforts.join('/'))
                 : ''
-              const text = ok
-                ? `${t(isFallback ? 'settings.routeTestFallback' : 'settings.routeTestOk')}${val.provider} / ${val.model}${val.effort ? `${t('settings.routeEffortInline')}${val.effort}` : ''}${cwText}${effortsText}`
-                : `${t('settings.routeTestFail')}${nmpCodeLabel(t, 'reason', routeTestResult.error || val.reason || 'route-unavailable')}`
+              const text = isFixedTest
+                ? t('settings.routeFixedTest')
+                : ok
+                  ? `${t(isFallback ? 'settings.routeTestFallback' : 'settings.routeTestOk')}${val.provider} / ${val.model}${val.effort ? `${t('settings.routeEffortInline')}${val.effort}` : ''}${cwText}${effortsText}`
+                  : `${t('settings.routeTestFail')}${nmpCodeLabel(t, 'reason', routeTestResult.error || val.reason || 'route-unavailable')}`
               return h(
                 'div',
                 {
@@ -1437,7 +1491,7 @@ export function createSettingsComponent(react, runtime, t) {
                   'data-nmp-setting': 'saveRoute',
                   disabled: busy || routeIncomplete,
                   onClick: saveRoute,
-                  style: { ...buttonStyle(busy || routeIncomplete), borderColor: NMP_ACCENT, color: NMP_ACCENT },
+                  style: { ...buttonStyle(busy || routeIncomplete), border: `1px solid ${NMP_ACCENT}`, color: NMP_ACCENT },
                 },
                 t('settings.save'),
               )
@@ -1509,22 +1563,34 @@ export function createSettingsComponent(react, runtime, t) {
       const estimatedTokens = Math.max(0, Number(budget.estimatedTokens) || 0)
       const usedTokens = (Number(budget.inputTokens) || 0) + (Number(budget.outputTokens) || 0) + (Number(budget.reasoningTokens) || 0) + estimatedTokens + reservedTokens
       const notes = `${estimatedTokens > 0 ? t('settings.budgetReserved').split('{n}').join(nmpNumber(estimatedTokens)) : ''}${reservedTokens > 0 ? t('settings.budgetInFlight').split('{n}').join(nmpNumber(reservedTokens)) : ''}`
-      const reqPct = budget.dailyRequestLimit > 0 ? Math.min(100, Math.round((Number(budget.requests) / Number(budget.dailyRequestLimit)) * 100)) : 0
-      const tokPct = budget.dailyTokenBudget > 0 ? Math.min(100, Math.round((usedTokens / Number(budget.dailyTokenBudget)) * 100)) : 0
+      const clampPct = (used, limit) => {
+        const u = Number(used)
+        const l = Number(limit)
+        if (!Number.isFinite(u) || !Number.isFinite(l) || l <= 0) return 0
+        return Math.max(0, Math.min(100, Math.round((u / l) * 100)))
+      }
+      const reqPct = clampPct(budget.requests, budget.dailyRequestLimit)
+      const tokPct = clampPct(usedTokens, budget.dailyTokenBudget)
       const barColor = (p) => (p >= 100 ? NMP_DANGER : p >= 80 ? NMP_WARNING : NMP_ACCENT)
-      const budgetBar = (p, key) => h('div', {
+      const budgetBar = (p, key, label, valueText) => h('div', {
         key,
         role: 'progressbar',
+        'aria-label': label,
+        'aria-valuetext': valueText,
         'aria-valuenow': p,
         'aria-valuemin': 0,
         'aria-valuemax': 100,
+        title: `${label}: ${valueText}`,
         style: { flex: 1, height: '4px', borderRadius: '2px', background: 'var(--dsw-alias-border-l2)', overflow: 'hidden' },
       }, h('div', { style: { width: `${p}%`, height: '100%', background: barColor(p), transition: 'width 150ms ease' } }))
       resultRows.push([
         t('settings.budgetToday'),
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
           h('div', null, `${nmpNumber(budget.requests)} / ${nmpNumber(budget.dailyRequestLimit)}${t('settings.unitTimes')}${t('settings.listSeparator')}${nmpNumber(usedTokens)} / ${nmpNumber(budget.dailyTokenBudget)} token${notes}`),
-          h('div', { style: { display: 'flex', gap: '8px', maxWidth: '240px' } }, budgetBar(reqPct, 'req'), budgetBar(tokPct, 'tok')),
+          h('div', { style: { display: 'flex', gap: '8px', maxWidth: '240px' } },
+            budgetBar(reqPct, 'req', t('settings.dailyRequestLimit'), `${nmpNumber(budget.requests)} / ${nmpNumber(budget.dailyRequestLimit)} (${reqPct}%)`),
+            budgetBar(tokPct, 'tok', t('settings.dailyTokenBudget'), `${nmpNumber(usedTokens)} / ${nmpNumber(budget.dailyTokenBudget)} (${tokPct}%)`),
+          ),
         ),
       ])
       // 损坏/读失败暂停模型并显示恢复入口；正常结算未落盘仍按原机制重试。
@@ -1565,7 +1631,12 @@ export function createSettingsComponent(react, runtime, t) {
               },
             }, t('settings.ledgerReset')),
           ),
-          confirmLedgerReset ? h('div', { role: 'group', 'aria-label': t('settings.ledgerReset'), style: { marginTop: '8px' } },
+          confirmLedgerReset ? h('div', {
+            role: 'group',
+            'aria-label': t('settings.ledgerReset'),
+            onKeyDown: (event) => { if (event.key === 'Escape') setConfirmLedgerReset(false) },
+            style: { marginTop: '8px' },
+          },
             h('div', { role: 'alert' }, t('settings.ledgerResetConfirm')),
             h('div', { style: ledgerActionsStyle },
               h('button', { type: 'button', 'data-nmp-setting': 'ledgerResetCancel', disabled: busy, style: ledgerButtonStyle, onClick: () => setConfirmLedgerReset(false) }, t('settings.cancel')),
@@ -1634,11 +1705,16 @@ export function createSettingsComponent(react, runtime, t) {
     const restoreAdvanced = () => {
       if (busy) return
       const patch = {}
-      for (const field of NMP_ADVANCED_FIELDS) patch[field] = DEFAULT_CONFIG[field]
-      void save(patch, 'settings.advancedRestored').then((result) => {
+      const undo = {}
+      for (const field of NMP_ADVANCED_FIELDS) {
+        patch[field] = DEFAULT_CONFIG[field]
+        if (config[field] !== DEFAULT_CONFIG[field]) undo[field] = config[field]
+      }
+      void save(patch, 'settings.advancedRestored', Object.keys(undo).length > 0 ? { undo } : undefined).then((result) => {
         if (result.ok === true) {
           setDrafts({})
           setFieldErrors({})
+          setFakeText(null)
           setConfirmRedact(false)
           setConfirmMainPrefix(false)
         }
@@ -1722,7 +1798,7 @@ export function createSettingsComponent(react, runtime, t) {
                         setConfirmRedact(false)
                         toggle('redactSecrets', false, 'settings.redactOff')
                       },
-                      style: { ...buttonStyle(busy), borderColor: NMP_DANGER, color: NMP_DANGER },
+                      style: { ...buttonStyle(busy), border: `1px solid ${NMP_DANGER}`, color: NMP_DANGER },
                     },
                     t('settings.redactConfirmButton'),
                   ),
@@ -1781,6 +1857,7 @@ export function createSettingsComponent(react, runtime, t) {
                   chip(mp.redactOff === true, 'settings.mainPrefixCheckRedact'),
                   chip(mp.hostSupported === true, 'settings.mainPrefixCheckHost'),
                   chip(mp.sessionLogExcluded === true, 'settings.mainPrefixCheckLog'),
+                  chip(config.modelMode === 'session', 'settings.mainPrefixCheckRoute'),
                 )
               })()
             : null,
@@ -1811,7 +1888,7 @@ export function createSettingsComponent(react, runtime, t) {
                         setConfirmMainPrefix(false)
                         toggle('reuseMainPrefix', true, redact ? 'settings.mainPrefixSavedInactive' : 'settings.mainPrefixOn')
                       },
-                      style: { ...buttonStyle(busy), borderColor: NMP_DANGER, color: NMP_DANGER },
+                      style: { ...buttonStyle(busy), border: `1px solid ${NMP_DANGER}`, color: NMP_DANGER },
                     },
                     t('settings.mainPrefixConfirmButton'),
                   ),
