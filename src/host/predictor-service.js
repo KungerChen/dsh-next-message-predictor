@@ -31,6 +31,7 @@ import {
   OPERATION_LEDGER_RECOVER,
   OPERATION_SESSION_PAUSE,
   OPERATION_SESSION_STATE,
+  OPERATION_ROUTE_TEST,
   OPERATION_STATUS,
   RESULT_ABSTAIN,
   RESULT_OFFER,
@@ -716,9 +717,9 @@ export function createPredictorService(options) {
     diagnostics.count('providerCalls')
     lastRoute = route
     spend.called = true
-    // Once a model call is actually dispatched, allow up to 1 background finisher to complete into
-    // sessionState + resultCache if the user briefly switches tabs (while turn remains unstale).
-    if (production != null && request.trigger === 'auto' && registry.activeCount((_o, p) => p.keepAliveOnLastWaiter === true && p.waiters.size === 0) < 1) {
+    // Once a model call is actually dispatched (auto OR manual), allow up to 2 background finishers
+    // to complete into sessionState + resultCache if the user briefly switches tabs (while turn stays unstale).
+    if (production != null && registry.activeCount((_o, p) => p.keepAliveOnLastWaiter === true && p.waiters.size === 0) < 2) {
       production.keepAliveOnLastWaiter = true
     }
     let outcome
@@ -812,8 +813,8 @@ export function createPredictorService(options) {
       diagnostics.record('model-finished', {
         finish: outcome.finishKind,
         elapsedMs,
-        provider: outcome.route.provider,
-        model: outcome.route.model,
+        provider: outcome.route?.provider ?? route.provider,
+        model: outcome.route?.model ?? route.model,
         effort: outcome.effort ?? 'default',
         usage: outcome.usage === undefined ? 'unknown' : 'reported',
       })
@@ -872,7 +873,7 @@ export function createPredictorService(options) {
         text: fresh[0],
         alternatives: fresh.slice(1),
         filterContext,
-        meta: { provider: outcome.route.provider, model: outcome.route.model, effort: outcome.effort, elapsedMs },
+        meta: { provider: outcome.route?.provider ?? route.provider, model: outcome.route?.model ?? route.model, effort: outcome.effort, elapsedMs },
       }
     }
     const failFilterContext = { ...(context.constraints ?? { evidenceStatus: 'readable' }), finalAssistantText: context.messages.at(-1)?.text ?? '' }
@@ -1065,7 +1066,8 @@ export function createPredictorService(options) {
       // Zero-cost cache/in-flight hydration for session switch-back or secondary windows:
       // also check active or cached auto/manual offers for this exact turn before returning miss.
       if (production === undefined && request.trigger === 'auto') {
-        for (let attempt = 2; attempt >= 0; attempt -= 1) {
+        const maxProbe = Math.min(9, Math.max(2, (Number(effective.config.manualLimit) || 3) - 1))
+        for (let attempt = maxProbe; attempt >= 0; attempt -= 1) {
           const manualProbe = { ...request, trigger: 'manual', attempt }
           const manualCached = cachedOffer(cacheKeyFor(manualProbe))
           if (manualCached !== undefined) {
@@ -1249,6 +1251,8 @@ export function createPredictorService(options) {
       case OPERATION_SESSION_STATE:
       case OPERATION_SESSION_PAUSE:
         return handleSessionState(operation, body)
+      case OPERATION_ROUTE_TEST:
+        return handleRouteTest(body, signal)
       case OPERATION_STATUS:
         await ledger?.ensureLoaded?.()
         return operationResult(operation, statusValue())
@@ -1439,6 +1443,116 @@ export function createPredictorService(options) {
     }
   }
 
+  async function handleRouteTest(body, signal) {
+    const operation = OPERATION_ROUTE_TEST
+    if (body.schemaVersion !== SCHEMA_VERSION) {
+      return operationError(operation, 'bad-request', 'schemaVersion must be 1', 400)
+    }
+    const rawDraft = {}
+    for (const key of ['modelMode', 'provider', 'model', 'reasoningEffort']) {
+      if (body[key] !== undefined) rawDraft[key] = body[key]
+    }
+    let candidateConfig = effective.config
+    if (Object.keys(rawDraft).length > 0) {
+      const sanitized = sanitizeConfigPatch(rawDraft)
+      if (!sanitized.ok) {
+        return operationError(operation, 'invalid-config', sanitized.error, 400)
+      }
+      candidateConfig = normalizeConfig({ ...effective.config, ...sanitized.patch }).config
+    }
+    const sessionId = typeof body.sessionId === 'string' && isSessionId(body.sessionId) ? body.sessionId : ''
+    if (isFixedTestMode(candidateConfig)) {
+      return operationResult(operation, {
+        valid: true,
+        source: 'fixed-test',
+        provider: FIXED_TEST_PROVIDER,
+        model: candidateConfig.model || 'fixed',
+        effort: '',
+        contextWindow: null,
+        supportedEfforts: [],
+        reason: '',
+      })
+    }
+    if (modelProvider === null) {
+      return operationResult(operation, { valid: false, reason: 'llm-service-unavailable' })
+    }
+    let sessionSelection
+    if (sessionId !== '') {
+      try {
+        const session = getSession(sessionId)
+        const sel = session?.requestContext?.()
+        if (sel && typeof sel.provider === 'string' && sel.provider !== '' && typeof sel.model === 'string' && sel.model !== '') {
+          sessionSelection = { provider: sel.provider, model: sel.model }
+        }
+      } catch {
+        /* ignore session selection read error */
+      }
+    }
+    const route = candidateConfig.modelMode === 'session'
+      ? (sessionSelection !== undefined
+          ? modelProvider.resolveRoute(candidateConfig, sessionSelection)
+          : modelProvider.previewRoute(candidateConfig))
+      : modelProvider.resolveRoute(candidateConfig, sessionSelection)
+    if (!route?.ok) {
+      return operationResult(operation, { valid: false, reason: sanitizeReasonCode(route?.reason || 'no-route') })
+    }
+    if (typeof modelProvider.prepareOnly !== 'function') {
+      return operationResult(operation, {
+        valid: true,
+        source: route.source ?? candidateConfig.modelMode,
+        provider: route.provider,
+        model: route.model,
+        effort: candidateConfig.reasoningEffort || '',
+        contextWindow: null,
+        supportedEfforts: [],
+        reason: '',
+      })
+    }
+    const timeoutSignal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(8000) : undefined
+    const testSignal = signal == null ? timeoutSignal : timeoutSignal == null ? signal : AbortSignal.any([signal, timeoutSignal])
+    try {
+      const prep = await modelProvider.prepareOnly({
+        route,
+        config: candidateConfig,
+        sessionSelection,
+        allowFallback: true,
+        signal: testSignal,
+      })
+      if (!prep?.ok) {
+        return operationResult(operation, {
+          valid: false,
+          reason: sanitizeReasonCode(prep?.reason || 'route-unavailable'),
+          provider: route.provider,
+          model: route.model,
+        })
+      }
+      const info = prep.modelInfo && typeof prep.modelInfo === 'object' ? prep.modelInfo : null
+      const cwRaw = Number(info?.contextWindow ?? info?.context_window)
+      const contextWindow = Number.isFinite(cwRaw) && cwRaw > 0 ? cwRaw : null
+      const rawEfforts = Array.isArray(info?.reasoningEfforts)
+        ? info.reasoningEfforts
+        : Array.isArray(info?.supportedReasoningEfforts)
+          ? info.supportedReasoningEfforts
+          : []
+      const supportedEfforts = rawEfforts
+        .map((item) => (typeof item === 'string' ? item : typeof item?.id === 'string' ? item.id : ''))
+        .filter((item) => item !== '')
+        .slice(0, 12)
+      return operationResult(operation, {
+        valid: true,
+        source: prep.route?.source ?? route.source ?? candidateConfig.modelMode,
+        provider: prep.route?.provider ?? route.provider,
+        model: prep.route?.model ?? route.model,
+        effort: typeof prep.effort === 'string' ? prep.effort : '',
+        contextWindow,
+        supportedEfforts,
+        reason: '',
+      })
+    } catch {
+      return operationResult(operation, { valid: false, reason: 'route-unavailable' })
+    }
+  }
+
   async function handleConfigSet(body) {
     const sanitized = sanitizeConfigPatch(body.patch)
     if (!sanitized.ok) {
@@ -1489,6 +1603,10 @@ export function createPredictorService(options) {
     } catch {
       route = { error: 'route-unavailable' }
     }
+    let hostCaps = null
+    try { hostCaps = getHostCapabilities() } catch { hostCaps = null }
+    let logExcluded = false
+    try { logExcluded = Boolean(isSessionLogExcluded()) } catch { logExcluded = false }
     return {
       ...currentConfigStatus(),
       // The page compares this with its own bundle version (restart pending?).
@@ -1499,7 +1617,13 @@ export function createPredictorService(options) {
       route,
       modelMode: effective.config.modelMode,
       promptVersion: PROMPT_VERSION,
-      capabilities: { ...capabilities, sessionState: true, sendClaim: adapter.sendClaimAvailable?.() === true, cachePeek: true },
+      capabilities: { ...capabilities, sessionState: true, sendClaim: adapter.sendClaimAvailable?.() === true, cachePeek: true, routeTest: true },
+      mainPrefixStatus: {
+        enabled: effective.config.reuseMainPrefix === true,
+        redactOff: effective.config.redactSecrets !== true,
+        hostSupported: Boolean(hostCaps?.supported),
+        sessionLogExcluded: logExcluded,
+      },
       budget: ledger !== null && typeof ledger.snapshot === 'function' ? ledger.snapshot() : null,
       diagnostics: diagnostics.snapshot(),
       offerTtlMs: OFFER_TTL_MS,

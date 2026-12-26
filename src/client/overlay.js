@@ -710,6 +710,7 @@ export function createOverlayComponent(react, runtime, t) {
     const announce = configState.config.announceSuggestions !== false
     // Nothing left to switch to and no manual predictions left on this reply.
     const anotherAvailable = runtime.canOfferAnother()
+    const anotherMode = typeof runtime.nextAnotherMode === 'function' ? runtime.nextAnotherMode() : (anotherAvailable ? 'model' : 'none')
     // Which source the entry on screen comes from. The user's own phrases (habit,
     // pinned) are marked on the chip; the mark's slot is kept for the whole ring
     // so stepping through it never shifts the layout, even in a narrow composer.
@@ -717,7 +718,14 @@ export function createOverlayComponent(react, runtime, t) {
     const currentSource = sources[assist.candidateIndex] ?? 'model'
     const ringHasLocal = sources.some((source) => source !== 'model')
     const localHint = currentSource === 'habit' ? t('ghost.localHabit') : currentSource === 'pinned' ? t('ghost.localPinned') : ''
-    const anotherTitle = anotherAvailable ? tk('ghost.anotherHint') : t('ghost.anotherNone')
+    const anotherBase = !anotherAvailable
+      ? t('ghost.anotherNone')
+      : anotherMode === 'local'
+        ? tk('ghost.anotherLocalHint')
+        : tk('ghost.anotherModelHint')
+    const anotherTitle = anotherAvailable && assist.candidates.length > 1
+      ? `${anotherBase} · ${tk('ghost.prevHint')}`
+      : anotherBase
     const chipTitle = localHint === '' ? anotherTitle : `${localHint} ${anotherTitle}`
     const ghost = visible && geometry !== null
       ? h(
@@ -809,6 +817,7 @@ export function createOverlayComponent(react, runtime, t) {
             {
               type: 'button',
               'data-nmp-another': '',
+              'data-nmp-another-mode': anotherMode,
               title: chipTitle,
               'aria-label': chipTitle,
               'aria-disabled': anotherAvailable ? undefined : 'true',

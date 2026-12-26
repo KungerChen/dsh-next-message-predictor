@@ -336,8 +336,11 @@ export function createSettingsComponent(react, runtime, t) {
     const [pinnedDraft, setPinnedDraft] = useState(null)
     const [pinnedText, setPinnedText] = useState('')
     const [pinnedError, setPinnedError] = useState('')
+    const [testingRoute, setTestingRoute] = useState(false)
+    const [routeTestResult, setRouteTestResult] = useState(null)
     const mountedRef = useRef(true)
     const resultsSeqRef = useRef(0)
+    const routeTestSeqRef = useRef(0)
     useEffect(() => {
       mountedRef.current = true
       return () => { mountedRef.current = false }
@@ -535,6 +538,19 @@ export function createSettingsComponent(react, runtime, t) {
       setProviderText(null)
       setModelText(null)
       setEffortText(null)
+      setRouteTestResult(null)
+    }
+
+    const runRouteTest = () => {
+      if (busy || testingRoute || routeIncomplete || typeof runtime.testRoute !== 'function') return
+      const seq = ++routeTestSeqRef.current
+      setTestingRoute(true)
+      setRouteTestResult(null)
+      void runtime.testRoute(pendingRoute).then((res) => {
+        if (!mountedRef.current || seq !== routeTestSeqRef.current) return
+        setTestingRoute(false)
+        setRouteTestResult(res)
+      })
     }
 
     const saveRoute = () => {
@@ -1304,7 +1320,10 @@ export function createSettingsComponent(react, runtime, t) {
           value,
           placeholder,
           disabled: busy,
-          onChange: (event) => setter(event.target.value),
+          onChange: (event) => {
+            setter(event.target.value)
+            setRouteTestResult(null)
+          },
           onKeyDown: onEnter(saveRoute),
         }),
       )
@@ -1326,7 +1345,10 @@ export function createSettingsComponent(react, runtime, t) {
             style: FIELD_STYLE,
             value: pendingRoute.modelMode,
             disabled: busy,
-            onChange: (event) => changeModelMode(event.target.value),
+            onChange: (event) => {
+              setRouteTestResult(null)
+              changeModelMode(event.target.value)
+            },
           },
           h('option', { value: 'fixed' }, t('settings.routeModeFixed')),
           h('option', { value: 'session' }, t('settings.routeModeSession')),
@@ -1340,42 +1362,87 @@ export function createSettingsComponent(react, runtime, t) {
               routeField('reasoningEffort', t('settings.routeEffort'), effortText === null ? config.reasoningEffort : effortText, setEffortText, t('settings.routeEffortAuto'), 'right'),
             )
           : null,
-        // The action row only appears when there is something to do.
-        routeDirty || routeIncomplete || !isRecommended
-          ? h(
-              'div',
-              { style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap' } },
-              routeIncomplete
-                ? h('span', { style: { ...NMP_HINT_STYLE, color: NMP_DANGER, marginRight: 'auto' } }, t('settings.routeIncomplete'))
-                : routeDirty
-                  ? h('span', { 'data-nmp-setting': 'routeDirty', style: { ...NMP_HINT_STYLE, marginRight: 'auto' } }, t('settings.unsaved'))
-                  : null,
-              // Not while the form has edits of its own: one pending change at a time.
-              !isRecommended && !routeDirty
-                ? h(
-                    'button',
-                    { type: 'button', 'data-nmp-setting': 'recommendedRoute', disabled: busy, onClick: useRecommended, style: buttonStyle(busy) },
-                    t('settings.routeRecommended'),
-                  )
-                : null,
-              routeDirty
-                ? h('button', { type: 'button', disabled: busy, onClick: resetRouteForm, style: buttonStyle(busy) }, t('settings.discard'))
-                : null,
-              routeDirty
-                ? h(
-                    'button',
-                    {
-                      type: 'button',
-                      'data-nmp-setting': 'saveRoute',
-                      disabled: busy || routeIncomplete,
-                      onClick: saveRoute,
-                      style: { ...buttonStyle(busy || routeIncomplete), borderColor: NMP_ACCENT, color: NMP_ACCENT },
-                    },
-                    t('settings.save'),
-                  )
-                : null,
-            )
+        // Route test live result banner (zero-token prepareOnly check).
+        routeTestResult !== null
+          ? (() => {
+              const ok = routeTestResult.ok === true && routeTestResult.value?.valid === true
+              const val = routeTestResult.value ?? {}
+              const isFallback = ok && val.source === 'fallback-session'
+              const cwText = typeof val.contextWindow === 'number' && val.contextWindow > 0
+                ? t('settings.routeTestContext').split('{n}').join(val.contextWindow >= 1000 ? `${Math.round(val.contextWindow / 1000)}k` : String(val.contextWindow))
+                : ''
+              const effortsText = Array.isArray(val.supportedEfforts) && val.supportedEfforts.length > 0
+                ? t('settings.routeTestEfforts').split('{list}').join(val.supportedEfforts.join('/'))
+                : ''
+              const text = ok
+                ? `${t(isFallback ? 'settings.routeTestFallback' : 'settings.routeTestOk')}${val.provider} / ${val.model}${val.effort ? `${t('settings.routeEffortInline')}${val.effort}` : ''}${cwText}${effortsText}`
+                : `${t('settings.routeTestFail')}${nmpCodeLabel(t, 'reason', routeTestResult.error || val.reason || 'route-unavailable')}`
+              return h(
+                'div',
+                {
+                  'data-nmp-setting': 'routeTestResult',
+                  role: 'status',
+                  style: {
+                    fontSize: '12px',
+                    lineHeight: '18px',
+                    padding: '6px 10px',
+                    borderRadius: '6px',
+                    border: `1px solid ${ok ? (isFallback ? NMP_WARNING : NMP_ACCENT) : NMP_DANGER}`,
+                    color: ok ? (isFallback ? NMP_WARNING : 'var(--dsw-alias-label-secondary)') : NMP_DANGER,
+                    overflowWrap: 'anywhere',
+                  },
+                },
+                text,
+              )
+            })()
           : null,
+        // Action row: one-click zero-token route verification + recommended/save/discard controls.
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap' } },
+          routeIncomplete
+            ? h('span', { style: { ...NMP_HINT_STYLE, color: NMP_DANGER, marginRight: 'auto' } }, t('settings.routeIncomplete'))
+            : routeDirty
+              ? h('span', { 'data-nmp-setting': 'routeDirty', style: { ...NMP_HINT_STYLE, marginRight: 'auto' } }, t('settings.unsaved'))
+              : null,
+          configState.capabilities?.routeTest === true && typeof runtime.testRoute === 'function'
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  'data-nmp-setting': 'testRoute',
+                  disabled: busy || testingRoute || routeIncomplete,
+                  onClick: runRouteTest,
+                  style: buttonStyle(busy || testingRoute || routeIncomplete),
+                },
+                t(testingRoute ? 'settings.routeTesting' : 'settings.routeTest'),
+              )
+            : null,
+          // Not while the form has edits of its own: one pending change at a time.
+          !isRecommended && !routeDirty
+            ? h(
+                'button',
+                { type: 'button', 'data-nmp-setting': 'recommendedRoute', disabled: busy, onClick: useRecommended, style: buttonStyle(busy) },
+                t('settings.routeRecommended'),
+              )
+            : null,
+          routeDirty
+            ? h('button', { type: 'button', disabled: busy, onClick: resetRouteForm, style: buttonStyle(busy) }, t('settings.discard'))
+            : null,
+          routeDirty
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  'data-nmp-setting': 'saveRoute',
+                  disabled: busy || routeIncomplete,
+                  onClick: saveRoute,
+                  style: { ...buttonStyle(busy || routeIncomplete), borderColor: NMP_ACCENT, color: NMP_ACCENT },
+                },
+                t('settings.save'),
+              )
+            : null,
+        ),
       ),
     )
 
@@ -1447,6 +1514,10 @@ export function createSettingsComponent(react, runtime, t) {
       const barColor = (p) => (p >= 100 ? NMP_DANGER : p >= 80 ? NMP_WARNING : NMP_ACCENT)
       const budgetBar = (p, key) => h('div', {
         key,
+        role: 'progressbar',
+        'aria-valuenow': p,
+        'aria-valuemin': 0,
+        'aria-valuemax': 100,
         style: { flex: 1, height: '4px', borderRadius: '2px', background: 'var(--dsw-alias-border-l2)', overflow: 'hidden' },
       }, h('div', { style: { width: `${p}%`, height: '100%', background: barColor(p), transition: 'width 150ms ease' } }))
       resultRows.push([
@@ -1680,6 +1751,39 @@ export function createSettingsComponent(react, runtime, t) {
               noteColor: reuseMainPrefix && redact ? NMP_WARNING : NMP_DANGER,
             },
           ),
+          reuseMainPrefix && configState.mainPrefixStatus != null
+            ? (() => {
+                const mp = configState.mainPrefixStatus
+                const chip = (ok, labelKey) => h(
+                  'span',
+                  {
+                    key: labelKey,
+                    style: {
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      padding: '2px 8px',
+                      borderRadius: '10px',
+                      fontSize: '11px',
+                      lineHeight: '16px',
+                      border: `1px solid ${ok ? NMP_ACCENT : NMP_WARNING}`,
+                      color: ok ? 'var(--dsw-alias-label-secondary)' : NMP_WARNING,
+                    },
+                  },
+                  `${ok ? '✓' : '✗'} ${t(labelKey)}`,
+                )
+                return h(
+                  'div',
+                  {
+                    'data-nmp-setting': 'mainPrefixChecklist',
+                    style: { display: 'flex', flexWrap: 'wrap', gap: '6px', paddingTop: '2px' },
+                  },
+                  chip(mp.redactOff === true, 'settings.mainPrefixCheckRedact'),
+                  chip(mp.hostSupported === true, 'settings.mainPrefixCheckHost'),
+                  chip(mp.sessionLogExcluded === true, 'settings.mainPrefixCheckLog'),
+                )
+              })()
+            : null,
           confirmMainPrefix && !reuseMainPrefix
             ? h(
                 'div',

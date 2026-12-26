@@ -29,6 +29,7 @@ import {
   SEND_CLAIM_TIMEOUT_MS,
   OPERATION_SESSION_PAUSE,
   OPERATION_SESSION_STATE,
+  OPERATION_ROUTE_TEST,
   OPERATION_STATUS,
   OPERATION_UPDATE_APPLY,
   OPERATION_LEDGER_RECOVER,
@@ -162,6 +163,7 @@ const INITIAL_CONFIG_STATE = {
   provider: '',
   hostError: '',
   route: null,
+  mainPrefixStatus: null,
   budget: null,
   promptVersion: '',
   mode: '',
@@ -238,6 +240,9 @@ export function createClientRuntime(options) {
   const runningSessions = new Map()
   /** Deduped cacheOnly Host peek keys per turn anchor so switch-back hydrates finished background/peer offers once. */
   const cachePeekedAnchors = new Set()
+  /** Anchors where the user switched away while a Host prediction was already in-flight (2 min TTL). */
+  const backgroundRequestedAnchors = new Map()
+  let peekAbort = null
   /** @type {Set<string>} turn keys auto-served this session */
   const servedAuto = new Set()
   /** @type {Map<string, number>} turn key -> manual predictions asked on it (first + "another one") */
@@ -578,6 +583,10 @@ export function createClientRuntime(options) {
 
   /** Cancel the current in-flight request, if any, and release its waiter slot. */
   function abortInflight() {
+    if (peekAbort !== null) {
+      peekAbort.abort()
+      peekAbort = null
+    }
     if (activeRequest === null) return
     sequence += 1
     const { id, abort } = activeRequest
@@ -769,6 +778,7 @@ export function createClientRuntime(options) {
         provider: typeof value.provider === 'string' ? value.provider : '',
         hostError: '',
         route: value.route ?? null,
+        mainPrefixStatus: value.mainPrefixStatus ?? null,
         budget: value.budget ?? null,
         promptVersion: typeof value.promptVersion === 'string' ? value.promptVersion : '',
         mode: typeof value.mode === 'string' ? value.mode : '',
@@ -795,6 +805,24 @@ export function createClientRuntime(options) {
       // A lost response may follow a successful write; refresh the authoritative state.
       void loadStatus(RPC_TIMEOUT_STATUS_MS, true)
       return { ok: false, error: 'ledger-recovery-failed' }
+    }
+  }
+
+  /** Zero-token live verification of a (possibly unsaved) model route via Host prepareOnly. */
+  async function testRoute(draft) {
+    try {
+      const payload = { ...(draft && typeof draft === 'object' ? draft : {}) }
+      if (latestEnv !== null && typeof latestEnv.sessionId === 'string' && latestEnv.sessionId !== '' && !payload.sessionId) {
+        payload.sessionId = latestEnv.sessionId
+      }
+      const body = await rpc(OPERATION_ROUTE_TEST, payload, undefined, RPC_TIMEOUT_STATUS_MS)
+      if (!body || body.ok !== true) {
+        const code = body?.error?.code || body?.error?.message || 'route-unavailable'
+        return { ok: false, error: code }
+      }
+      return { ok: true, value: body.value ?? { valid: false, reason: 'route-unavailable' } }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
   }
 
@@ -1361,7 +1389,7 @@ export function createClientRuntime(options) {
     showOffer(current, { ...fallback.record, offerDraftRev: current.draftRev })
   }
 
-  /** Zero-cost Host cache peek on session switch-back: hydrates background/peer offers with zero LLM call. */
+  /** Zero-cost Host cache peek on session switch-back: hydrates background/peer offers (or joins an in-flight background call) with zero extra LLM call. */
   async function peekHostCache(env) {
     if (disposed || env === null || !env.sessionId || !env.turnId || !(env.completedEventSeq > 0)) return
     const key = anchorIdentityKey(env)
@@ -1370,7 +1398,19 @@ export function createClientRuntime(options) {
     if (!check.ok) return
     const sessionVersion = coordinating() ? sessionStore.getSnapshot() : undefined
     const requestedRevision = configStore.getSnapshot().revision
+    const bgAt = backgroundRequestedAnchors.get(key)
+    const awaitingBackground = bgAt !== undefined && now() - bgAt <= 120000
+    if (bgAt !== undefined && !awaitingBackground) backgroundRequestedAnchors.delete(key)
+    const peekTimeoutMs = awaitingBackground
+      ? Math.min(15000, Math.max(2500, Number(configStore.getSnapshot().config.timeoutMs) || 8000))
+      : 1500
     addBounded(cachePeekedAnchors, key)
+    if (peekAbort !== null) {
+      peekAbort.abort()
+      peekAbort = null
+    }
+    const abort = new AbortController()
+    peekAbort = abort
     try {
       const id = makeRequestId()
       const anchor = anchorFor(env)
@@ -1386,8 +1426,10 @@ export function createClientRuntime(options) {
         } }),
         trigger: 'auto',
         cacheOnly: true,
-      }, undefined, 1500)
-      if (disposed || body?.result?.kind !== 'offer') return
+      }, abort.signal, peekTimeoutMs)
+      if (peekAbort === abort) peekAbort = null
+      if (disposed || abort.signal.aborted || body?.result?.kind !== 'offer') return
+      backgroundRequestedAnchors.delete(key)
       const validation = validateResponseForClient(body, { requestId: id, anchor })
       if (!validation.ok) return
       const current = latestEnv
@@ -1401,6 +1443,7 @@ export function createClientRuntime(options) {
       if (sessionVersion !== undefined && (!sameSessionVersion(body.sessionVersion, sessionVersion) || !currentSessionVersion(body.sessionVersion))) return
       showOffer(current, { ...body.result, sessionVersion: body.sessionVersion })
     } catch {
+      if (peekAbort === abort) peekAbort = null
       /* optional cache peek; ignore errors */
     }
   }
@@ -1465,9 +1508,32 @@ export function createClientRuntime(options) {
       const previousState = assistStore.getSnapshot()
       let remembered = false
       if (previous !== null && previous.sessionId !== env.sessionId) {
-        // B06/B01：离开会话前保存建议与未请求的完成回合，切回时可恢复。
+        // B06/B01：离开会话前保存建议、进行中请求与未请求的完成回合，切回时可无缝恢复。
         if (previousState.status === 'offered') remembered = rememberOffer(previousState, previous)
         if (previousState.status === 'waiting') rememberPending(previousState)
+        if (
+          previousState.status !== 'waiting' &&
+          previousState.status !== 'requesting' &&
+          previousState.status !== 'offered' &&
+          completionArm !== null &&
+          previous.phase === 'plain' &&
+          previous.turnId !== '' &&
+          previous.turnId !== completionArm.turnIdAtArm &&
+          !servedAuto.has(turnKeyOf(previous))
+        ) {
+          rememberPending({ ...previous, turnKey: turnKeyOf(previous) })
+        }
+        if (previousState.status === 'requesting' && previous.turnId !== '' && previous.completedEventSeq > 0) {
+          const prevKey = anchorIdentityKey(previous)
+          if (prevKey !== '') {
+            cachePeekedAnchors.delete(prevKey)
+            backgroundRequestedAnchors.delete(prevKey)
+            backgroundRequestedAnchors.set(prevKey, now())
+            while (backgroundRequestedAnchors.size > SESSION_CACHE_LIMIT) {
+              backgroundRequestedAnchors.delete(backgroundRequestedAnchors.keys().next().value)
+            }
+          }
+        }
       }
       boundSessionId = env.sessionId
       // 记下来等着恢复的建议还没有结束，不上报“已关闭”。
@@ -1687,6 +1753,18 @@ export function createClientRuntime(options) {
     if (state.candidates.length > 1) return true
     if (acceptedTurns.has(state.turnKey)) return false
     return (servedManual.get(state.turnKey) ?? 0) < manualLimit()
+  }
+
+  /** Whether the next "another one" press steps locally in the ring, asks the model, or has nothing left. */
+  function nextAnotherMode() {
+    const state = assistStore.getSnapshot()
+    if (state.status !== 'offered') return 'none'
+    const total = state.candidates.length
+    const used = servedManual.get(state.turnKey) ?? 0
+    const limit = manualLimit()
+    if (state.candidateIndex + 1 < total) return 'local'
+    if (used < limit && !acceptedTurns.has(state.turnKey)) return 'model'
+    return total > 1 ? 'local' : 'none'
   }
 
   /**
@@ -2068,6 +2146,7 @@ export function createClientRuntime(options) {
     updateStore,
     applyLocalUpdate,
     recoverLedger,
+    testRoute,
     clearNotice,
     loadStatus,
     saveConfig,
@@ -2080,6 +2159,7 @@ export function createClientRuntime(options) {
     refreshSessionState,
     toggleSessionPause,
     canOfferAnother,
+    nextAnotherMode,
     canDisplayOffer,
     displayBlocker,
     noteDisplay,

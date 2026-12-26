@@ -22,6 +22,7 @@ export const OPERATION_OUTCOME = 'outcome'
 export const OPERATION_RESULTS = 'results.summary'
 export const OPERATION_SESSION_STATE = 'session.state'
 export const OPERATION_SESSION_PAUSE = 'session.pause'
+export const OPERATION_ROUTE_TEST = 'route.test'
 
 export const TRIGGER_AUTO = 'auto'
 export const TRIGGER_MANUAL = 'manual'
