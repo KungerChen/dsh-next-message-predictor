@@ -56,6 +56,7 @@ import { createDiagnostics } from './diagnostics.js'
 import { createRequestRegistry } from './request-registry.js'
 import { semanticViolation } from './semantic-filter.js'
 import { createSessionState } from './session-state.js'
+import { sanitizeReasonCode } from './usage-accounting.js'
 
 const REQUEST_MEMORY_MS = 30 * 1000
 const MAX_REQUEST_MEMORY = 200
@@ -579,15 +580,40 @@ export function createPredictorService(options) {
       ).catch(() => {})
     }
     if (!neverDispatched) countUsage(outcome.usage)
+    const elapsedMs = Date.now() - started
+    const resolvedCallRoute = outcome.route !== undefined && outcome.route !== null
+      ? { provider: outcome.route.provider, model: outcome.route.model, source: outcome.route.source }
+      : neverDispatched ? undefined : { provider: route.provider, model: route.model, source: route.source }
+    const callId = typeof outcome.callId === 'string' && outcome.callId !== ''
+      ? outcome.callId
+      : !neverDispatched ? `${dispatchKey}#${randomId()}` : ''
+    // Record real-call accounting ONCE immediately after model finish, independent of
+    // staleReason(), waiter exits, or whether a suggestionId is produced (R39, R40).
+    if (!neverDispatched && results !== null && typeof results.recordCall === 'function') {
+      try {
+        void results.recordCall({
+          callId,
+          turnKey: turnKeyFor(request),
+          trigger: request.trigger,
+          route: resolvedCallRoute,
+          plannedRoute: outcome.plannedRoute ?? { provider: route.provider, model: route.model },
+          outcome: outcome.kind,
+          reason: sanitizeReasonCode(outcome.reason ?? (outcome.kind === 'raw' ? '' : outcome.kind)),
+          latencyMs: elapsedMs,
+          usage: outcome.usage ?? null,
+          partialUsage: outcome.partialUsage ?? null,
+        })
+      } catch {
+        /* 统计记录失败不影响主路径 */
+      }
+    }
     reason = invalidated()
     if (reason) return { kind: RESULT_STALE, reason }
-    const elapsedMs = Date.now() - started
     setMeta({
       // A call that ended without naming its route (timeout, error) still went to
       // the resolved one; the results log needs it to count the call's latency.
-      route: outcome.route !== undefined && outcome.route !== null
-        ? { provider: outcome.route.provider, model: outcome.route.model }
-        : neverDispatched ? undefined : { provider: route.provider, model: route.model },
+      callId: callId || undefined,
+      route: resolvedCallRoute,
       usage: outcome.usage ?? null,
       latencyMs: elapsedMs,
     })
@@ -648,11 +674,11 @@ export function createPredictorService(options) {
     }
     if (outcome.kind === 'abstain') {
       diagnostics.count('abstains')
-      diagnostics.record('model-abstain', { reason: outcome.reason, elapsedMs })
+      diagnostics.record('model-abstain', { reason: sanitizeReasonCode(outcome.reason), elapsedMs })
       return { kind: 'abstain', reason: outcome.reason }
     }
     diagnostics.count('unavailable')
-    diagnostics.record('model-unavailable', { reason: outcome.reason, elapsedMs })
+    diagnostics.record('model-unavailable', { reason: sanitizeReasonCode(outcome.reason), elapsedMs })
     return { kind: 'unavailable', reason: outcome.reason }
   }
 
@@ -704,6 +730,7 @@ export function createPredictorService(options) {
         local: isOffer && Array.isArray(result.local) ? result.local : undefined,
         fallback,
         cached: extra?.cached === true,
+        callId: extra?.cached === true ? undefined : meta?.callId,
         route: meta?.route,
         latencyMs: meta?.latencyMs ?? Math.max(0, Date.now() - startedAt),
         usage: meta?.usage ?? undefined,
@@ -903,9 +930,8 @@ export function createPredictorService(options) {
       return await dispatch(operation, body, signal)
     } catch (error) {
       // 任何依赖抛错都回一个可解析的 JSON 错误；不让宿主把它变成“400 + 空响应体”。
-      const message = error instanceof Error ? error.message : String(error)
       diagnostics.count('requestsRejected')
-      diagnostics.record('internal-error', { operation: operation === '' ? 'unknown' : operation, reason: message.slice(0, 120) })
+      diagnostics.record('internal-error', { operation: operation === '' ? 'unknown' : operation, reason: 'internal-error' })
       return operationError(operation === '' ? 'unknown' : operation, 'internal-error', 'the plugin failed to handle this request', 500)
     }
   }
@@ -1087,8 +1113,14 @@ export function createPredictorService(options) {
     }
     if (results !== null) {
       // “已显示”是一个事实，不是最终去向：分开记录（见 results-log.recordOutcome）。
+      const shownDetail = event === 'shown' ? acceptedChoice(body) : null
       const write = event === 'shown' && typeof results.markShown === 'function'
-        ? results.markShown(suggestionId)
+        ? results.markShown(suggestionId, shownDetail === null ? undefined : {
+            index: shownDetail.index,
+            source: shownDetail.source || undefined,
+            originalIndex: Number.isInteger(body.originalIndex) && body.originalIndex >= 0 ? body.originalIndex : shownDetail.index,
+            evidence: 'measured',
+          })
         : results.recordOutcome(suggestionId, event)
       void Promise.resolve(write).catch(() => {})
     }

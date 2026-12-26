@@ -12,7 +12,9 @@
 //
 // 本模块只依赖注入的 getter，便于单测替换。
 
+import { randomUUID } from 'node:crypto'
 import { estimateTokens } from '../shared/prompt.js'
+import { mergeCumulativeUsage, normalizeAdapterUsage } from './usage-accounting.js'
 
 /** 低成本档位偏好（B09f）：优先 off/none/minimal，再退回模型 advertised 首项。 */
 const PREFERRED_EFFORTS = ['off', 'none', 'minimal', 'no-thinking', 'disabled', 'low']
@@ -153,8 +155,12 @@ export function createModelProvider(deps) {
     }
     const preparedConfig = prepared.config !== null && typeof prepared.config === 'object' ? prepared.config : {}
     const effort = preparedConfig.reasoningEffort
+    const callId = `nmp-call-${randomUUID()}`
+    const plannedRoute = { provider: call.route.provider, model: call.route.model, source: call.route.source }
+    const actualRoute = { provider: route.provider, model: route.model, source: route.source }
     onEvent({
       kind: 'llm-dispatch',
+      callId,
       provider: route.provider,
       model: route.model,
       effort: effort ?? 'default',
@@ -165,21 +171,32 @@ export function createModelProvider(deps) {
     let usage
     let finishKind = 'missing'
     let failure
+    let sawToolCall = false
+    const streamPayload = {
+      ...preparedConfig,
+      ...(call.system !== undefined ? { system: call.system } : {}),
+      messages: Array.isArray(call.messages)
+        ? call.messages
+        : [{ role: 'user', content: [{ type: 'text', text: call.input }] }],
+      ...(Array.isArray(call.tools) ? { tools: call.tools } : {}),
+      ...(typeof call.sessionId === 'string' && call.sessionId !== '' ? { sessionId: call.sessionId } : {}),
+      ...(typeof call.purpose === 'string' && call.purpose !== '' ? { purpose: call.purpose } : {}),
+      signal,
+    }
     try {
-      for await (const chunk of prepared.stream({
-        ...preparedConfig,
-        system: call.system,
-        messages: [{ role: 'user', content: [{ type: 'text', text: call.input }] }],
-        signal,
-      })) {
+      for await (const chunk of prepared.stream(streamPayload)) {
         if (chunk === null || typeof chunk !== 'object') continue
-        if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
-        else if (
-          chunk.type === 'usage' && chunk.usage &&
-          ['inputTokens', 'outputTokens', 'reasoningTokens', 'cacheReadTokens', 'cacheWriteTokens']
+        if (chunk.type === 'tool-call' || chunk.type === 'tool-call-delta' || (chunk.type === 'block-start' && chunk.blockType === 'tool-call')) {
+          sawToolCall = true
+        } else if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+        else if (chunk.type === 'usage' && chunk.usage) {
+          const hasPositive = ['inputTokens', 'outputTokens', 'reasoningTokens', 'cacheReadTokens', 'cacheWriteTokens']
             .some((field) => Number.isFinite(chunk.usage[field]) && chunk.usage[field] > 0)
-        ) usage = chunk.usage
-        else if (chunk.type === 'finish') {
+          const hasExplicitCacheZero = chunk.usage.cacheReadTokens === 0 || chunk.usage.cacheWriteTokens === 0
+          if (hasPositive || (usage !== undefined && hasExplicitCacheZero)) {
+            usage = mergeCumulativeUsage(usage, chunk.usage)
+          }
+        } else if (chunk.type === 'finish') {
           finishKind = chunk.reason !== null && typeof chunk.reason === 'object' && typeof chunk.reason.kind === 'string'
             ? chunk.reason.kind
             : 'unknown'
@@ -190,31 +207,60 @@ export function createModelProvider(deps) {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      onEvent({ kind: 'llm-threw', reason: message.slice(0, 200) })
+      onEvent({ kind: 'llm-threw', callId, reason: message.slice(0, 200) })
       // 流中途断开：已经收到的用量（常见的是先报告的输入 token）和已收到的文字交给
       // 预算层，只估算缺的部分。这份用量不完整，所以不放进 usage。
       return {
         kind: 'unavailable',
         reason: `stream-failed:${message.slice(0, 120)}`,
         finishKind: 'threw',
+        dispatched: true,
+        callId,
+        route: actualRoute,
+        plannedRoute,
+        effort,
         ...(usage !== undefined ? { partialUsage: usage } : {}),
         observedOutputTokens: estimateTokens(text),
       }
     }
     const elapsedMs = Date.now() - started
-    onEvent({ kind: 'llm-finish', finish: finishKind, elapsedMs, usage: usage === undefined ? 'unknown' : 'reported' })
+    const normalizedUsage = usage !== undefined ? normalizeAdapterUsage(usage, { mode: call.usageMode }) : undefined
+    onEvent({ kind: 'llm-finish', callId, finish: finishKind, elapsedMs, usage: usage === undefined ? 'unknown' : 'reported' })
+    if (sawToolCall) {
+      return {
+        kind: 'abstain',
+        reason: 'tool-call-in-prediction',
+        dispatched: true,
+        callId,
+        route: actualRoute,
+        plannedRoute,
+        effort,
+        usage,
+        normalizedUsage,
+        finishKind,
+        observedOutputTokens: estimateTokens(text),
+        elapsedMs,
+      }
+    }
     if (finishKind !== 'stop') {
       const reasonCode = failure !== undefined && failure !== null && typeof failure.code === 'string' ? failure.code : ''
       return {
         kind: 'abstain',
         reason: `finish-${finishKind}${reasonCode === '' ? '' : `:${reasonCode}`}`,
+        dispatched: true,
+        callId,
+        route: actualRoute,
+        plannedRoute,
+        effort,
         usage,
+        normalizedUsage,
         finishKind,
         observedOutputTokens: estimateTokens(text),
         detail: failure !== undefined && failure !== null && typeof failure.message === 'string' ? failure.message.slice(0, 160) : undefined,
+        elapsedMs,
       }
     }
-    return { kind: 'raw', text, usage, finishKind, route: { provider: route.provider, model: route.model }, effort, elapsedMs }
+    return { kind: 'raw', text, usage, normalizedUsage, finishKind, dispatched: true, callId, route: actualRoute, plannedRoute, effort, elapsedMs }
   }
 
   return { produce, resolveRoute, previewRoute, pickReasoningEffort }

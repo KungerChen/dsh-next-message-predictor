@@ -26,6 +26,7 @@ import { join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.js'
 
 import { normalizePhraseKey } from '../shared/output-validation.js'
+import { normalizeAdapterUsage, sanitizeReasonCode } from './usage-accounting.js'
 
 const HASH_SALT = 'dsh-next-message-predictor/results/v1'
 const MAX_BYTES = 5 * 1024 * 1024
@@ -159,6 +160,8 @@ function newResultsStore() {
   return {
     /** @type {Map<string, object>} suggestionId -> in-memory pending offer (正文只在内存) */
     pending: new Map(),
+    /** @type {Set<string>} deduplicated real call hashes recorded in this process */
+    recordedCalls: new Set(),
     bytes: -1,
     /** 已写入的行数；汇总缓存用它判断“之后有没有新记录”。 */
     writeCount: 0,
@@ -457,6 +460,55 @@ export function createResultsLog(options) {
   }
 
   /**
+   * Record one real model dispatch (N07, N08, R39, R40).
+   * Keyed by unique non-text `callId` so dual-window waits, cache hits, and 0/1/2
+   * exiting windows each account for exactly one call, while a B05 unshown restart
+   * retry with a new `callId` is counted as a separate call.
+   */
+  function recordCall(input) {
+    if (input === null || typeof input !== 'object') return Promise.resolve()
+    const rawCallId = typeof input.callId === 'string' ? input.callId : ''
+    if (rawCallId === '') return Promise.resolve()
+    const callHash = hashId(rawCallId)
+    if (store.recordedCalls.has(callHash) && input.update !== true) return Promise.resolve()
+    store.recordedCalls.add(callHash)
+    while (store.recordedCalls.size > 2000) {
+      const oldest = store.recordedCalls.values().next().value
+      if (oldest === undefined) break
+      store.recordedCalls.delete(oldest)
+    }
+    const norm = normalizeAdapterUsage(input.usage ?? input.partialUsage, { mode: input.usageMode })
+    const plannedProvider = typeof input.plannedRoute?.provider === 'string' ? input.plannedRoute.provider : ''
+    const plannedModel = typeof input.plannedRoute?.model === 'string' ? input.plannedRoute.model : ''
+    const provider = typeof input.route?.provider === 'string' ? input.route.provider : ''
+    const model = typeof input.route?.model === 'string' ? input.route.model : ''
+    const record = {
+      kind: 'call',
+      c: callHash,
+      k: hashId(input.turnKey ?? ''),
+      trigger: typeof input.trigger === 'string' ? input.trigger : '',
+      outcome: typeof input.outcome === 'string' ? input.outcome : 'unknown',
+      reason: sanitizeReasonCode(input.reason ?? ''),
+      provider,
+      model,
+      ...(plannedProvider !== '' && (plannedProvider !== provider || plannedModel !== model)
+        ? { pp: plannedProvider, pm: plannedModel, fbRoute: true }
+        : {}),
+      latencyMs: Number.isFinite(input.latencyMs) ? Math.max(0, Math.round(input.latencyMs)) : null,
+      in: norm.totalInputTokens,
+      inUncached: norm.nonCachedInputTokens,
+      cr: norm.cacheReadTokens,
+      cw: norm.cacheWriteTokens,
+      out: norm.outputTokens,
+      reasoning: norm.reasoningTokens,
+      unknownUsage: !norm.available || input.usage == null,
+      usageMode: norm.mode,
+      ...(input.partialUsage != null && input.usage == null ? { partial: true } : {}),
+    }
+    return append(record)
+  }
+
+  /**
    * 记录一次请求的最终结果（由 Host 在返回响应前调用）。
    * @param {object} input
    * @param {string} input.requestId
@@ -471,6 +523,7 @@ export function createResultsLog(options) {
    * @param {{text: string, source: string}[]} [input.local] - 本机短语，只进内存；落盘的只有条数。
    * @param {boolean} [input.fallback] - 只含本机短语的 offer（模型没有给出建议）。
    * @param {boolean} [input.cached] - 结果来自缓存，这次请求没有经过生产任务。
+   * @param {string} [input.callId] - 关联的唯一真实模型调用标识（如有）。
    * @param {object} [input.route]
    * @param {number} [input.latencyMs]
    * @param {object} [input.usage]
@@ -483,6 +536,7 @@ export function createResultsLog(options) {
     const isOffer = input.outcome === 'offer'
     const ring = isOffer ? ringOf(input) : []
     const modelCount = ring.filter((entry) => entry.source === 'model').length
+    const hasCallId = typeof input.callId === 'string' && input.callId !== ''
     const record = {
       kind: 'request',
       r: hashId(input.requestId ?? ''),
@@ -490,7 +544,7 @@ export function createResultsLog(options) {
       k: hashId(input.turnKey ?? ''),
       trigger: typeof input.trigger === 'string' ? input.trigger : '',
       outcome: typeof input.outcome === 'string' ? input.outcome : 'unknown',
-      reason: typeof input.reason === 'string' ? input.reason.slice(0, 80) : '',
+      reason: sanitizeReasonCode(input.reason ?? ''),
       provider: typeof input.route?.provider === 'string' ? input.route.provider : '',
       model: typeof input.route?.model === 'string' ? input.route.model : '',
       latencyMs: Number.isFinite(input.latencyMs) ? Math.max(0, Math.round(input.latencyMs)) : null,
@@ -500,6 +554,7 @@ export function createResultsLog(options) {
       len: Number.isFinite(input.suggestionGraphemes) ? Math.max(0, Math.round(input.suggestionGraphemes)) : null,
       shown: false,
     }
+    if (hasCallId) record.c = hashId(input.callId)
     if (isOffer) {
       // How the ring is made up, as counts only: model candidates, habit phrases, pinned phrases.
       record.nm = modelCount
@@ -519,8 +574,14 @@ export function createResultsLog(options) {
         hash: hashId(suggestionId),
         ring,
         sessionId: typeof input.sessionId === 'string' ? input.sessionId : '',
+        turnKey: typeof input.turnKey === 'string' ? input.turnKey : '',
         at: now(),
         shown: false,
+        measuredShown: false,
+        inferredShown: false,
+        shownIndices: new Set(),
+        firstShownCandidate: null,
+        modelFirstShown: false,
         disposition: null,
         accepted: null,
         matched: false,
@@ -531,50 +592,85 @@ export function createResultsLog(options) {
     return appendPromise
   }
 
-  /** 客户端确认建议真正显示在输入框上。 */
-  function markShown(suggestionId) {
+  /** 客户端确认建议真正显示在输入框上（支持候选级序号、来源与证据强度）。 */
+  function markShown(suggestionId, detail) {
     if (typeof suggestionId !== 'string' || suggestionId === '') return Promise.resolve()
     const entry = pending.get(suggestionId)
-    if (entry !== undefined && entry.shown) return Promise.resolve()
-    if (entry !== undefined) entry.shown = true
-    return append({ kind: 'level', g: entry?.hash ?? hashId(suggestionId), event: 'shown' })
+    const evidence = detail?.evidence === 'inferred' ? 'inferred' : 'measured'
+    const hasIndex = Number.isInteger(detail?.index) && detail.index >= 0
+    const index = hasIndex ? detail.index : undefined
+    const fromRing = hasIndex ? entry?.ring?.[index]?.source : undefined
+    const source = SOURCES.includes(fromRing)
+      ? fromRing
+      : SOURCES.includes(detail?.source) ? detail.source : undefined
+    const originalIndex = Number.isInteger(detail?.originalIndex) && detail.originalIndex >= 0 ? detail.originalIndex : index
+
+    if (entry !== undefined) {
+      if (evidence === 'inferred') {
+        if (entry.shown) return Promise.resolve()
+        entry.shown = true
+        entry.inferredShown = true
+      } else {
+        // Deduplicate identical measured candidate index; allow reporting a later newly revealed candidate (e.g. switched from pinned to model).
+        const idxKey = index !== undefined ? `idx:${index}` : 'group'
+        if (entry.shownIndices?.has(idxKey)) return Promise.resolve()
+        entry.shownIndices?.add(idxKey)
+        entry.shown = true
+        entry.measuredShown = true
+        if (entry.firstShownCandidate === null && index !== undefined) {
+          entry.firstShownCandidate = { index, originalIndex, source: source ?? 'unknown' }
+        }
+        if (source === 'model' && (originalIndex === 0 || index === 0)) {
+          entry.modelFirstShown = true
+        }
+      }
+    }
+    const line = {
+      kind: 'level',
+      g: entry?.hash ?? hashId(suggestionId),
+      event: 'shown',
+      ev: evidence,
+      ...(index !== undefined ? { index } : {}),
+      ...(originalIndex !== undefined && originalIndex !== index ? { origIndex: originalIndex } : {}),
+      ...(source !== undefined ? { source } : {}),
+    }
+    return append(line)
   }
 
   /**
    * 客户端回报最终去向：accepted|dismissed|overwritten|expired|closed。
-   *
-   * “shown” 不是去向而是“建议真正显示过”这一事实：交给 markShown。否则它会占掉
-   * 这条建议唯一的去向位置，之后的 accepted/dismissed 在汇总里全部被忽略
-   * （采纳数恒为 0），用户下一条消息的匹配分数也永远不会写入。
-   *
-   * 采纳时记下采纳的是环里的哪一条（index）以及它的来源（model / habit / pinned）。
-   * 来源以本机记下的环为准；记录已经不在内存里时（超过 2 小时）才用页面报的来源。
-   * 内存里没有这条建议时照样写一行：哈希可以重新算出，汇总只认每条建议的第一个去向。
    * @param {{index: number, source?: string} | null} [choice]
    */
   function recordOutcome(suggestionId, event, reason, choice) {
     if (typeof suggestionId !== 'string' || suggestionId === '') return Promise.resolve()
-    if (event === 'shown') return markShown(suggestionId)
+    if (event === 'shown') return markShown(suggestionId, choice)
     const entry = pending.get(suggestionId)
     if (entry !== undefined && entry.disposition === event) return Promise.resolve()
     const line = {
       kind: 'outcome',
       g: entry?.hash ?? hashId(suggestionId),
       event: typeof event === 'string' ? event.slice(0, 24) : 'unknown',
-      reason: typeof reason === 'string' ? reason.slice(0, 60) : '',
+      reason: sanitizeReasonCode(reason ?? ''),
     }
     if (event === 'accepted') {
-      const index = Number.isInteger(choice?.index) && choice.index >= 0 ? choice.index : 0
+      const choiceProvided = choice !== null && choice !== undefined && Number.isInteger(choice.index) && choice.index >= 0
+      const index = choiceProvided ? choice.index : 0
       const fromRing = entry?.ring?.[index]?.source
       const source = SOURCES.includes(fromRing) ? fromRing : SOURCES.includes(choice?.source) ? choice.source : entry === undefined ? 'model' : entry.ring[0]?.source ?? 'model'
       line.source = source
       line.index = index
-      if (entry !== undefined) entry.accepted = { index, source }
+      if (!choiceProvided) line.choiceUnknown = true
+      if (entry !== undefined) entry.accepted = { index, source, choiceUnknown: !choiceProvided }
     }
     if (entry !== undefined) {
-      // 采纳和按 Esc 隐藏都只能发生在显示出来的建议上；“已显示”的回报丢了也补记。
-      if ((event === 'accepted' || event === 'dismissed') && !entry.shown) void markShown(suggestionId)
-      entry.disposition = event
+      // 采纳和按 Esc 隐藏若缺少前置 shown，只补记为“推定显示”，绝不伪造实测首显时点。
+      if ((event === 'accepted' || event === 'dismissed') && !entry.shown) {
+        void markShown(suggestionId, { evidence: 'inferred' })
+      }
+      // 临时被输入覆盖（overwritten）后恢复并有效采纳（accepted），允许 accepted 覆盖 overwritten。
+      if (entry.disposition === null || (entry.disposition === 'overwritten' && (event === 'accepted' || event === 'dismissed'))) {
+        entry.disposition = event
+      }
     }
     return append(line)
   }
@@ -730,17 +826,44 @@ export function createResultsLog(options) {
     }
     /** @type {Map<string, object>} */
     const offers = new Map()
+    /** @type {Map<string, object>} callHash -> deduplicated real call record */
+    const calls = new Map()
     const outcomes = { shown: 0, accepted: 0, dismissed: 0, overwritten: 0, expired: 0, closed: 0 }
     const acceptedBySource = { model: 0, habit: 0, pinned: 0 }
     const abstainReasons = new Map()
     const latencies = []
     const dayTokens = new Map()
     let shownWithModel = 0
-    const markOfferShown = (entry) => {
-      if (entry === undefined || entry.shown) return
-      entry.shown = true
-      outcomes.shown += 1
-      if (entry.modelCount > 0) shownWithModel += 1
+    let shownMeasured = 0
+    let shownInferred = 0
+    let selectionUnknown = 0
+    const markOfferShown = (entry, evidence = 'measured', line = null) => {
+      if (entry === undefined) return
+      if (!entry.shown) {
+        entry.shown = true
+        outcomes.shown += 1
+        if (entry.modelCount > 0) shownWithModel += 1
+        if (evidence === 'inferred') {
+          entry.shownEvidence = 'inferred'
+          shownInferred += 1
+        } else {
+          entry.shownEvidence = 'measured'
+          shownMeasured += 1
+        }
+      } else if (entry.shownEvidence === 'inferred' && evidence === 'measured') {
+        entry.shownEvidence = 'measured'
+        shownInferred = Math.max(0, shownInferred - 1)
+        shownMeasured += 1
+      }
+      if (evidence === 'measured' && line !== null && Number.isInteger(line.index)) {
+        if (entry.firstShownIndex === null) {
+          entry.firstShownIndex = line.index
+          entry.firstShownSource = typeof line.source === 'string' ? line.source : null
+        }
+        if (line.source === 'model' && (line.origIndex === 0 || (line.origIndex === undefined && line.index === 0))) {
+          entry.modelFirstShown = true
+        }
+      }
     }
     let requests = 0
     let offerRequests = 0
@@ -754,7 +877,30 @@ export function createResultsLog(options) {
       if (index > 0 && index % SUMMARY_YIELD_EVERY === 0) await new Promise((resolve) => setImmediate(resolve))
       const line = lines[index]
       if (line === null || typeof line !== 'object' || typeof line.t !== 'number' || line.t < windowStart) continue
-      if (line.kind === 'request') {
+      if (line.kind === 'call' && typeof line.c === 'string') {
+        const existing = calls.get(line.c)
+        if (existing === undefined) {
+          calls.set(line.c, {
+            t: line.t,
+            provider: typeof line.provider === 'string' ? line.provider : '',
+            model: typeof line.model === 'string' ? line.model : '',
+            in: Number.isFinite(line.in) ? line.in : null,
+            inUncached: Number.isFinite(line.inUncached) ? line.inUncached : null,
+            cr: Number.isFinite(line.cr) ? line.cr : null,
+            cw: Number.isFinite(line.cw) ? line.cw : null,
+            out: Number.isFinite(line.out) ? line.out : null,
+            reasoning: Number.isFinite(line.reasoning) ? line.reasoning : null,
+            unknownUsage: line.unknownUsage === true,
+            latencyMs: Number.isFinite(line.latencyMs) ? line.latencyMs : null,
+          })
+        } else {
+          // Idempotent merge for late partial/complete updates on the same callId: fill only missing fields.
+          for (const field of ['in', 'inUncached', 'cr', 'cw', 'out', 'reasoning']) {
+            if (existing[field] === null && Number.isFinite(line[field])) existing[field] = line[field]
+          }
+          if (existing.unknownUsage && line.unknownUsage === false) existing.unknownUsage = false
+        }
+      } else if (line.kind === 'request') {
         requests += 1
         // 延迟只统计真正调用了模型的请求：早退、禁用、缓存命中、上下文读取失败
         // 没有路由（provider 为空）；0.4.x 及更早把“常说的话”记成 provider 'habit'，
@@ -769,9 +915,12 @@ export function createResultsLog(options) {
         const day = dayKey(line.t, getTimeZone())
         const dayEntry = dayTokens.get(day) ?? { requests: 0, input: 0, output: 0, reasoning: 0 }
         dayEntry.requests += 1
-        dayEntry.input += Number(line.in) || 0
-        dayEntry.output += Number(line.out) || 0
-        dayEntry.reasoning += Number(line.reasoning) || 0
+        // Only sum tokens from legacy request lines that have no linked unique `call` record (`line.c`).
+        if (typeof line.c !== 'string' || line.c === '') {
+          dayEntry.input += Number(line.in) || 0
+          dayEntry.output += Number(line.out) || 0
+          dayEntry.reasoning += Number(line.reasoning) || 0
+        }
         dayTokens.set(day, dayEntry)
         if (line.outcome === 'offer') {
           if (outsideOffers.has(line.g)) continue
@@ -783,6 +932,10 @@ export function createResultsLog(options) {
             const legacyHabit = provider === 'habit'
             offers.set(line.g, {
               shown: false,
+              shownEvidence: null,
+              firstShownIndex: null,
+              firstShownSource: null,
+              modelFirstShown: false,
               disposition: null,
               acceptedSource: null,
               // Older lines carry no counts: a habit offer of 0.4.x had no model candidate.
@@ -803,19 +956,26 @@ export function createResultsLog(options) {
         else if (line.outcome === 'cancelled') cancelled += 1
       } else if ((line.kind === 'level' || line.kind === 'outcome') && line.event === 'shown' && typeof line.g === 'string') {
         // 0.2.x 把 “shown” 写成了 outcome 行；两种写法都按“已显示”统计，旧记录因此也能正确汇总。
-        markOfferShown(offers.get(line.g))
+        markOfferShown(offers.get(line.g), line.ev === 'inferred' ? 'inferred' : 'measured', line)
       } else if (line.kind === 'outcome' && typeof line.g === 'string' && typeof line.event === 'string') {
         const entry = offers.get(line.g)
-        if (entry !== undefined && entry.disposition === null) {
-          entry.disposition = line.event
-          if (line.event in outcomes) outcomes[line.event] += 1
-          if (line.event === 'accepted') {
-            const source = SOURCES.includes(line.source) ? line.source : entry.defaultSource
-            entry.acceptedSource = source
-            acceptedBySource[source] += 1
+        if (entry !== undefined) {
+          const canSupersede = entry.disposition === null || (entry.disposition === 'overwritten' && (line.event === 'accepted' || line.event === 'dismissed'))
+          if (canSupersede) {
+            if (entry.disposition === 'overwritten') outcomes.overwritten = Math.max(0, outcomes.overwritten - 1)
+            entry.disposition = line.event
+            if (line.event in outcomes) outcomes[line.event] += 1
+            if (line.event === 'accepted') {
+              if (line.choiceUnknown === true) {
+                selectionUnknown += 1
+              }
+              const source = SOURCES.includes(line.source) ? line.source : entry.defaultSource
+              entry.acceptedSource = source
+              acceptedBySource[source] += 1
+            }
+            // 采纳/隐藏若无前置 shown，只按推定显示补记，不冒充实测首显。
+            if (line.event === 'accepted' || line.event === 'dismissed') markOfferShown(entry, 'inferred')
           }
-          // 采纳/隐藏意味着建议显示过，采纳率的分母不能比分子小。
-          if (line.event === 'accepted' || line.event === 'dismissed') markOfferShown(entry)
         }
       } else if (line.kind === 'match' && typeof line.g === 'string') {
         const entry = offers.get(line.g)
@@ -826,6 +986,34 @@ export function createResultsLog(options) {
           entry.edit = Number.isFinite(line.edit) ? line.edit : null
         }
       }
+    }
+    // Add deduplicated real-call token usage into dayTokens & callUsage (R39, R40).
+    const callUsage = {
+      calls: calls.size,
+      input: 0,
+      nonCachedInput: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+      reasoning: 0,
+      unknownCalls: 0,
+      cacheFieldKnownCalls: 0,
+    }
+    for (const call of calls.values()) {
+      const day = dayKey(call.t, getTimeZone())
+      const dayEntry = dayTokens.get(day) ?? { requests: 0, input: 0, output: 0, reasoning: 0 }
+      dayEntry.input += call.in ?? 0
+      dayEntry.output += call.out ?? 0
+      dayEntry.reasoning += call.reasoning ?? 0
+      dayTokens.set(day, dayEntry)
+      callUsage.input += call.in ?? 0
+      callUsage.nonCachedInput += call.inUncached ?? (call.in ?? 0)
+      callUsage.cacheRead += call.cr ?? 0
+      callUsage.cacheWrite += call.cw ?? 0
+      callUsage.output += call.out ?? 0
+      callUsage.reasoning += call.reasoning ?? 0
+      if (call.unknownUsage) callUsage.unknownCalls += 1
+      if (call.cr !== null || call.cw !== null) callUsage.cacheFieldKnownCalls += 1
     }
     // D02=A：已确认在窗口外生成的建议正常排除；无法找到生成记录的事件仍标为不完整。
     const orphanHashes = new Set()
@@ -871,6 +1059,12 @@ export function createResultsLog(options) {
       cancelled,
       shown: outcomes.shown,
       shownWithModel,
+      shownMeasured,
+      shownInferred,
+      modelFirstShownCount: [...offers.values()].filter((entry) => entry.modelFirstShown === true).length,
+      selectionUnknown,
+      callCount: calls.size,
+      callUsage,
       accepted: outcomes.accepted,
       acceptedBySource,
       dismissed: outcomes.dismissed,
@@ -898,6 +1092,7 @@ export function createResultsLog(options) {
   armIdlePrune()
 
   return {
+    recordCall,
     recordRequest,
     markShown,
     recordOutcome,

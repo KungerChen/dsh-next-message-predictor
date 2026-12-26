@@ -267,6 +267,52 @@ export function createClientRuntime(options) {
   const offersBySession = new Map()
   /** 输入后清空草稿恢复：turnKey -> {record, at} */
   const suspendedOffers = new Map()
+  /** Stage 1 (N07, N21): bounded foreground opportunity ledger (no text, monotonic timestamps). */
+  const opportunities = new Map()
+  const OPPORTUNITY_LIMIT = 200
+  /** Flag set briefly while markAccepted executes so programmatic insertion is never counted as self-input. */
+  let programmaticInsertTurnKey = ''
+
+  function registerOpportunity(env, triggerPath) {
+    if (env === null || env === undefined || !env.sessionId || !env.turnId) return null
+    const tkey = turnKeyOf(env)
+    const existing = opportunities.get(tkey)
+    if (existing !== undefined) return existing
+    const ts = now()
+    const record = {
+      opportunityId: `opp-${ts.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      turnKey: tkey,
+      triggerPath,
+      completedAt: completionArm?.idleAt ?? ts,
+      eligibleAt: ts,
+      dispatchedAt: null,
+      firstShownAt: null,
+      firstShownEvidence: 'none',
+      firstShownIndex: null,
+      firstShownSource: null,
+      modelFirstShownAt: null,
+      firstSelfInputAt: null,
+      directAcceptAt: null,
+      selectedIndex: null,
+      selectedSource: null,
+      outcome: 'pending',
+    }
+    opportunities.set(tkey, record)
+    while (opportunities.size > OPPORTUNITY_LIMIT) {
+      const oldest = opportunities.keys().next().value
+      if (oldest === undefined) break
+      opportunities.delete(oldest)
+    }
+    return record
+  }
+
+  function noteSelfInput(tkey) {
+    if (tkey === '' || tkey === programmaticInsertTurnKey) return
+    const opp = opportunities.get(tkey)
+    if (opp === undefined || opp.firstSelfInputAt !== null) return
+    opp.firstSelfInputAt = now()
+    if (opp.firstShownAt === null && opp.outcome === 'pending') opp.outcome = 'missed-self-input'
+  }
 
   function addBounded(set, value) {
     set.add(value)
@@ -368,11 +414,47 @@ export function createClientRuntime(options) {
     }).catch(() => {})
   }
 
-  /** The ghost actually became visible: report "shown" exactly once. */
+  /** The ghost actually became visible: report "shown" with candidate index & source (N07, R29, R43). */
   function noteShown() {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered' || state.suggestionId === '') return
-    noteOutcome('shown')
+    const index = Number.isInteger(state.candidateIndex) ? state.candidateIndex : 0
+    const source = state.sources[index] ?? SOURCE_MODEL
+    const opp = opportunities.get(state.turnKey)
+    const ts = now()
+    if (opp !== undefined) {
+      if (opp.firstShownAt === null) {
+        opp.firstShownAt = ts
+        opp.firstShownEvidence = 'measured'
+        opp.firstShownIndex = index
+        opp.firstShownSource = source
+      }
+      if (source === SOURCE_MODEL && index === 0 && opp.modelFirstShownAt === null) {
+        opp.modelFirstShownAt = ts
+      }
+    }
+    const shownKey = `shown:${index}`
+    const seen = reportedOutcomes.get(state.suggestionId)
+    if (seen !== undefined && seen.has(shownKey)) return
+    const set = seen ?? new Set()
+    set.add('shown')
+    set.add(shownKey)
+    reportedOutcomes.set(state.suggestionId, set)
+    while (reportedOutcomes.size > CLIENT_SET_LIMIT) {
+      const oldest = reportedOutcomes.keys().next().value
+      if (oldest === undefined) break
+      reportedOutcomes.delete(oldest)
+    }
+    void rpc(OPERATION_OUTCOME, {
+      schemaVersion: SCHEMA_VERSION,
+      operation: OPERATION_OUTCOME,
+      suggestionId: state.suggestionId,
+      sessionId: state.sessionId,
+      event: 'shown',
+      index,
+      originalIndex: index,
+      source,
+    }).catch(() => {})
   }
 
   /** O01: read the Host's 7-day result summary for the settings page. */
@@ -932,8 +1014,9 @@ export function createClientRuntime(options) {
     return true
   }
 
-  function scheduleAuto(env, tkey) {
+  function scheduleAuto(env, tkey, triggerPath = 'immediate-foreground') {
     clearTimer()
+    registerOpportunity(env, triggerPath)
     setAssist({
       ...INITIAL_ASSIST,
       status: 'waiting',
@@ -987,6 +1070,8 @@ export function createClientRuntime(options) {
       while (servedManual.size > CLIENT_SET_LIMIT) servedManual.delete(servedManual.keys().next().value)
     }
     const id = makeRequestId()
+    const opp = opportunities.get(tkey)
+    if (opp !== undefined && opp.dispatchedAt === null) opp.dispatchedAt = now()
     const abort = new AbortController()
     activeRequest = { id, abort }
     const requestedRevision = configStore.getSnapshot().revision
@@ -1248,6 +1333,7 @@ export function createClientRuntime(options) {
     // turn. A terminal state for the same turn is never overwritten by this
     // branch (accepting inserts text, which necessarily makes the draft non-empty).
     if (!semanticEmpty(env) || env.composing) {
+      if (!terminalSameTurn) noteSelfInput(tkey)
       // B06：用户开始输入时保留这条建议，草稿清空后可以恢复（不重新请求）。
       const active = assistStore.getSnapshot()
       if (active.status === 'offered' && active.suggestionId !== '') {
@@ -1318,7 +1404,7 @@ export function createClientRuntime(options) {
         pendingBySession.delete(env.sessionId)
       } else if ((state.status === 'idle' || state.status === 'closed') && !servedAuto.has(pending.turnKey) && eligibility(env).ok) {
         pendingBySession.delete(env.sessionId)
-        scheduleAuto(env, pending.turnKey)
+        scheduleAuto(env, pending.turnKey, 'resume-foreground')
         return
       }
     }
@@ -1498,6 +1584,16 @@ export function createClientRuntime(options) {
 
   /** Finalize a successful native insertion. */
   function markAccepted(offer) {
+    programmaticInsertTurnKey = offer.turnKey
+    const opp = opportunities.get(offer.turnKey)
+    if (opp !== undefined) {
+      opp.selectedIndex = Number.isInteger(offer.index) ? offer.index : null
+      opp.selectedSource = typeof offer.source === 'string' ? offer.source : null
+      if (opp.firstSelfInputAt === null && opp.directAcceptAt === null) {
+        opp.directAcceptAt = now()
+      }
+      opp.outcome = 'accepted'
+    }
     addBounded(acceptedTurns, offer.turnKey)
     clearTimer()
     setAssist({
@@ -1717,6 +1813,7 @@ export function createClientRuntime(options) {
     dispose,
     getViewId: () => viewId,
     getLatestEnv: () => latestEnv,
+    getOpportunities: () => [...opportunities.values()],
   }
 }
 
