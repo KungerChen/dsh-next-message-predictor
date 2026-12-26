@@ -105,7 +105,6 @@ export function createRequestRegistry(options = {}) {
         Promise.allSettled(pending),
         new Promise((resolve) => {
           timer = setTimeout(resolve, timeoutMs)
-          timer?.unref?.()
         }),
       ])
     } finally {

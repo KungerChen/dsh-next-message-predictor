@@ -11,6 +11,7 @@ const arg = (key) => { const i = args.indexOf(key); return i < 0 ? '' : args[i +
 const cdp = arg('--cdp')
 const out = arg('--out')
 const mockLog = arg('--mock-log')
+const mockUrl = arg('--mock-url') || 'http://127.0.0.1:3091'
 if (!cdp || !out || !mockLog || !args.includes('--isolated-desktop')) throw new Error('Specify --cdp, --out, --mock-log and --isolated-desktop only for a disposable Desktop instance')
 const url = new URL(cdp)
 if (url.hostname !== '127.0.0.1' || url.protocol !== 'http:') throw new Error('CDP must be loopback HTTP')
@@ -34,9 +35,8 @@ try {
       return r.json()
     }, patch)
     check('configuration saved', response.ok === true)
-    await page.waitForTimeout(1000)
+    await page.waitForFunction(() => Boolean(window.__nextMessagePredictor?.reloadConfig), undefined, { timeout: 15000 })
     await page.evaluate(() => window.__nextMessagePredictor.reloadConfig())
-    await page.waitForTimeout(500)
     await page.waitForFunction(() => {
       const state = window.__nextMessagePredictor.state()
       return state.config.ready && (!state.env?.sessionId || (state.session?.available && !state.session?.pending))
@@ -47,6 +47,7 @@ try {
     users: document.querySelectorAll('[data-chat-flow-kind="user"]').length,
     turns: new Set([...document.querySelectorAll('[data-chat-turn]')].map((node) => node.getAttribute('data-chat-turn'))).size,
   }))
+  const rightSidebarButton = () => page.getByRole('button', { name: /Open right sidebar|打开右侧边栏/i }).first()
   const turn = async (focusAway = false) => {
     await page.evaluate(() => window.__nextMessagePredictor.clear())
     const input = page.locator('[data-composer-input]').first()
@@ -54,18 +55,18 @@ try {
     await page.keyboard.press('Control+A')
     await page.keyboard.type('Reply received')
     await page.keyboard.press('Enter')
-    if (focusAway) await page.getByRole('button', { name: 'Open right sidebar' }).focus()
+    if (focusAway) await rightSidebarButton().focus()
     await page.waitForFunction(() => window.__nextMessagePredictor.state().assist.status === 'offered', undefined, { timeout: 30000 })
   }
   const control = async (predictMode) => {
-    const response = await fetch('http://127.0.0.1:3091/control', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ predictMode }) })
+    const response = await fetch(`${mockUrl}/control`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ predictMode }) })
     assert.ok(response.ok, 'local mock control')
   }
   await control('slow')
   await config({ enabled: true, modelMode: 'session', fakeSuggestion: '', requireInputFocus: false })
   await turn(true)
-  check('focus remains away when delayed offer arrives', await page.getByRole('button', { name: 'Open right sidebar' }).evaluate((button) => document.activeElement === button))
-  await page.locator('[data-composer-input]').evaluate((input) => input.blur())
+  check('focus remains away when delayed offer arrives', await rightSidebarButton().evaluate((button) => document.activeElement === button))
+  await page.locator('[data-composer-input]').first().evaluate((input) => input.blur())
   await page.waitForTimeout(300)
   check('default displays without input focus', await page.locator('[data-nmp-ghost]').isVisible())
   const textPaint = await page.evaluate(() => {
@@ -162,7 +163,7 @@ try {
   process.exitCode = 1
 } finally {
   if (page) report.undoProbe = await page.evaluate(() => window.__nmpUndoProbe ?? null).catch(() => null)
-  await fetch('http://127.0.0.1:3091/control', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ predictMode: 'json' }) }).catch(() => {})
+  await fetch(`${mockUrl}/control`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ predictMode: 'json' }) }).catch(() => {})
   await writeFile(join(out, 'desktop-display.json'), JSON.stringify(report, null, 2))
   await browser.close()
 }

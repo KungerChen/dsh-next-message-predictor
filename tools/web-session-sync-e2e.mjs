@@ -36,9 +36,9 @@ try {
     return (await r.json()).ok
   })
   check('configuration saved on isolated Host', saved)
-  await a.waitForTimeout(1000)
+  await a.waitForFunction(() => Boolean(window.__nextMessagePredictor?.reloadConfig), undefined, { timeout: 15000 })
   await a.evaluate(() => window.__nextMessagePredictor.reloadConfig())
-  await a.waitForTimeout(1000)
+  await a.waitForFunction(() => window.__nextMessagePredictor.state().config.ready && window.__nextMessagePredictor.state().config.config.enabled === true, undefined, { timeout: 10000 })
   await input.click()
   await a.keyboard.type('Reply for isolated two-window test')
   await a.keyboard.press('Enter')
@@ -79,7 +79,9 @@ try {
     const offer = await a.evaluate(() => ({ id: window.__nextMessagePredictor.state().assist.suggestionId, turn: window.__nextMessagePredictor.state().env.turnId }))
     await b.bringToFront()
     await b.waitForFunction((turn) => window.__nextMessagePredictor.state().env?.turnId === turn && window.__nextMessagePredictor.state().session.available, offer.turn, { timeout: 10000 })
-    await b.locator('[data-composer-input]').click()
+    // Wait for any in-flight waiting/requesting prediction (or cache peek) to settle before pressing manual shortcut.
+    await b.waitForFunction(() => !['waiting', 'requesting'].includes(window.__nextMessagePredictor.state().assist.status), undefined, { timeout: 10000 })
+    await b.locator('[data-composer-input]').first().click()
     if (!await b.evaluate((turn) => { const state = window.__nextMessagePredictor.state(); return state.assist.status === 'offered' && state.assist.turnId === turn }, offer.turn)) {
       await b.keyboard.press('Alt+Backslash')
     }

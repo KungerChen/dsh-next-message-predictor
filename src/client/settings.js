@@ -169,18 +169,70 @@ export function nmpShortcutKeyAction(event) {
   return { kind: 'ok', shortcut: candidate }
 }
 
+/**
+ * Persist save confirmation & Undo patch briefly across plugin reload remounts so
+ * one-click presets, language changes, recommended route, and pinned saves keep working Undo.
+ */
+const NMP_SAVED_MESSAGE_KEY = 'dsh-next-message-predictor.settings.savedMessage'
+function nmpReadSavedMessage() {
+  try {
+    const raw = globalThis.sessionStorage?.getItem(NMP_SAVED_MESSAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (parsed == null || typeof parsed !== 'object' || typeof parsed.text !== 'string') return null
+    if (typeof parsed.expiresAt === 'number' && Date.now() >= parsed.expiresAt) {
+      globalThis.sessionStorage?.removeItem(NMP_SAVED_MESSAGE_KEY)
+      return null
+    }
+    return {
+      ok: parsed.ok === true,
+      text: parsed.text,
+      undo: parsed.undo && typeof parsed.undo === 'object' ? parsed.undo : null,
+      scope: typeof parsed.scope === 'string' ? parsed.scope : undefined,
+      expiresAt: typeof parsed.expiresAt === 'number' ? parsed.expiresAt : undefined,
+    }
+  } catch {
+    return null
+  }
+}
+function nmpWriteSavedMessage(msg) {
+  try {
+    if (msg === null || msg === undefined) {
+      globalThis.sessionStorage?.removeItem(NMP_SAVED_MESSAGE_KEY)
+    } else {
+      globalThis.sessionStorage?.setItem(NMP_SAVED_MESSAGE_KEY, JSON.stringify(msg))
+    }
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 /** "?" icon with a hover/focus tooltip. One per option. */
 function createHelpComponent(react) {
   const { createElement: h, useState } = react
   return function NmpHelp(props) {
     const [open, setOpen] = useState(false)
+    const tipId = `nmp-help-${props.name}`
     return h(
       'span',
       {
         'data-nmp-help': props.name,
         tabIndex: 0,
         role: 'button',
-        'aria-label': props.text,
+        'aria-label': `${props.name} help`,
+        'aria-describedby': open ? tipId : undefined,
+        onClick: (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          setOpen((v) => !v)
+        },
+        onKeyDown: (event) => {
+          if (event.key === 'Escape' && open) {
+            event.preventDefault()
+            event.stopPropagation()
+            setOpen(false)
+          }
+        },
         onMouseEnter: () => setOpen(true),
         onMouseLeave: () => setOpen(false),
         onFocus: () => setOpen(true),
@@ -211,6 +263,7 @@ function createHelpComponent(react) {
         ? h(
             'span',
             {
+              id: tipId,
               role: 'tooltip',
               style: {
                 position: 'absolute',
@@ -247,7 +300,7 @@ function createHelpComponent(react) {
  * @param {(key: string) => string} t - plugin namespace translate.
  */
 export function createSettingsComponent(react, runtime, t) {
-  const { createElement: h, useState, useEffect } = react
+  const { createElement: h, useState, useEffect, useRef } = react
   const NmpHelp = createHelpComponent(react)
 
   return function NextMessagePredictorSettings() {
@@ -257,7 +310,11 @@ export function createSettingsComponent(react, runtime, t) {
     const update = useStoreSettings(react, runtime.updateStore)
     const [saveBusy, setBusy] = useState(false)
     const busy = saveBusy || update.phase === 'checking'
-    const [message, setMessage] = useState(null)
+    const [message, setMessageState] = useState(nmpReadSavedMessage)
+    const setMessage = (next) => {
+      nmpWriteSavedMessage(next)
+      setMessageState(next)
+    }
     const [fakeText, setFakeText] = useState(null)
     const [drafts, setDrafts] = useState({})
     const [fieldErrors, setFieldErrors] = useState({})
@@ -267,6 +324,7 @@ export function createSettingsComponent(react, runtime, t) {
     const [effortText, setEffortText] = useState(null)
     const [results, setResults] = useState(null)
     const [resultsBusy, setResultsBusy] = useState(false)
+    const [statusBusy, setStatusBusy] = useState(false)
     const [recording, setRecording] = useState(false)
     const [confirmSend, setConfirmSend] = useState(false)
     const [confirmRedact, setConfirmRedact] = useState(false)
@@ -278,6 +336,12 @@ export function createSettingsComponent(react, runtime, t) {
     const [pinnedDraft, setPinnedDraft] = useState(null)
     const [pinnedText, setPinnedText] = useState('')
     const [pinnedError, setPinnedError] = useState('')
+    const mountedRef = useRef(true)
+    const resultsSeqRef = useRef(0)
+    useEffect(() => {
+      mountedRef.current = true
+      return () => { mountedRef.current = false }
+    }, [])
     const shell = useStoreSettings(react, runtime.shellStore)
     const config = configState.config
     const diagnostics = configState.diagnostics
@@ -287,10 +351,18 @@ export function createSettingsComponent(react, runtime, t) {
     const tk = (key) => t(key).split('{key}').join(keyLabel)
 
     const loadResultsNow = () => {
+      const seq = ++resultsSeqRef.current
       setResultsBusy(true)
       void runtime.loadResults().then((value) => {
+        if (!mountedRef.current || seq !== resultsSeqRef.current) return
         setResults(value)
         setResultsBusy(false)
+      })
+    }
+    const refreshStatusNow = () => {
+      setStatusBusy(true)
+      void Promise.resolve(runtime.loadStatus?.(undefined, true)).finally(() => {
+        if (mountedRef.current) setStatusBusy(false)
       })
     }
     useEffect(() => {
@@ -310,12 +382,15 @@ export function createSettingsComponent(react, runtime, t) {
       setBusy(true)
       setMessage(null)
       const result = await runtime.saveConfig(patch)
+      if (!mountedRef.current) return result
       setBusy(false)
       // A note about a shortcut that was just changed must name the new one.
       const label = typeof patch.predictShortcut === 'string' ? formatShortcut(patch.predictShortcut) : keyLabel
+      const undo = options?.undo ?? null
+      const ttl = undo ? 10000 : 4000
       setMessage(
         result.ok === true
-          ? { ok: true, text: typeof options?.text === 'string' ? options.text : t(successKey).split('{key}').join(label), undo: options?.undo ?? null }
+          ? { ok: true, text: typeof options?.text === 'string' ? options.text : t(successKey).split('{key}').join(label), undo, expiresAt: Date.now() + ttl }
           : { ok: false, text: `${t('settings.saveFailed')}${t('settings.colon')}${nmpSaveError(t, result.error)}`, undo: null },
       )
       return result
@@ -326,23 +401,31 @@ export function createSettingsComponent(react, runtime, t) {
       setConfirmLedgerReset(false)
       setMessage(null)
       const result = await runtime.recoverLedger(mode, confirm)
+      if (!mountedRef.current) return
       setBusy(false)
-      setMessage({ scope: 'ledger', ok: result.ok, text: result.ok ? t('settings.ledgerRecovered') : nmpCodeLabel(t, 'reason', result.error) })
+      setMessage({ scope: 'ledger', ok: result.ok, text: result.ok ? t('settings.ledgerRecovered') : nmpCodeLabel(t, 'reason', result.error), expiresAt: result.ok ? Date.now() + 4000 : undefined })
     }
 
     // A success note leaves by itself (later when it offers "undo"); a failure
     // stays until the next action.
     useEffect(() => {
       if (message === null || message.ok !== true) return undefined
-      const timer = setTimeout(() => setMessage(null), message.undo ? 10000 : 4000)
+      const remaining = typeof message.expiresAt === 'number'
+        ? Math.max(0, message.expiresAt - Date.now())
+        : message.undo ? 10000 : 4000
+      const timer = setTimeout(() => setMessage(null), remaining)
       return () => clearTimeout(timer)
     }, [message])
 
     // Something in the folded block needs attention (a config error, masking
-    // switched off): open it once. The user can still fold it again.
+    // switched off, or main-prefix reuse enabled): open it once.
     const attention = configState.ready !== true
       ? ''
-      : [...(Array.isArray(configState.configErrors) ? configState.configErrors : []), config.redactSecrets === false ? 'redact-off' : ''].filter((part) => part !== '').join('|')
+      : [
+          ...(Array.isArray(configState.configErrors) ? configState.configErrors : []),
+          config.redactSecrets === false ? 'redact-off' : '',
+          config.reuseMainPrefix === true ? 'main-prefix-on' : '',
+        ].filter((part) => part !== '').join('|')
     useEffect(() => {
       if (configState.ready !== true) return
       if (attention === nmpReadAdvancedAttention()) return
@@ -354,7 +437,13 @@ export function createSettingsComponent(react, runtime, t) {
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [attention, configState.ready])
 
-    // Shortcut recorder: the next key combination becomes the predict shortcut.
+    // Cancel shortcut recording if prediction is disabled while recording.
+    useEffect(() => {
+      if (recording && config.enabled !== true) setRecording(false)
+    }, [recording, config.enabled])
+
+    // Shortcut recorder: the next key combination becomes the predict shortcut;
+    // clicking outside the recorder cancels recording cleanly so other inputs aren't hijacked.
     useEffect(() => {
       if (!recording) return undefined
       const onKeyDown = (event) => {
@@ -374,8 +463,17 @@ export function createSettingsComponent(react, runtime, t) {
         setRecording(false)
         if (action.shortcut !== config.predictShortcut) void save({ predictShortcut: action.shortcut }, 'settings.shortcutSaved')
       }
+      const onPointerDown = (event) => {
+        const target = event?.target
+        if (target && typeof target.closest === 'function' && target.closest('[data-nmp-setting="predictShortcut"]')) return
+        setRecording(false)
+      }
       window.addEventListener('keydown', onKeyDown, true)
-      return () => window.removeEventListener('keydown', onKeyDown, true)
+      window.addEventListener('pointerdown', onPointerDown, true)
+      return () => {
+        window.removeEventListener('keydown', onKeyDown, true)
+        window.removeEventListener('pointerdown', onPointerDown, true)
+      }
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [recording, config.predictShortcut])
 
@@ -453,6 +551,14 @@ export function createSettingsComponent(react, runtime, t) {
      */
     const changeModelMode = (value) => {
       if (busy) return
+      if (value === 'session') {
+        // Switching to session mode should NOT overwrite saved fixed provider/model with dirty form drafts.
+        void save({ modelMode: 'session' }, 'settings.saved').then((result) => {
+          if (result.ok === true) resetRouteForm()
+          else setModeText(value)
+        })
+        return
+      }
       const next = { ...pendingRoute, modelMode: value }
       if (value === 'fixed' && (next.provider === '' || next.model === '')) {
         setModeText(value)
@@ -474,14 +580,25 @@ export function createSettingsComponent(react, runtime, t) {
       for (const key of Object.keys(patch)) undo[key] = config[key]
       const name = t(`preset.${id}.name`)
       const text = `${t('preset.applied').split('{name}').join(name)}${config.enabled === true ? '' : t('preset.appliedWhileOff')}`
-      resetRouteForm()
-      setDrafts({})
-      setFieldErrors({})
-      void save(patch, 'settings.saved', { text, undo })
+      void save(patch, 'settings.saved', { text, undo }).then((result) => {
+        if (result.ok === true) {
+          resetRouteForm()
+          setDrafts({})
+          setFieldErrors({})
+        }
+      })
     }
     const undoLast = () => {
       if (busy || message === null || !message.undo) return
-      void save(message.undo, 'settings.undone')
+      void save(message.undo, 'settings.undone').then((result) => {
+        if (result.ok === true) {
+          resetRouteForm()
+          setDrafts({})
+          setFieldErrors({})
+          setPinnedDraft(null)
+          setPinnedError('')
+        }
+      })
     }
 
     /** One click adds this page to the left sidebar, or takes it off again. */
@@ -503,8 +620,9 @@ export function createSettingsComponent(react, runtime, t) {
     const useRecommended = () => {
       if (busy) return
       const undo = { modelMode: config.modelMode, provider: config.provider, model: config.model, reasoningEffort: config.reasoningEffort }
-      resetRouteForm()
-      void save({ ...RECOMMENDED_ROUTE }, 'settings.routeRecommendedSaved', { undo })
+      void save({ ...RECOMMENDED_ROUTE }, 'settings.routeRecommendedSaved', { undo }).then((result) => {
+        if (result.ok === true) resetRouteForm()
+      })
     }
 
     const onEnter = (action) => (event) => {
@@ -679,7 +797,7 @@ export function createSettingsComponent(react, runtime, t) {
           'data-nmp-setting': 'localUpdateResult', role: 'status',
           style: { margin: 0, fontSize: '12px', lineHeight: '18px', color: update.phase === 'failed' ? NMP_WARNING : 'var(--dsw-alias-label-secondary)' },
         }, t(`settings.${updateNote}`)) : null,
-        buildNote !== '' && update.phase !== 'checking' ? h('div', {
+        buildNote !== '' && update.phase !== 'checking' && !(update.phase === 'failed' && update.failure === 'restart-required') ? h('div', {
           'data-nmp-setting': 'localBuild', style: { ...NMP_HINT_STYLE, display: 'flex', flexDirection: 'column', gap: '6px' },
         },
           h('div', { role: 'status' }, `${t(`settings.${buildNote}`)}${buildReason === '' ? '' : nmpBracket(t.language(), buildReason)}`),
@@ -832,9 +950,9 @@ export function createSettingsComponent(react, runtime, t) {
                   {
                     type: 'button',
                     'data-nmp-setting': 'shortcutReset',
-                    disabled: busy,
+                    disabled: busy || !enabled,
                     onClick: () => toggle('predictShortcut', DEFAULT_PREDICT_SHORTCUT, 'settings.shortcutSaved'),
-                    style: { ...buttonStyle(busy), border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', padding: '0 4px' },
+                    style: { ...buttonStyle(busy || !enabled), border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', padding: '0 4px' },
                   },
                   t('settings.shortcutReset'),
                 )
@@ -1021,10 +1139,27 @@ export function createSettingsComponent(react, runtime, t) {
       setPinnedError('')
     }
     const savePinned = () => {
-      if (busy || !pinnedDirty) return
-      void save({ pinnedPhrases: [...pinnedList] }, 'settings.pinnedSaved', { undo: { pinnedPhrases: [...savedPinned] } }).then((result) => {
+      if (busy) return
+      let listToSave = [...pinnedList]
+      const pendingInput = pinnedText.trim()
+      if (pendingInput !== '') {
+        if (listToSave.length >= PINNED_PHRASES_MAX) {
+          setPinnedError(t('settings.pinnedErrorFull').split('{n}').join(String(PINNED_PHRASES_MAX)))
+          return
+        }
+        const problem = pinnedPhraseProblem(pendingInput, listToSave)
+        if (problem !== '') {
+          setPinnedError(pinnedProblemText(problem))
+          return
+        }
+        listToSave.push(pendingInput)
+      }
+      const changed = listToSave.length !== savedPinned.length || listToSave.some((text, index) => text !== savedPinned[index])
+      if (!changed) return
+      void save({ pinnedPhrases: listToSave }, 'settings.pinnedSaved', { undo: { pinnedPhrases: [...savedPinned] } }).then((result) => {
         if (result.ok === true) {
           setPinnedDraft(null)
+          setPinnedText('')
           setPinnedError('')
         }
       })
@@ -1077,7 +1212,7 @@ export function createSettingsComponent(react, runtime, t) {
         }),
         h(
           'button',
-          { type: 'button', 'data-nmp-setting': 'pinnedAdd', disabled: busy || pinnedList.length >= PINNED_PHRASES_MAX, onClick: addPinned, style: { ...buttonStyle(busy), height: '34px', flex: 'none' } },
+          { type: 'button', 'data-nmp-setting': 'pinnedAdd', disabled: busy || pinnedList.length >= PINNED_PHRASES_MAX, onClick: addPinned, style: { ...buttonStyle(busy || pinnedList.length >= PINNED_PHRASES_MAX), height: '34px', flex: 'none' } },
           t('settings.pinnedAdd'),
         ),
       ),
@@ -1090,7 +1225,7 @@ export function createSettingsComponent(react, runtime, t) {
             pinnedList.map((text, index) =>
               h(
                 'div',
-                { key: `pinned-${index}-${text}`, role: 'listitem', 'data-nmp-pinned-row': String(index), style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+                { key: text, role: 'listitem', 'data-nmp-pinned-row': String(index), style: { display: 'flex', alignItems: 'center', gap: '6px' } },
                 h('span', { style: { flex: 1, minWidth: 0, fontSize: '13px', lineHeight: '20px', color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' } }, text),
                 pinnedButton('data-nmp-pinned-up', index, '↑', t('settings.pinnedUp'), busy || index === 0, () => movePinned(index, -1)),
                 pinnedButton('data-nmp-pinned-down', index, '↓', t('settings.pinnedDown'), busy || index === pinnedList.length - 1, () => movePinned(index, 1)),
@@ -1137,7 +1272,12 @@ export function createSettingsComponent(react, runtime, t) {
 
     // ── Card 4: which model predicts ────────────────────────────────────────
     const route = configState.route
-    const routeLabels = { session: 'settings.routeSession', default: 'settings.routeDefault', fixed: 'settings.routeFixed' }
+    const routeLabels = {
+      session: 'settings.routeSession',
+      default: 'settings.routeDefault',
+      fixed: 'settings.routeFixed',
+      'fallback-session': 'settings.routeFallbackSession',
+    }
     const fixedMode = pendingRoute.modelMode === 'fixed'
     const fixedTest = config.modelMode === 'fixed' && config.provider === 'fixed-test'
     let routeNow
@@ -1148,15 +1288,15 @@ export function createSettingsComponent(react, runtime, t) {
     } else {
       routeNow = h(
         'div',
-        { style: NMP_HINT_STYLE },
+        { style: route.source === 'fallback-session' ? { ...NMP_HINT_STYLE, color: NMP_WARNING } : NMP_HINT_STYLE },
         `${t(routeLabels[route.source] ?? 'settings.routeFixed')}${route.provider} / ${route.model}${route.reasoningEffort ? `${t('settings.routeEffortInline')}${route.reasoningEffort}` : ''}`,
       )
     }
-    const routeField = (name, label, value, setter, placeholder) =>
+    const routeField = (name, label, value, setter, placeholder, align) =>
       h(
         'label',
         { style: NMP_LABEL_STYLE },
-        h('span', { style: { display: 'flex', alignItems: 'center' } }, label, help(name)),
+        h('span', { style: { display: 'flex', alignItems: 'center' } }, label, help(name, align)),
         h('input', {
           type: 'text',
           'data-nmp-setting': name,
@@ -1196,8 +1336,8 @@ export function createSettingsComponent(react, runtime, t) {
               'div',
               { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '12px' } },
               routeField('provider', t('settings.routeProvider'), providerText === null ? config.provider : providerText, setProviderText, RECOMMENDED_ROUTE.provider),
-              routeField('model', t('settings.routeModel'), modelText === null ? config.model : modelText, setModelText, RECOMMENDED_ROUTE.model),
-              routeField('reasoningEffort', t('settings.routeEffort'), effortText === null ? config.reasoningEffort : effortText, setEffortText, t('settings.routeEffortAuto')),
+              routeField('model', t('settings.routeModel'), modelText === null ? config.model : modelText, setModelText, RECOMMENDED_ROUTE.model, 'right'),
+              routeField('reasoningEffort', t('settings.routeEffort'), effortText === null ? config.reasoningEffort : effortText, setEffortText, t('settings.routeEffortAuto'), 'right'),
             )
           : null,
         // The action row only appears when there is something to do.
@@ -1250,6 +1390,8 @@ export function createSettingsComponent(react, runtime, t) {
       const days = Array.isArray(summary.tokenDays) ? summary.tokenDays : []
       const totalInput = days.reduce((sum, day) => sum + (Number(day.input) || 0), 0)
       const totalOutput = days.reduce((sum, day) => sum + (Number(day.output) || 0), 0)
+      const totalReasoning = days.reduce((sum, day) => sum + (Number(day.reasoning) || 0), 0)
+      const totalCacheRead = Number(summary.callUsage?.cacheRead) || 0
       resultRows.push([t('settings.resultRequests'), `${nmpNumber(summary.requests)}${t('settings.unitTimes')}`])
       resultRows.push([t('settings.resultShown'), `${nmpNumber(summary.shown ?? 0)}${t('settings.unitItems')}`])
       // The rate covers the model's suggestions only; the user's own phrases taken are named apart.
@@ -1266,7 +1408,13 @@ export function createSettingsComponent(react, runtime, t) {
         t('settings.resultLatency'),
         `${t('settings.resultLatencyTypical')}${nmpSeconds(summary.latencyP50, t('settings.unitSeconds'))}${t('settings.listSeparator')}${t('settings.resultLatencySlow')}${nmpSeconds(summary.latencyP95, t('settings.unitSeconds'))}`,
       ])
-      resultRows.push([t('settings.resultTokens'), `${t('settings.tokensIn')}${nmpNumber(totalInput)}${t('settings.listSeparator')}${t('settings.tokensOut')}${nmpNumber(totalOutput)}`])
+      const tokenParts = [
+        `${t('settings.tokensIn')}${nmpNumber(totalInput)}`,
+        `${t('settings.tokensOut')}${nmpNumber(totalOutput)}`,
+      ]
+      if (totalReasoning > 0) tokenParts.push(`${t('settings.tokensReasoning')}${nmpNumber(totalReasoning)}`)
+      if (totalCacheRead > 0) tokenParts.push(`${t('settings.tokensCacheRead')}${nmpNumber(totalCacheRead)}`)
+      resultRows.push([t('settings.resultTokens'), tokenParts.join(t('settings.listSeparator'))])
     } else if (summary !== null) {
       resultNote = t('settings.resultEmpty')
     } else if (results !== null) {
@@ -1294,9 +1442,19 @@ export function createSettingsComponent(react, runtime, t) {
       const estimatedTokens = Math.max(0, Number(budget.estimatedTokens) || 0)
       const usedTokens = (Number(budget.inputTokens) || 0) + (Number(budget.outputTokens) || 0) + (Number(budget.reasoningTokens) || 0) + estimatedTokens + reservedTokens
       const notes = `${estimatedTokens > 0 ? t('settings.budgetReserved').split('{n}').join(nmpNumber(estimatedTokens)) : ''}${reservedTokens > 0 ? t('settings.budgetInFlight').split('{n}').join(nmpNumber(reservedTokens)) : ''}`
+      const reqPct = budget.dailyRequestLimit > 0 ? Math.min(100, Math.round((Number(budget.requests) / Number(budget.dailyRequestLimit)) * 100)) : 0
+      const tokPct = budget.dailyTokenBudget > 0 ? Math.min(100, Math.round((usedTokens / Number(budget.dailyTokenBudget)) * 100)) : 0
+      const barColor = (p) => (p >= 100 ? NMP_DANGER : p >= 80 ? NMP_WARNING : NMP_ACCENT)
+      const budgetBar = (p, key) => h('div', {
+        key,
+        style: { flex: 1, height: '4px', borderRadius: '2px', background: 'var(--dsw-alias-border-l2)', overflow: 'hidden' },
+      }, h('div', { style: { width: `${p}%`, height: '100%', background: barColor(p), transition: 'width 150ms ease' } }))
       resultRows.push([
         t('settings.budgetToday'),
-        `${nmpNumber(budget.requests)} / ${nmpNumber(budget.dailyRequestLimit)}${t('settings.unitTimes')}${t('settings.listSeparator')}${nmpNumber(usedTokens)} / ${nmpNumber(budget.dailyTokenBudget)} token${notes}`,
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+          h('div', null, `${nmpNumber(budget.requests)} / ${nmpNumber(budget.dailyRequestLimit)}${t('settings.unitTimes')}${t('settings.listSeparator')}${nmpNumber(usedTokens)} / ${nmpNumber(budget.dailyTokenBudget)} token${notes}`),
+          h('div', { style: { display: 'flex', gap: '8px', maxWidth: '240px' } }, budgetBar(reqPct, 'req'), budgetBar(tokPct, 'tok')),
+        ),
       ])
       // 损坏/读失败暂停模型并显示恢复入口；正常结算未落盘仍按原机制重试。
       if (budget.ledgerState === 'corrupt') resultRows.push([t('settings.budgetLedger'), t('settings.budgetLedgerCorrupt')])
@@ -1316,7 +1474,7 @@ export function createSettingsComponent(react, runtime, t) {
             onClick: () => {
               if (resultsBusy) return
               loadResultsNow()
-              void runtime.loadStatus()
+              refreshStatusNow()
             },
             style: buttonStyle(resultsBusy),
           }, t('settings.refresh')),
@@ -1380,7 +1538,7 @@ export function createSettingsComponent(react, runtime, t) {
         `${t('settings.diagnosticTokens')}: in=${counters.inputTokens} out=${counters.outputTokens} reasoning=${counters.reasoningTokens} cacheR=${counters.cacheReadTokens} unknown=${counters.unknownUsage}`,
       )
       diagLines.push(
-        `${t('settings.diagnosticContext')}: built=${counters.contextBuilds} failed=${counters.contextFailures} outputRejects=${counters.outputRejects}`,
+        `${t('settings.diagnosticContext')}: built=${counters.contextBuilds} failed=${counters.contextFailures} outputRejects=${counters.outputRejects}${counters.mainPrefixHits || counters.mainPrefixFallbacks ? ` mainPrefix=${counters.mainPrefixHits ?? 0}/${(counters.mainPrefixHits ?? 0) + (counters.mainPrefixFallbacks ?? 0)}` : ''}`,
       )
     }
     if (budget !== null && budget !== undefined) {
@@ -1406,11 +1564,14 @@ export function createSettingsComponent(react, runtime, t) {
       if (busy) return
       const patch = {}
       for (const field of NMP_ADVANCED_FIELDS) patch[field] = DEFAULT_CONFIG[field]
-      setDrafts({})
-      setFieldErrors({})
-      setConfirmRedact(false)
-      setConfirmMainPrefix(false)
-      void save(patch, 'settings.advancedRestored')
+      void save(patch, 'settings.advancedRestored').then((result) => {
+        if (result.ok === true) {
+          setDrafts({})
+          setFieldErrors({})
+          setConfirmRedact(false)
+          setConfirmMainPrefix(false)
+        }
+      })
     }
 
     rows.push(
@@ -1470,9 +1631,11 @@ export function createSettingsComponent(react, runtime, t) {
                 {
                   'data-nmp-setting': 'redactConfirm',
                   role: 'alertdialog',
+                  'aria-labelledby': 'nmp-redact-confirm-title',
+                  onKeyDown: (event) => { if (event.key === 'Escape') setConfirmRedact(false) },
                   style: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '10px 12px', borderRadius: '8px', border: `1px solid ${NMP_DANGER}`, fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
                 },
-                h('div', { style: { color: NMP_DANGER, fontWeight: 600 } }, t('settings.redactConfirmTitle')),
+                h('div', { id: 'nmp-redact-confirm-title', style: { color: NMP_DANGER, fontWeight: 600 } }, t('settings.redactConfirmTitle')),
                 h('div', null, t('settings.redactConfirmBody')),
                 h(
                   'div',
@@ -1523,10 +1686,13 @@ export function createSettingsComponent(react, runtime, t) {
                 {
                   'data-nmp-setting': 'mainPrefixConfirm',
                   role: 'alertdialog',
+                  'aria-labelledby': 'nmp-main-prefix-confirm-title',
+                  onKeyDown: (event) => { if (event.key === 'Escape') setConfirmMainPrefix(false) },
                   style: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '10px 12px', borderRadius: '8px', border: `1px solid ${NMP_DANGER}`, fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
                 },
-                h('div', { style: { color: NMP_DANGER, fontWeight: 600 } }, t('settings.mainPrefixConfirmTitle')),
+                h('div', { id: 'nmp-main-prefix-confirm-title', style: { color: NMP_DANGER, fontWeight: 600 } }, t('settings.mainPrefixConfirmTitle')),
                 h('div', null, t('settings.mainPrefixConfirmBody')),
+                redact ? h('div', { style: { color: NMP_WARNING } }, t('warn.reuseMainPrefixNeedsNoRedact')) : null,
                 h(
                   'div',
                   { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
@@ -1539,7 +1705,7 @@ export function createSettingsComponent(react, runtime, t) {
                       disabled: busy,
                       onClick: () => {
                         setConfirmMainPrefix(false)
-                        toggle('reuseMainPrefix', true, 'settings.mainPrefixOn')
+                        toggle('reuseMainPrefix', true, redact ? 'settings.mainPrefixSavedInactive' : 'settings.mainPrefixOn')
                       },
                       style: { ...buttonStyle(busy), borderColor: NMP_DANGER, color: NMP_DANGER },
                     },
@@ -1608,11 +1774,11 @@ export function createSettingsComponent(react, runtime, t) {
               h('div', { style: NMP_HINT_STYLE }, t('settings.diagnosticsHint')),
               h('button', {
                 type: 'button',
-                disabled: busy,
+                disabled: busy || statusBusy,
                 onClick: () => {
-                  void runtime.loadStatus()
+                  refreshStatusNow()
                 },
-                style: buttonStyle(busy),
+                style: buttonStyle(busy || statusBusy),
               }, t('settings.refresh')),
             ),
             h(
@@ -1741,7 +1907,7 @@ export function createSettingsIconComponent(react) {
     const size = typeof props?.size === 'number' ? props.size : 16
     return h(
       'svg',
-      { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', focusable: 'false' },
+      { 'data-nmp-icon': '', width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', focusable: 'false' },
       // Message bubble outline.
       h('path', { d: 'M8.6 2.4H4.2A2.2 2.2 0 0 0 2 4.6v5a2.2 2.2 0 0 0 2.2 2.2h.9v2l2.6-2h4.1A2.2 2.2 0 0 0 14 9.6V8.2' }),
       // Typed text and the predicted remainder.

@@ -24,7 +24,10 @@ export function computeBuildId(root) {
   files.sort()
   const hash = createHash('sha256')
   for (const name of files) {
-    const bytes = readFileSync(join(root, ...name.split('/')))
+    const raw = readFileSync(join(root, ...name.split('/')))
+    // Normalize CRLF -> LF on text runtime inputs so Windows & Linux checkouts compute identical buildIds.
+    const text = raw.toString('utf8').replace(/\r\n/g, '\n')
+    const bytes = Buffer.from(text, 'utf8')
     hash.update(`${Buffer.byteLength(name)}:${name}:${bytes.length}:`)
     hash.update(bytes)
   }
