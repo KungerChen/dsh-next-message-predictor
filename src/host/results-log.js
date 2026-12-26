@@ -192,6 +192,26 @@ function newResultsStore() {
   }
 }
 
+function normalizeResultsStore(store) {
+  if (!(store.pending instanceof Map)) store.pending = new Map()
+  if (!(store.recordedCalls instanceof Set)) store.recordedCalls = new Set()
+  if (typeof store.bytes !== 'number') store.bytes = -1
+  if (typeof store.writeCount !== 'number') store.writeCount = 0
+  if (store.queue == null || typeof store.queue.then !== 'function') store.queue = Promise.resolve()
+  if (typeof store.lastCleanup !== 'number') store.lastCleanup = 0
+  if (typeof store.initialized !== 'boolean') store.initialized = false
+  if (typeof store.rotateFailed !== 'boolean') store.rotateFailed = false
+  if (typeof store.rotateFailures !== 'number') store.rotateFailures = 0
+  if (typeof store.lastRotateFailureLog !== 'number') store.lastRotateFailureLog = 0
+  if (typeof store.nextRotateAt !== 'number') store.nextRotateAt = 0
+  if (store.pausedSince === undefined) store.pausedSince = null
+  if (!Array.isArray(store.gaps)) store.gaps = []
+  if (store.recordingStatePromise === undefined) store.recordingStatePromise = null
+  if (typeof store.recordingStateError !== 'boolean') store.recordingStateError = false
+  if (typeof store.recordingStatePending !== 'boolean') store.recordingStatePending = false
+  return store
+}
+
 function sharedResultsStore(filePath) {
   let stores = globalThis[SHARED_RESULTS_STORES]
   if (!(stores instanceof Map)) {
@@ -202,6 +222,8 @@ function sharedResultsStore(filePath) {
   if (store === undefined) {
     store = newResultsStore()
     stores.set(filePath, store)
+  } else {
+    normalizeResultsStore(store)
   }
   return store
 }
@@ -620,6 +642,8 @@ export function createResultsLog(options) {
     const originalIndex = Number.isInteger(detail?.originalIndex) && detail.originalIndex >= 0 ? detail.originalIndex : index
 
     if (entry !== undefined) {
+      if (!(entry.shownIndices instanceof Set)) entry.shownIndices = new Set()
+      if (entry.firstShownCandidate === undefined) entry.firstShownCandidate = null
       if (evidence === 'inferred') {
         if (entry.shown) return Promise.resolve()
         entry.shown = true
@@ -627,8 +651,8 @@ export function createResultsLog(options) {
       } else {
         // Deduplicate identical measured candidate index; allow reporting a later newly revealed candidate (e.g. switched from pinned to model).
         const idxKey = index !== undefined ? `idx:${index}` : 'group'
-        if (entry.shownIndices?.has(idxKey)) return Promise.resolve()
-        entry.shownIndices?.add(idxKey)
+        if (entry.shownIndices.has(idxKey)) return Promise.resolve()
+        entry.shownIndices.add(idxKey)
         entry.shown = true
         entry.measuredShown = true
         if (entry.firstShownCandidate === null && index !== undefined) {

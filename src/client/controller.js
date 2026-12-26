@@ -398,8 +398,24 @@ export function createClientRuntime(options) {
     const cached = offersBySession.get(env.sessionId)
     if (cached === undefined) return false
     const record = cached.record
-    if (record.expiresAt <= now() || record.turnId !== env.turnId || record.completedEventSeq !== env.completedEventSeq ||
-      record.contextRevision !== env.contextRevision || !currentSessionVersion(record.sessionVersion)) {
+    if (record.expiresAt <= now()) {
+      offersBySession.delete(env.sessionId)
+      return false
+    }
+    const coordinated = sessionStore.getSnapshot()
+    if (coordinating() && (!coordinated.available || coordinated.sessionId !== env.sessionId)) {
+      // Wait for the fresh Host snapshot instead of discarding a valid cached offer.
+      return false
+    }
+    if (!currentSessionVersion(record.sessionVersion)) {
+      offersBySession.delete(env.sessionId)
+      return false
+    }
+    // Wait while chat history is still hydrating earlier turns on session switch-back.
+    if (record.completedEventSeq > 0 && env.completedEventSeq < record.completedEventSeq) return false
+    const sameTurnAnchor = record.turnId === env.turnId && record.completedEventSeq === env.completedEventSeq
+    const contextCompatible = record.completedEventSeq > 0 ? sameTurnAnchor : (sameTurnAnchor && record.contextRevision === env.contextRevision)
+    if (!contextCompatible) {
       offersBySession.delete(env.sessionId)
       return false
     }
@@ -409,7 +425,7 @@ export function createClientRuntime(options) {
       return false
     }
     offersBySession.delete(env.sessionId)
-    showOffer(env, { ...record, offerDraftRev: env.draftRev })
+    showOffer(env, { ...record, contextRevision: env.contextRevision, offerDraftRev: env.draftRev })
     return true
   }
 
@@ -924,8 +940,7 @@ export function createClientRuntime(options) {
     if (sameHost && (value.stateRevision < known.value.stateRevision || value.pauseRevision < known.value.pauseRevision)) {
       return true
     }
-    const previousPauseRevision = known?.value.pauseRevision ?? 0
-    const pauseChanged = (known !== null && !sameHost) || value.pauseRevision !== previousPauseRevision
+    const pauseChanged = known !== null && (!sameHost || value.pauseRevision !== known.value.pauseRevision)
     const terminalChanged = sameTurn && value.turnRevision !== known.value.turnRevision
     const next = { ...value, available: true, pending: false, reason: '' }
     knownSessionSnapshot = { query, value }
@@ -933,6 +948,7 @@ export function createClientRuntime(options) {
     if (!previous.available || previous.pending || previous.reason || !sameSessionVersion(previous, next) ||
       previous.paused !== next.paused || previous.terminal !== next.terminal) sessionStore.set(() => next)
     const active = assistStore.getSnapshot()
+    if (value.paused) offersBySession.delete(query.sessionId)
     if (pauseChanged || (value.paused && active.status !== 'paused') || terminalChanged ||
       (value.terminal === 'accepted' && active.status === 'offered')) {
       if (!terminalChanged || active.status !== value.terminal || active.turnKey !== turnKeyOf(latestEnv)) {
@@ -945,8 +961,15 @@ export function createClientRuntime(options) {
 
   function failSessionCheck(reason) {
     const state = sessionStore.getSnapshot()
+    const active = assistStore.getSnapshot()
+    if (active.status === 'offered' && latestEnv !== null && active.sessionId === latestEnv.sessionId) {
+      rememberOffer(active, latestEnv)
+    }
     sessionStore.set({ available: false, pending: false, reason })
-    invalidateSessionWork(state.sessionId, true, state)
+    clearNotice()
+    manualFallback = null
+    completionArm = null
+    clearWork(state?.paused ? 'paused' : state?.terminal || 'idle')
   }
 
   async function refreshSessionState() {
@@ -1334,11 +1357,6 @@ export function createClientRuntime(options) {
       // 记下来等着恢复的建议还没有结束，不上报“已关闭”。
       clearWork('closed', remembered ? undefined : 'closed')
       completionArm = null
-      suppressedTurns.clear()
-      dismissedTurns.clear()
-      acceptedTurns.clear()
-      servedAuto.clear()
-      servedManual.clear()
     }
     const coordinated = sessionStore.getSnapshot()
     if (coordinating() && coordinated.sessionId === env.sessionId && (coordinated.paused || coordinated.pending)) {
@@ -1358,7 +1376,19 @@ export function createClientRuntime(options) {
       if (now() - completionArm.idleAt > 5000 || completionArm.configRevision !== configState.revision) completionArm = null
     }
     if (!env.turnId) {
-      clearWork('closed', 'closed')
+      const currentState = assistStore.getSnapshot()
+      let remembered = false
+      if (
+        currentState.status === 'offered' &&
+        previous !== null &&
+        previous.sessionId === env.sessionId &&
+        previous.turnId !== '' &&
+        !env.sessionBlank &&
+        !env.sessionRemoved
+      ) {
+        remembered = rememberOffer(currentState, previous)
+      }
+      clearWork('closed', remembered ? undefined : 'closed')
       return
     }
     const tkey = turnKeyOf(env)
@@ -1415,7 +1445,18 @@ export function createClientRuntime(options) {
     }
     const state = assistStore.getSnapshot()
     if (state.status === 'offered') {
-      if (!offerMatches(state, env) || (coordinated.available && !currentSessionVersion(state.sessionVersion))) clearWork('idle', 'closed')
+      const versionOk = !coordinated.available || currentSessionVersion(state.sessionVersion)
+      const sameTurnAndContext =
+        state.turnKey === turnKeyOf(env) &&
+        state.completedEventSeq === env.completedEventSeq &&
+        state.contextRevision === env.contextRevision &&
+        state.configRevision === configStore.getSnapshot().revision &&
+        state.expiresAt > now()
+      if (sameTurnAndContext && versionOk && state.offerDraftRev !== env.draftRev) {
+        setAssist({ offerDraftRev: env.draftRev })
+        return
+      }
+      if (!offerMatches(state, env) || !versionOk) clearWork('idle', 'closed')
       return
     }
     if (state.status === 'requesting' || state.status === 'waiting') {

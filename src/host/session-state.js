@@ -10,6 +10,71 @@ export const MAX_ACTIVE_OFFER_GROUPS = 200
 const MAX_SEND_CLAIMS = 65536
 
 /**
+ * Upgrade a session-state singleton inherited across a plugin hot-reload from an
+ * earlier build (e.g. 0.8.0 -> 0.9.x) so newly required methods (`isOfferValid`,
+ * `activeOfferCount`) exist without losing existing pauses, terminals or sendClaims.
+ */
+export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = MAX_ACTIVE_OFFER_GROUPS } = {}) {
+  if (state == null || typeof state !== 'object') return createSessionState({ now, maxActiveOffers })
+  if (typeof state.isOfferValid === 'function' && typeof state.activeOfferCount === 'function') return state
+  const tracked = new Map()
+  const offerLimit = Number.isInteger(maxActiveOffers) && maxActiveOffers > 0 ? maxActiveOffers : MAX_ACTIVE_OFFER_GROUPS
+  const origRegister = typeof state.registerOffer === 'function' ? state.registerOffer.bind(state) : null
+  const origSnapshot = typeof state.snapshot === 'function' ? state.snapshot.bind(state) : null
+  const pruneTracked = () => {
+    const ts = now()
+    for (const [id, entry] of tracked) {
+      if (entry.expiresAt <= ts) tracked.delete(id)
+    }
+  }
+  if (origRegister !== null) {
+    state.registerOffer = function registerOffer(offer, sessionId, turn, snap, anchor, configRevision) {
+      pruneTracked()
+      const ok = origRegister(offer, sessionId, turn, snap, anchor, configRevision)
+      if (ok && offer != null && typeof offer.suggestionId === 'string' && typeof offer.expiresAt === 'number' && offer.expiresAt > now()) {
+        while (tracked.size >= offerLimit) {
+          const oldestId = tracked.keys().next().value
+          if (oldestId === undefined) break
+          tracked.delete(oldestId)
+        }
+        tracked.set(offer.suggestionId, {
+          sessionId,
+          turn,
+          expiresAt: offer.expiresAt,
+          pauseRevision: snap?.pauseRevision ?? 0,
+          turnRevision: snap?.turnRevision ?? 0,
+        })
+      }
+      return ok
+    }
+  }
+  if (typeof state.isOfferValid !== 'function') {
+    state.isOfferValid = function isOfferValid(suggestionId, sessionId) {
+      const offer = tracked.get(suggestionId)
+      if (offer === undefined) return false
+      if (sessionId !== undefined && offer.sessionId !== sessionId) return false
+      if (offer.expiresAt <= now()) {
+        tracked.delete(suggestionId)
+        return false
+      }
+      if (origSnapshot !== null) {
+        const current = origSnapshot(offer.sessionId, offer.turn)
+        if (current?.paused || current?.pauseRevision !== offer.pauseRevision) return false
+        if (current?.terminal === 'accepted') return false
+      }
+      return true
+    }
+  }
+  if (typeof state.activeOfferCount !== 'function') {
+    state.activeOfferCount = function activeOfferCount() {
+      pruneTracked()
+      return tracked.size
+    }
+  }
+  return state
+}
+
+/**
  * Uses the Host's profile identity across reloads. The connection is a fallback
  * in compositions without a profile. The plugin never writes this to disk.
  */
@@ -23,6 +88,9 @@ export function sessionStateForHost(connection, profileDir) {
   let state = states.get(key)
   if (state === undefined) {
     state = createSessionState()
+    states.set(key, state)
+  } else {
+    state = upgradeSessionState(state)
     states.set(key, state)
   }
   return state

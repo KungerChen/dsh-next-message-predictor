@@ -55,7 +55,7 @@ import { produceFixedSuggestion, PROVIDER_KIND as FIXED_PROVIDER_KIND } from './
 import { createDiagnostics } from './diagnostics.js'
 import { createRequestRegistry } from './request-registry.js'
 import { classifyDisplayDecision, semanticViolation } from './semantic-filter.js'
-import { createSessionState } from './session-state.js'
+import { createSessionState, upgradeSessionState } from './session-state.js'
 import { sanitizeReasonCode } from './usage-accounting.js'
 import { trimMessages } from './context-builder.js'
 import { buildMainPrefixRequest } from './main-prefix.js'
@@ -166,8 +166,14 @@ export function createPredictorService(options) {
   const now = typeof options.now === 'function' ? options.now : Date.now
   const randomId = typeof options.randomId === 'function' ? options.randomId : defaultRandomId
   const diagnostics = createDiagnostics({ now })
-  const registry = createRequestRegistry()
-  const sessionState = options.sessionState ?? createSessionState({ now })
+  const registry = createRequestRegistry({
+    onProductionError: (error) => {
+      const errorName = error instanceof Error && typeof error.name === 'string' && error.name !== '' ? error.name.slice(0, 40) : 'Error'
+      diagnostics.count('unavailable')
+      diagnostics.record('production-error', { errorName })
+    },
+  })
+  const sessionState = options.sessionState != null ? upgradeSessionState(options.sessionState, { now }) : createSessionState({ now })
   const unsubscribeSessionState = sessionState.subscribe((sessionId, turn) => {
     registry.cancelWhere((owner) => owner?.sessionId === sessionId && (turn === '' || owner.turn === turn))
   })
@@ -285,10 +291,14 @@ export function createPredictorService(options) {
     }
   }
 
+  function offerStillValid(suggestionId) {
+    return typeof sessionState.isOfferValid === 'function' ? sessionState.isOfferValid(suggestionId) : true
+  }
+
   function cachedOffer(cacheKey) {
     const entry = resultCache.get(cacheKey)
     if (entry === undefined) return undefined
-    if (entry.expiresAt <= now() || (typeof entry.suggestionId === 'string' && !sessionState.isOfferValid(entry.suggestionId))) {
+    if (entry.expiresAt <= now() || (typeof entry.suggestionId === 'string' && !offerStillValid(entry.suggestionId))) {
       resultCache.delete(cacheKey)
       return undefined
     }
@@ -304,7 +314,7 @@ export function createPredictorService(options) {
       if (entry === null || typeof entry !== 'object') return false
       if (typeof entry.text !== 'string' || entry.text === '') return false
       if (typeof entry.expiresAt !== 'number' || entry.expiresAt <= nowMs) return false
-      if (typeof entry.suggestionId === 'string' && entry.suggestionId !== '' && !sessionState.isOfferValid(entry.suggestionId)) {
+      if (typeof entry.suggestionId === 'string' && entry.suggestionId !== '' && !offerStillValid(entry.suggestionId)) {
         return false
       }
       return true
@@ -1090,8 +1100,9 @@ export function createPredictorService(options) {
       return await dispatch(operation, body, signal)
     } catch (error) {
       // 任何依赖抛错都回一个可解析的 JSON 错误；不让宿主把它变成“400 + 空响应体”。
+      const errorName = error instanceof Error && typeof error.name === 'string' && error.name !== '' ? error.name.slice(0, 40) : 'Error'
       diagnostics.count('requestsRejected')
-      diagnostics.record('internal-error', { operation: operation === '' ? 'unknown' : operation, reason: 'internal-error' })
+      diagnostics.record('internal-error', { operation: operation === '' ? 'unknown' : operation, reason: 'internal-error', errorName })
       return operationError(operation === '' ? 'unknown' : operation, 'internal-error', 'the plugin failed to handle this request', 500)
     }
   }

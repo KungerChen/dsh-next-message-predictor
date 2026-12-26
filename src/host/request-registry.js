@@ -22,7 +22,8 @@
 export const MAX_MANUAL_PER_TURN = 3
 
 /** Create one registry instance for one plugin fiber. */
-export function createRequestRegistry() {
+export function createRequestRegistry(options = {}) {
+  const onProductionError = typeof options?.onProductionError === 'function' ? options.onProductionError : null
   /** @type {Map<string, Production>} cacheKey -> production */
   const productions = new Map()
   /** @type {Map<string, {production:Production, waiters:Set<() => boolean>}>} */
@@ -99,7 +100,12 @@ export function createRequestRegistry() {
     productions.set(cacheKey, production)
     production.result = Promise.resolve()
       .then(() => run(production.abort.signal))
-      .catch(() => ({ kind: 'unavailable', reason: production.abort.signal.aborted ? 'cancelled' : 'internal-error' }))
+      .catch((error) => {
+        if (!production.abort.signal.aborted && onProductionError !== null) {
+          try { onProductionError(error) } catch { /* diagnostics must never throw */ }
+        }
+        return { kind: 'unavailable', reason: production.abort.signal.aborted ? 'cancelled' : 'internal-error' }
+      })
       .finally(() => {
         production.settled = true
         if (productions.get(cacheKey) === production) productions.delete(cacheKey)

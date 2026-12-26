@@ -279,6 +279,23 @@ function newStore() {
   }
 }
 
+function normalizeLedgerStore(store) {
+  if (store.state == null || typeof store.state !== 'object') store.state = emptyState()
+  if (!(store.reserveBackups instanceof Map)) store.reserveBackups = new Map()
+  if (typeof store.loaded !== 'boolean') store.loaded = false
+  if (store.loadPromise === undefined) store.loadPromise = null
+  if (store.mutations == null || typeof store.mutations.then !== 'function') store.mutations = Promise.resolve()
+  if (typeof store.loadState !== 'string') store.loadState = 'ok'
+  if (typeof store.loadError !== 'string') store.loadError = ''
+  if (typeof store.persistFailed !== 'boolean') store.persistFailed = false
+  if (typeof store.persistError !== 'string') store.persistError = ''
+  if (typeof store.persistPending !== 'boolean') store.persistPending = false
+  if (typeof store.modelPaused !== 'boolean') store.modelPaused = false
+  if (store.pausePromise === undefined) store.pausePromise = null
+  if (typeof store.pausePersistError !== 'string') store.pausePersistError = ''
+  return store
+}
+
 function sharedStore(filePath) {
   let stores = globalThis[SHARED_STORES]
   if (!(stores instanceof Map)) {
@@ -289,6 +306,8 @@ function sharedStore(filePath) {
   if (store === undefined) {
     store = newStore()
     stores.set(filePath, store)
+  } else {
+    normalizeLedgerStore(store)
   }
   return store
 }
