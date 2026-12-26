@@ -133,11 +133,14 @@ test('Stage 1 (N07/N08/R39): dual-window shared call & 0/1/2 exiting windows wit
       let releaseModel
       const modelReady = new Promise((resolve) => { releaseModel = resolve })
       let modelCalls = 0
+      let markModelStarted
+      const modelStarted = new Promise((resolve) => { markModelStarted = resolve })
       const modelProvider = {
         resolveRoute: () => ({ ok: true, provider: 'deepseek-official', model: 'deepseek-flash', source: 'fixed' }),
         previewRoute: () => ({ ok: true, provider: 'deepseek-official', model: 'deepseek-flash', source: 'fixed' }),
         async produce() {
           modelCalls += 1
+          markModelStarted()
           await modelReady
           return {
             kind: 'raw',
@@ -166,13 +169,14 @@ test('Stage 1 (N07/N08/R39): dual-window shared call & 0/1/2 exiting windows wit
       })
       const p1 = service.handle({ schemaVersion: 1, operation: 'predict', requestId: `r1-${exitCount}`, viewId: 'v1', anchor, trigger: 'auto' })
       const p2 = service.handle({ schemaVersion: 1, operation: 'predict', requestId: `r2-${exitCount}`, viewId: 'v2', anchor, trigger: 'auto' })
-      await new Promise((r) => setTimeout(r, 20))
+      await modelStarted
+      await new Promise((r) => setTimeout(r, 10))
       if (exitCount >= 1) await service.handle({ schemaVersion: 1, operation: 'release', requestId: `r1-${exitCount}` })
       if (exitCount >= 2) await service.handle({ schemaVersion: 1, operation: 'release', requestId: `r2-${exitCount}` })
       releaseModel()
       await Promise.all([p1, p2])
       // Allow background production finish (when all waiters left) to settle ledger & recordCall
-      await new Promise((r) => setTimeout(r, 30))
+      await new Promise((r) => setTimeout(r, 50))
       await results.flush()
       const summary = await results.summary(7)
       assert.equal(modelCalls, 1, `exitCount=${exitCount}: model called once`)

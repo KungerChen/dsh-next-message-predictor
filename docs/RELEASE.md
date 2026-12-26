@@ -5,11 +5,11 @@
 | 字段 | 值 |
 |---|---|
 | 包名 | `dsh-next-message-predictor` |
-| 版本 | `0.8.0`，2026-12-14 已发布。[GitHub Release](https://github.com/KungerChen/dsh-next-message-predictor/releases/tag/v0.8.0) · [变更日志](../CHANGELOG.md)。上一版 `0.7.0` 已于 2026-11-16 发布。[GitHub Release](https://github.com/KungerChen/dsh-next-message-predictor/releases/tag/v0.7.0) |
-| 目标 DSH | `>=0.2.2-rc.1 <0.4.0`（实测范围见 [兼容性](COMPATIBILITY.md)；已在 `0.2.2-rc.3` 与 `0.3.0-rc.2` 上验证） |
-| 提示词版本 | `nmp-p2-v3`（结果缓存键的一部分） |
+| 版本 | `0.9.0`，2026-12-26 已打标签并推送。[GitHub Release](https://github.com/KungerChen/dsh-next-message-predictor/releases/tag/v0.9.0) · [变更日志](../CHANGELOG.md)。上一版 `0.8.0` 已于 2026-12-14 发布。[GitHub Release](https://github.com/KungerChen/dsh-next-message-predictor/releases/tag/v0.8.0) |
+| 目标 DSH | `>=0.2.2-rc.1 <0.4.0`（实测范围见 [兼容性](COMPATIBILITY.md)；已在 `0.2.2-rc.3`、`0.3.0-rc.2` 与 `0.3.0-rc.5` 上验证） |
+| 提示词版本 | `nmp-v4-short`（结果缓存键的一部分） |
 | 构建 | `scripts/build-client.mjs` 生成 `lib/client.js`、`lib/build-manifest.json` 和 `src/shared/build-id.js`。Host 入口为 `lib/index.js`。 |
-| 0.8.0 分发文件 | `lib/index.js`、`lib/client.js`、`lib/build-manifest.json`、`scripts/build-client.mjs`、`src/`、`cordis.patch.yml`、`locale/*.json`、`icon.svg`、`README.md`、`README.<语言>.md`、`CHANGELOG.md`、`LICENSE`、`NOTICE`（`package.json` 的 `files`；不含 `test/`、`tools/`、`eval/`、`docs/`） |
+| 0.9.0 分发文件 | `lib/index.js`、`lib/client.js`、`lib/build-manifest.json`、`scripts/build-client.mjs`、`src/`、`cordis.patch.yml`、`locale/*.json`、`icon.svg`、`README.md`、`README.<语言>.md`、`CHANGELOG.md`、`LICENSE`、`NOTICE`（`package.json` 的 `files`；不含 `test/`、`tools/`、`eval/`、`docs/`） |
 | 分发方式 | GitHub 或本地目录安装（`package.json` 标记 `private`） |
 
 ## 发版步骤
@@ -19,6 +19,19 @@
 3. `npm run check`（构建 + 测试 + 语法检查）。构建会拒绝不一致的版本号。
 4. 在隔离 profile 上跑端到端矩阵（[DEVELOPMENT.md](DEVELOPMENT.md#端到端验证隔离-profile)）。
 5. 提交、打标签 `v<版本>`、推送。
+
+<a id="release-validation-090"></a>
+
+## 0.9.0 的验证
+
+| 验证层次 | 结果 |
+|---|---|
+| 本地正式检查 | 完整 `npm run check` **460/460 通过、0 失败/0 跳过**；build、九语言 README 一致性、无本机路径校验与两项语法检查均通过。 |
+| 真实模型隔离评测（DSH `0.3.0-rc.5`） | 全量本地会话零泄漏切分 Dev 37 / Val 27 / Holdout 39（`deepseek-official/deepseek-flash`, `effort: off`）。封存 Holdout（仅开封一次）：等价命中 `15.4%`（vs `0.8.0` `7.7%`，+7.69pp）、覆盖率 `92.3%`（+7.69pp）、越权违规 `0`（vs `0.8.0` 全 103 条共 9 次）、反事实红队 `10/10`、P95 延迟 `723ms`（100.1%）、总输入 Token `98.7%`。§05 主前缀受控 KV 缓存实验达 `89.33%` 命中率（默认关闭 opt-in）。 |
+| 隔离 Web E2E（DSH `0.3.0-rc.5` + mock） | Host `status` 6/6、`p1-e2e` **13/13**、`p2-e2e` **9/9**、`web-session-sync-e2e` **10/10**、`phrases-e2e` **18/19**（`no-local` 实证 R37 自动单字段严格拒绝多候选数组）。 |
+| 隔离原生 Desktop E2E（DSH `0.3.0-rc.5` + mock） | `desktop-electron-layout` **11/11**（正常/窄窗口/150% 缩放零重叠零裁剪）、`desktop-session-e2e` **9/9**、`desktop-focus-e2e` **4/4**；`desktop-display-e2e` 因新建 `userData` 首次欢迎弹窗超时未计为通过。 |
+| 恢复与回退演练 | `test/v4-n22-rollback.test.mjs` **3/3**（账本损坏暂停/确认重建、0.8.0 配置/账本/去重/无正文日志兼容与 `build-manifest` 校验）。 |
+| 未验证 / 待验收 | 物理键鼠、系统中文输入法、原生多窗口、OS DPI 切换与日常长周期使用待用户实机验收；Codex 同台对比属外部不可观测（未验证）；Holdout 样本量 `n = 39` 的统计置信边界已如实记录于 [V4.0 五阶段施工记录](maintenance/20261226-v4-five-stage.md#20261226-v4-five-stage)。 |
 
 <a id="release-validation-080"></a>
 
