@@ -150,7 +150,7 @@ test('P2 happy path: context -> ledger reserve -> model -> strict JSON -> offer'
   assert.ok(ledger.settleCalls.length >= 1)
   assert.equal(modelProvider.calls.length, 1)
   const call = modelProvider.calls[0]
-  assert.ok(call.system.includes('下一条用户消息预测器'))
+  assert.ok(call.system.includes('最可能亲自输入的下一条消息'))
   assert.ok(call.input.includes('请检查原因'))
   assert.ok(call.signal !== undefined && call.signal !== null)
   const status = await service.handle({ schemaVersion: 1, operation: 'status' })
@@ -332,7 +332,7 @@ test('status reports P2 route, prompt version and budget', async () => {
   const response = await service.handle({ schemaVersion: 1, operation: 'status' })
   const value = response.body.value
   assert.equal(value.mode, 'model')
-  assert.equal(value.promptVersion, 'nmp-p2-v3')
+  assert.equal(value.promptVersion, 'nmp-v4-short')
   assert.equal(value.route.provider, 'p')
   assert.equal(value.modelMode, 'fixed')
   assert.ok(value.budget.requests >= 0)

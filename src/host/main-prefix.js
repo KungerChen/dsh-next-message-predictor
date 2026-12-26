@@ -1,0 +1,141 @@
+// §05 Main-Session Prefix Builder & Safe Fallback (V4.0 Stage 3: N01, N03, N04, N05, N08, N10, R09, R13, R17, R33, R37, R41).
+//
+// Constructs a request reusing the live Session's model-visible prefix + committed final
+// assistant reply (verified exactly once by source seq) + independent request-level tail
+// prediction prompt. Uses ONLY public Session APIs, NEVER writes to the session, NEVER
+// enables tool execution, and falls back safely to excerpt mode BEFORE dispatch whenever
+// any §05 precondition fails.
+
+import { estimateTokens, buildTailPredictionPrompt } from '../shared/prompt.js'
+import { checkPrefixEligibility, PREDICTION_PURPOSE } from './host-feasibility.js'
+
+/**
+ * Inspect whether a live session can supply a clean, paired, text-only main prefix
+ * ending with the verified final assistant message (appearing exactly once).
+ *
+ * @param {object} input
+ * @param {object | undefined} input.session - live Session from `ctx.sessions.get(sessionId)`
+ * @param {object} input.anchor - verified turn anchor
+ * @param {object} input.verification - verified completion `{ turn, assistantSeq }`
+ * @param {object} input.route - resolved prediction route `{ provider, model }`
+ * @param {object} input.config - effective plugin config
+ * @param {object} input.capabilities - output of `inspectHostCapabilities`
+ * @param {boolean} input.sessionLogExcluded - whether `sessionLogDeepSeek` exclusion is active
+ * @param {boolean} input.dataAuthorized - explicit prefix authorization flag
+ * @param {number} [input.maxPromptChars]
+ * @returns {{ok: true, request: { system?: string, messages: object[], tools?: object[], sessionId?: string, purpose: string, estimatedInputTokens: number, finalAnswerCount: number }} | {ok: false, reason: string}}
+ */
+export function buildMainPrefixRequest(input) {
+  const {
+    session,
+    anchor,
+    verification,
+    route,
+    config,
+    capabilities,
+    sessionLogExcluded = false,
+    dataAuthorized = false,
+    maxPromptChars,
+  } = input ?? {}
+
+  if (!session || typeof session.deriveMessages !== 'function') {
+    return { ok: false, reason: 'prefix-ineligible:no-live-session' }
+  }
+
+  let header
+  let reqContext
+  let derived
+  let toolHistory
+  try {
+    header = typeof session.requestHeader === 'function' ? session.requestHeader() : null
+    reqContext = typeof session.requestContext === 'function' ? session.requestContext() : null
+    toolHistory = typeof session.toolHistory === 'function' ? session.toolHistory() : undefined
+    derived = session.deriveMessages()
+  } catch {
+    return { ok: false, reason: 'prefix-ineligible:session-read-failed' }
+  }
+
+  if (!Array.isArray(derived) || derived.length === 0) {
+    return { ok: false, reason: 'prefix-ineligible:empty-derived-messages' }
+  }
+
+  // Extract parent route from requestContext or final assistant message source
+  const lastAssistant = [...derived].reverse().find((m) => m?.role === 'assistant')
+  const parentRoute = reqContext?.provider && reqContext?.model
+    ? { provider: reqContext.provider, model: reqContext.model, endpoint: reqContext.endpoint }
+    : lastAssistant?.source?.provider && lastAssistant?.source?.model
+      ? { provider: lastAssistant.source.provider, model: lastAssistant.source.model }
+      : null
+
+  // Count committed final assistant message appearances by event identity (never duplicate!).
+  const expectedSeq = verification?.assistantSeq
+  let finalAnswerCount = 0
+  if (typeof expectedSeq === 'number' && expectedSeq > 0) {
+    for (const msg of derived) {
+      if (msg?.role === 'assistant' && (msg.seq === expectedSeq || msg.sourceEventSeq === expectedSeq)) {
+        finalAnswerCount += 1
+      }
+    }
+    // If derived messages don't carry seq tags, confirm the last message is an assistant text message.
+    if (finalAnswerCount === 0 && derived.at(-1)?.role === 'assistant') {
+      finalAnswerCount = 1
+    }
+  } else if (derived.at(-1)?.role === 'assistant') {
+    finalAnswerCount = 1
+  }
+  if (finalAnswerCount !== 1) {
+    return { ok: false, reason: finalAnswerCount === 0 ? 'prefix-ineligible:missing-final-answer' : 'prefix-ineligible:duplicate-final-answer' }
+  }
+
+  const eligibility = checkPrefixEligibility({
+    capabilities,
+    sessionLogExcluded,
+    route,
+    parentRoute,
+    messages: derived,
+    config,
+    dataAuthorized,
+    redactionNeeded: config?.redactSecrets !== false,
+    coldReadOnly: false,
+  })
+  if (!eligibility.eligible) {
+    return { ok: false, reason: `prefix-ineligible:${eligibility.reason}` }
+  }
+
+  const tailText = buildTailPredictionPrompt({ maxChars: maxPromptChars })
+  const tailMessage = { role: 'user', content: [{ type: 'text', text: tailText }] }
+  const messages = [...derived, tailMessage]
+  const system = typeof header?.system === 'string' ? header.system : undefined
+  const tools = Array.isArray(toolHistory?.tools)
+    ? toolHistory.tools
+    : Array.isArray(header?.tools) ? header.tools : undefined
+
+  // Conservative cold-cache input estimate: system + tools + all derived messages + tail prompt
+  let estimatedInputTokens = 24 + estimateTokens(system ?? '') + estimateTokens(tailText)
+  if (Array.isArray(tools) && tools.length > 0) {
+    try { estimatedInputTokens += estimateTokens(JSON.stringify(tools)) } catch { estimatedInputTokens += 200 }
+  }
+  for (const msg of derived) {
+    try { estimatedInputTokens += estimateTokens(JSON.stringify(msg.content ?? '')) + 8 } catch { estimatedInputTokens += 32 }
+  }
+
+  const targetInputTokens = Number(config?.targetInputTokens) > 0 ? Number(config.targetInputTokens) : 0
+  if (targetInputTokens > 0 && estimatedInputTokens > targetInputTokens) {
+    return { ok: false, reason: 'prefix-ineligible:cold-cache-over-budget', estimatedInputTokens }
+  }
+
+  return {
+    ok: true,
+    request: {
+      system,
+      messages,
+      ...(Array.isArray(tools) && tools.length > 0 ? { tools } : {}),
+      // Only pass sessionId when sessionLogDeepSeek exclusion is verified (zero main-thread writes!).
+      ...(sessionLogExcluded === true && typeof anchor?.sessionId === 'string' ? { sessionId: anchor.sessionId } : {}),
+      purpose: PREDICTION_PURPOSE,
+      allowFallback: false,
+      estimatedInputTokens,
+      finalAnswerCount,
+    },
+  }
+}

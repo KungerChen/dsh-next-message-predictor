@@ -23,7 +23,7 @@ import { createPersistentLedger } from './budget-ledger.js'
 import { createResultsLog } from './results-log.js'
 import { createPredictorService } from './predictor-service.js'
 import { sessionStateForHost } from './session-state.js'
-import { PREDICTION_PURPOSE } from './host-feasibility.js'
+import { inspectHostCapabilities, PREDICTION_PURPOSE } from './host-feasibility.js'
 
 /**
  * Required host service: the browser HTTP carrier. Declaring it makes the
@@ -93,14 +93,17 @@ export function apply(ctx, rawConfig) {
   // §05 / Stage 1–2 host contract: exclude prediction auxiliary calls from DeepSeek session-log uploads
   // so passing sessionId never appends `session-log-deepseek/delivery-accepted` to the main session.
   const sessionLogDeepSeek = safeGet(ctx, 'sessionLogDeepSeek')
+  let sessionLogExcluded = false
   if (typeof sessionLogDeepSeek?.registerExclusion === 'function') {
     try {
       const disposeExclusion = sessionLogDeepSeek.registerExclusion((upload) => upload?.purpose === PREDICTION_PURPOSE)
+      sessionLogExcluded = true
       if (typeof disposeExclusion === 'function') ctx.effect(() => disposeExclusion, 'next-message-predictor: session-log exclusion')
     } catch {
       /* optional host service */
     }
   }
+  const hostCapabilities = inspectHostCapabilities(ctx)
 
   // 持久结果记录（O01）：每次请求一行，无正文；用户下一条消息只写匹配分数。
   const resultsLog = createResultsLog({
@@ -161,6 +164,13 @@ export function apply(ctx, rawConfig) {
     ledger,
     results: resultsLog,
     sessionState: sessionStateForHost(adapter.connection, profileDirectory(ctx)),
+    getSession: (sessionId) => {
+      const sessions = safeGet(ctx, 'sessions')
+      if (sessions === undefined || sessions === null || typeof sessions.get !== 'function') return undefined
+      try { return sessions.get(sessionId) } catch { return undefined }
+    },
+    hostCapabilities,
+    sessionLogExcluded,
     onConfigChange: (config) => {
       liveConfig = config
     },

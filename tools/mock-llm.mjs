@@ -97,7 +97,11 @@ function summarizeChatRequest(body) {
 function isPredictorRequest(body) {
   try {
     const text = JSON.stringify(body ?? {})
-    return text.includes('下一条用户消息预测器')
+    return (
+      text.includes('下一条用户消息预测器') ||
+      text.includes('最可能亲自输入的下一条消息') ||
+      text.includes('只完成一次下一条用户消息预测')
+    )
   } catch {
     return false
   }

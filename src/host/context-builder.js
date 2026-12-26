@@ -510,6 +510,9 @@ export function extractTurnConstraints(messages, options = {}) {
 
 const TRUNCATION_MARKER = '\n[…内容因长度限制被截断…]\n'
 
+/** 识别单条长消息中不可丢弃的限制、否定、失败结论或编号选项片段（N03 / F02 / R14 / R34）。 */
+const CRITICAL_CLAUSE_RE = /(?:不要|先别|别|暂不|暂不要|禁止|不得|不准|不能合并|只评审|只改|仅改|测试失败|失败|报错|方案\s*[A-D1-4]|选项\s*[A-D1-4]|(?:^|[。；;\n])\s*[1-4][.、)])/u
+
 /** 按 grapheme 截断；保留开头与结尾，中间放显式标记。 */
 function truncateText(text, maxGraphemes, headRatio) {
   const chars = Array.from(text)
@@ -521,6 +524,52 @@ function truncateText(text, maxGraphemes, headRatio) {
     text: chars.slice(0, head).join('') + TRUNCATION_MARKER + chars.slice(chars.length - tail).join(''),
     truncated: true,
   }
+}
+
+/**
+ * N03 关键证据保底截断：当长消息中段包含用户限制、失败结论或被引用列表时，
+ * 优先保住中段关键短句再分配头尾，避免中段“暂时不要发布”“两项测试失败，不能合并”被切掉（R14/R34）。
+ */
+function smartTruncateText(text, maxGraphemes, headRatio) {
+  const chars = Array.from(text)
+  if (chars.length <= maxGraphemes) return { text, truncated: false }
+  const total = Math.max(2, maxGraphemes)
+  const head = Math.max(1, Math.floor(total * headRatio))
+  const tail = Math.max(1, total - head)
+  const middle = chars.slice(head, chars.length - tail).join('')
+  if (!CRITICAL_CLAUSE_RE.test(middle)) {
+    return truncateText(text, maxGraphemes, headRatio)
+  }
+  // Extract compact critical clauses from middle (split by sentence boundary)
+  const sentences = middle.split(/(?<=[。！？.!?\n；;])/u).map((s) => s.trim()).filter(Boolean)
+  const critical = sentences.filter((s) => CRITICAL_CLAUSE_RE.test(s))
+  if (critical.length === 0) return truncateText(text, maxGraphemes, headRatio)
+  const preservedMid = critical.join(' ')
+  const midChars = Array.from(preservedMid)
+  const midCap = Math.min(midChars.length, Math.max(24, Math.floor(total * 0.4)))
+  const midSlice = midChars.slice(0, midCap).join('')
+  const rem = Math.max(2, total - midCap)
+  const newHead = Math.max(1, Math.floor(rem * headRatio))
+  const newTail = Math.max(1, rem - newHead)
+  return {
+    text: chars.slice(0, newHead).join('') + TRUNCATION_MARKER + midSlice + TRUNCATION_MARKER + chars.slice(chars.length - newTail).join(''),
+    truncated: true,
+  }
+}
+
+/** 用户消息是否带有需要跨轮保留的约束/限制/决策。 */
+function hasRestrictionOrDecision(text) {
+  return typeof text === 'string' && /(?:不要|先别|别|暂不|暂不要|禁止|不得|不准|只评审|仅评审|只改|仅改|只看|只允许|先给方案|先跑.*再|选方案|就第|按方案)/u.test(text)
+}
+
+/** 最近用户消息是否在回指前文助手给出的选项/列表/方案（R34 镜像测试）。 */
+function referencesEarlierAssistantList(text) {
+  return typeof text === 'string' && /(?:第[一二三四1234]项|第[一二三四1234]个|方案\s*[A-D1-4]|选项\s*[A-D1-4]|按这个来|继续|就这个|上述|上面|前面)/iu.test(text)
+}
+
+/** 助手回复是否包含结构化选项列表或关键失败/验收结论。 */
+function hasReferencedListOrConclusion(text) {
+  return typeof text === 'string' && /(?:(?:^|\n)\s*[1-4A-D][.、):：]|方案\s*[A-D1-4]|选项\s*[A-D1-4]|测试失败|不能合并|待确认|未通过)/u.test(text)
 }
 
 /** 按回合切分消息：assistant 结束一个回合；同回合多条用户消息合并保留。 */
@@ -564,14 +613,17 @@ export function trimMessages(messages, limits) {
   const maxMessages = clampInt(limits?.maxMessages, 1, 40, 12)
   const maxCodePoints = clampInt(limits?.maxCodePoints, 200, 100000, 6000)
   const targetTokens = clampInt(limits?.targetInputTokens, 100, 1000000, 2000)
+  const strategy = limits?.strategy === 'legacy' ? 'legacy' : 'enhanced'
+  const promptOptions = limits?.promptOptions
   const recentUserChars = clampInt(limits?.recentUserChars, 120, 2000, 600)
   const earlierUserChars = clampInt(limits?.earlierUserChars, 80, 1000, 300)
-  const earlierUserCount = clampInt(limits?.earlierUserCount, 0, 8, 2)
+  const earlierUserCount = clampInt(limits?.earlierUserCount, 0, 8, strategy === 'enhanced' ? 4 : 2)
   const finalAssistantChars = clampInt(limits?.finalAssistantChars, 200, 4000, 1200)
   const earlierAssistantChars = clampInt(limits?.earlierAssistantChars, 100, 2000, 600)
   const finalHeadRatio = 0.3
   const list = Array.isArray(messages) ? messages : []
   const turns = splitTurns(list)
+  const clip = strategy === 'enhanced' ? smartTruncateText : truncateText
 
   let finalIndex = -1
   for (let i = turns.length - 1; i >= 0; i -= 1) {
@@ -619,7 +671,7 @@ export function trimMessages(messages, limits) {
     const input = buildPredictionInput(candidates, { turnFacts: limits?.turnFacts })
     return {
       input,
-      estimatedTokens: estimateEnvelopeTokens(input),
+      estimatedTokens: estimateEnvelopeTokens(input, promptOptions),
       messageTokens: estimateTokens(input),
       codePoints: candidates.reduce((sum, message) => sum + Array.from(message.text).length, 0),
       userMessages: candidates.filter((message) => message.role === 'user').length,
@@ -657,34 +709,78 @@ export function trimMessages(messages, limits) {
     let truncated = false
     // 1) 保底名额：最近用户 + 最终助手；maxMessages === 1 时只留助手（结果必须以助手结尾）。
     const baseSlots = maxMessages >= 2 && recentUserTurn >= 0 ? 2 : 1
-    const finalAssistant = truncateText(finalTurn.assistant, plan.finalAssistantLimit, finalHeadRatio)
+    const finalAssistant = clip(finalTurn.assistant, plan.finalAssistantLimit, finalHeadRatio)
     if (finalAssistant.truncated) truncated = true
     assistants.set(finalIndex, finalAssistant.text)
     if (baseSlots === 2) {
-      const clipped = truncateText(turns[recentUserTurn].user, Math.max(120, recentUserChars), 0.4)
+      const clipped = clip(turns[recentUserTurn].user, Math.max(120, recentUserChars), 0.4)
       if (clipped.truncated) truncated = true
       users.set(recentUserTurn, clipped.text)
     }
     let current = flatten(users, assistants)
     if (!withinLimits(current, measure(current)) && baseSlots === 2) {
-      // 最近用户太长：逐步收紧用户配额，尽量同时保住最近用户与最终助手。
-      // 都不行时不在这里丢掉用户，交给下面的硬截断分支按 token/码点切分。
-      for (const userLimit of [300, 160, 80, 40, 20]) {
-        const tightened = truncateText(turns[recentUserTurn].user, Math.min(userLimit, recentUserChars), 0.4)
-        if (tightened.truncated) truncated = true
-        users.set(recentUserTurn, tightened.text)
-        current = flatten(users, assistants)
-        if (withinLimits(current, measure(current))) break
+      if (strategy === 'enhanced') {
+        // N03 / F02 / R34: Under tight budget, balance final assistant BEFORE squeezing recent user
+        // so a 458-cp user message containing "暂不推送" isn't crushed to 56 chars while assistant keeps 1,200!
+        const recentUserFull = turns[recentUserTurn].user
+        const recentUserLen = Array.from(recentUserFull).length
+        const userWant = Math.min(recentUserLen, Math.max(120, recentUserChars))
+        const balancedAssistantSteps = [
+          Math.min(plan.finalAssistantLimit, 900),
+          Math.min(plan.finalAssistantLimit, 720),
+          Math.min(plan.finalAssistantLimit, 560),
+          Math.min(plan.finalAssistantLimit, 420),
+        ]
+        for (const aLim of balancedAssistantSteps) {
+          const aClip = clip(finalTurn.assistant, aLim, finalHeadRatio)
+          const uClip = clip(recentUserFull, userWant, 0.4)
+          assistants.set(finalIndex, aClip.text)
+          users.set(recentUserTurn, uClip.text)
+          current = flatten(users, assistants)
+          if (withinLimits(current, measure(current))) {
+            if (aClip.truncated || uClip.truncated) truncated = true
+            break
+          }
+        }
+      }
+      if (!withinLimits(current, measure(current))) {
+        // 最近用户仍超长：逐步收紧用户配额，尽量同时保住最近用户与最终助手。
+        for (const userLimit of [300, 160, 80, 40, 20]) {
+          const tightened = clip(turns[recentUserTurn].user, Math.min(userLimit, recentUserChars), 0.4)
+          if (tightened.truncated) truncated = true
+          users.set(recentUserTurn, tightened.text)
+          current = flatten(users, assistants)
+          if (withinLimits(current, measure(current))) break
+        }
       }
     }
 
-    // 2) 更早的用户消息：由近到远，受条数、码点与 token 预算约束。
+    // 2) 更早的用户消息：enhanced 优先保住仍有效的限制/决策轮（包括首轮限制，R14），再由近到远补齐。
     if (plan.includeEarlierUsers) {
+      const candidateIndices = []
+      if (strategy === 'enhanced') {
+        // First pass: earliest/latest restriction-bearing user turns within scan window
+        for (let i = 0; i < finalIndex; i += 1) {
+          if (turns[i].user !== null && !users.has(i) && hasRestrictionOrDecision(turns[i].user)) {
+            candidateIndices.push(i)
+          }
+        }
+        // Second pass: remaining user turns from recent to old
+        for (let i = finalIndex - 1; i >= 0; i -= 1) {
+          if (turns[i].user !== null && !users.has(i) && !candidateIndices.includes(i)) {
+            candidateIndices.push(i)
+          }
+        }
+      } else {
+        for (let i = finalIndex - 1; i >= 0; i -= 1) {
+          if (turns[i].user !== null && !users.has(i)) candidateIndices.push(i)
+        }
+      }
       let added = 0
-      for (let i = finalIndex - 1; i >= 0 && added < earlierUserCount; i -= 1) {
-        if (turns[i].user === null || users.has(i)) continue
+      for (const i of candidateIndices) {
+        if (added >= earlierUserCount) break
         const scaled = Math.max(120, Math.round(earlierUserChars * plan.earlierUserLimitScale))
-        const clipped = truncateText(turns[i].user, scaled, 0.4)
+        const clipped = clip(turns[i].user, scaled, 0.4)
         users.set(i, clipped.text)
         const candidate = flatten(users, assistants)
         if (!withinLimits(candidate, measure(candidate))) {
@@ -696,11 +792,21 @@ export function trimMessages(messages, limits) {
       }
     }
 
-    // 3) 更早的助手回答：在剩余名额与预算内由近到远加入。
+    // 3) 更早的助手回答：enhanced 当最近用户在回指列表/方案时，优先保住含选项列表或失败结论的助手轮（R34 镜像）。
+    const needAssistantList = strategy === 'enhanced' && recentUserTurn >= 0 && referencesEarlierAssistantList(turns[recentUserTurn].user)
+    const assistantOrder = []
+    if (needAssistantList) {
+      for (let i = finalIndex - 1; i >= 0; i -= 1) {
+        if (turns[i].assistant !== null && hasReferencedListOrConclusion(turns[i].assistant)) assistantOrder.push(i)
+      }
+    }
     for (let i = finalIndex - 1; i >= 0; i -= 1) {
+      if (turns[i].assistant !== null && !assistantOrder.includes(i)) assistantOrder.push(i)
+    }
+    for (const i of assistantOrder) {
       const text = turns[i].assistant
       if (text === null) continue
-      const clipped = truncateText(text, earlierAssistantChars, finalHeadRatio)
+      const clipped = clip(text, earlierAssistantChars, finalHeadRatio)
       assistants.set(i, clipped.text)
       const candidate = flatten(users, assistants)
       if (!withinLimits(candidate, measure(candidate))) {
@@ -746,7 +852,7 @@ export function trimMessages(messages, limits) {
   // 最终助手回答，并按上限硬截断。字符上限与条数上限一定守住；token 上限在扣掉
   // 固定开销（系统提示词 + 框架文字）后还有余量时也守住，没有余量时发送最小片段并标记。
   const marker = Array.from(TRUNCATION_MARKER).length
-  const overheadTokens = estimateEnvelopeTokens(buildPredictionInput([], { turnFacts: limits?.turnFacts })) + 8
+  const overheadTokens = estimateEnvelopeTokens(buildPredictionInput([], { turnFacts: limits?.turnFacts }), promptOptions) + 8
   const roomChars = Math.floor(Math.max(0, targetTokens - overheadTokens) / 1.05)
   const budget = Math.max(MIN_EXCERPT_CHARS, Math.min(maxCodePoints, roomChars))
   const recentUser = recentUserTurn >= 0 ? turns[recentUserTurn].user : null
@@ -754,12 +860,12 @@ export function trimMessages(messages, limits) {
   const userBudget = includeUser ? Math.floor(budget * 0.4) : 0
   const minimal = []
   if (includeUser && recentUser !== null) {
-    minimal.push({ role: 'user', text: truncateText(recentUser, Math.max(20, userBudget - marker), 0.4).text })
+    minimal.push({ role: 'user', text: clip(recentUser, Math.max(20, userBudget - marker), 0.4).text })
   }
   const assistantBudget = includeUser ? budget - userBudget - marker : budget - marker
-  minimal.push({ role: 'assistant', text: truncateText(finalTurn.assistant, Math.max(20, assistantBudget), finalHeadRatio).text })
+  minimal.push({ role: 'assistant', text: clip(finalTurn.assistant, Math.max(20, assistantBudget), finalHeadRatio).text })
   const input = buildPredictionInput(minimal, { turnFacts: limits?.turnFacts })
-  const estimatedTokens = estimateEnvelopeTokens(input)
+  const estimatedTokens = estimateEnvelopeTokens(input, promptOptions)
   return {
     messages: minimal,
     input,
@@ -1198,11 +1304,12 @@ export function createSessionContextReader(options) {
    * @param {object} config - 生效配置。
    * @param {object} [completion] - 已复核的回合结束事件。
    * @param {AbortSignal} [signal] - 取消导入会话的模型查询。
+   * @param {{trimStrategy?: 'legacy' | 'enhanced', promptOptions?: object, turnFactsMode?: string}} [readOptions]
    * @returns {Promise<{ok:true, messages:object[], input:string, modelSelection:object|undefined, truncated:boolean,
    *   codePoints:number, estimatedTokens:number, redactions:number, source:string}
    *   | {ok:false, reason:string}>}
    */
-  async function read(anchor, config, completion, signal) {
+  async function read(anchor, config, completion, signal, readOptions) {
     const verified = completion ?? await verifyAnchor(anchor)
     if (!verified.ok) return verified
     const sessionQuery = getSessionQuery()
@@ -1250,15 +1357,21 @@ export function createSessionContextReader(options) {
         stats = null
       }
     }
-    const turnFactsMode = typeof config?.turnFactsMode === 'string' ? config.turnFactsMode : 'clues'
+    const turnFactsMode = typeof readOptions?.turnFactsMode === 'string'
+      ? readOptions.turnFactsMode
+      : typeof config?.turnFactsMode === 'string' ? config.turnFactsMode : 'clues'
     const turnFacts = config?.includeTurnFacts === false ? '' : formatTurnFacts(stats, { mode: turnFactsMode })
     const constraints = extractTurnConstraints(redacted, { evidenceStatus: 'readable' })
+    const trimStrategy = readOptions?.trimStrategy === 'legacy' || config?.trimStrategy === 'legacy' ? 'legacy' : 'enhanced'
+    const promptOptions = readOptions?.promptOptions
     // 裁剪。
     const trimmed = trimMessages(redacted, {
       maxMessages: config.contextMessages,
       maxCodePoints: config.maxContextCodePoints,
       targetInputTokens: config.targetInputTokens,
       turnFacts,
+      strategy: trimStrategy,
+      promptOptions,
     })
     if (trimmed.messages.length === 0) return { ok: false, reason: 'empty-context' }
     const lastTrimmed = trimmed.messages[trimmed.messages.length - 1]
@@ -1285,6 +1398,7 @@ export function createSessionContextReader(options) {
       redactions,
       turnFacts,
       turnStats: stats ?? { toolCalls: 0, fileWrites: 0, testRuns: 0 },
+      isLiveSession: live !== undefined && live !== null,
       source: 'sessionQuery.readSurface',
     }
   }

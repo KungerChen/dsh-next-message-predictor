@@ -192,11 +192,11 @@ test('B09a: empty budgetTimeZone resolves to the host system zone', () => {
 })
 
 test('prompt builder is frozen and versioned', () => {
-  assert.equal(PROMPT_VERSION, 'nmp-p2-v3')
+  assert.equal(PROMPT_VERSION, 'nmp-v4-short')
   const system = buildSystemPrompt()
-  assert.ok(system.includes('下一条用户消息预测器'))
+  assert.ok(system.includes('最可能亲自输入的下一条消息'))
   assert.ok(system.includes('{"suggestion":null}'))
-  assert.ok(system.includes('不得表态倾向'))
+  assert.ok(system.includes('不得新增执行、发布、付款、删除、提交或对外联系许可'))
   const input = buildPredictionInput([
     { role: 'user', text: '你好' },
     { role: 'assistant', text: '收到' },
@@ -286,15 +286,14 @@ test('system prompt: the single form is unchanged, the multi form asks for a lis
   const { buildSystemPrompt } = await import('../src/shared/prompt.js')
   const single = buildSystemPrompt()
   assert.equal(buildSystemPrompt({ candidates: 1 }), single)
-  assert.ok(single.includes('{"suggestion":"一条完整的用户消息"}'))
-  assert.ok(single.includes('给出多条候选'))
+  assert.ok(single.includes('{"suggestion":"用户会说的一句"}'))
+  assert.ok(!single.includes('{"suggestions":['))
   const multi = buildSystemPrompt({ candidates: 3 })
   assert.ok(multi.includes('{"suggestions":['))
   assert.ok(multi.includes('最多 3 条'))
-  assert.ok(!multi.includes('给出多条候选'))
   assert.ok(multi.includes('{"suggestion":null}'))
   // Every other rule is shared.
-  assert.ok(multi.includes('需要用户填写私人信息、确认审批或回答未知事实时，返回 null。'))
+  assert.ok(multi.includes('不得新增执行、发布、付款、删除、提交或对外联系许可'))
 })
 
 test('multiCandidates and habitSuggestions are boolean config fields that default to on', async () => {

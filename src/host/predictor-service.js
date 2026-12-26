@@ -47,7 +47,7 @@ import {
   validateTurnAnchor,
   validSessionVersion,
 } from '../shared/protocol.js'
-import { normalizePhraseKey, parseCandidatesJson, validateSuggestionText } from '../shared/output-validation.js'
+import { normalizePhraseKey, parseCandidatesJson, parsePredictionJson, validateSuggestionText } from '../shared/output-validation.js'
 import { buildManualSuffix, buildSystemPrompt, estimateTokens, PROMPT_VERSION } from '../shared/prompt.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { NO_REASONING_EFFORTS } from './budget-ledger.js'
@@ -58,6 +58,7 @@ import { classifyDisplayDecision, semanticViolation } from './semantic-filter.js
 import { createSessionState } from './session-state.js'
 import { sanitizeReasonCode } from './usage-accounting.js'
 import { trimMessages } from './context-builder.js'
+import { buildMainPrefixRequest } from './main-prefix.js'
 
 const REQUEST_MEMORY_MS = 30 * 1000
 const MAX_REQUEST_MEMORY = 200
@@ -175,6 +176,22 @@ export function createPredictorService(options) {
   const ledger = options.ledger !== undefined && options.ledger !== null ? options.ledger : null
   /** O01：持久化结果记录（可缺省，测试注入）。 */
   const results = options.results !== undefined && options.results !== null ? options.results : null
+  const getSession = typeof options.getSession === 'function' ? options.getSession : () => undefined
+  const hostCapabilities = options.hostCapabilities ?? null
+  const sessionLogExcluded = options.sessionLogExcluded === true
+  const runtimeOptions = options.runtimeOptions !== null && typeof options.runtimeOptions === 'object' ? options.runtimeOptions : {}
+
+  function activeStrategy(config) {
+    return {
+      trimStrategy: runtimeOptions.trimStrategy ?? (config?.trimStrategy === 'legacy' ? 'legacy' : 'enhanced'),
+      promptVariant: runtimeOptions.promptVariant === 'v3' ? 'v3' : 'v4-short',
+      maxPromptChars: Number.isInteger(runtimeOptions.maxPromptChars) && runtimeOptions.maxPromptChars > 0 ? runtimeOptions.maxPromptChars : 40,
+      turnFactsMode: typeof runtimeOptions.turnFactsMode === 'string' ? runtimeOptions.turnFactsMode : 'clues',
+      strictSingleField: runtimeOptions.strictSingleField !== false,
+      mainPrefixEnabled: runtimeOptions.mainPrefixEnabled === true,
+      mainPrefixDataAuthorized: runtimeOptions.mainPrefixDataAuthorized === true,
+    }
+  }
 
   let effective = normalizeConfig(options.config)
   let revision = configRevision(effective.config)
@@ -304,10 +321,16 @@ export function createPredictorService(options) {
   }
 
   function cacheKeyFor(request) {
+    const strat = activeStrategy(effective.config)
     return [
       dispatchKeyFor(request),
       revision,
       PROMPT_VERSION,
+      strat.promptVariant,
+      strat.maxPromptChars,
+      strat.trimStrategy,
+      strat.turnFactsMode,
+      strat.mainPrefixEnabled ? 'mp1' : 'mp0',
       providerMode(effective.config),
       request.sessionVersion?.pauseRevision ?? 0,
       request.sessionVersion?.turnRevision ?? 0,
@@ -453,8 +476,24 @@ export function createPredictorService(options) {
       return fixed
     }
     const started = Date.now()
+    const strat = activeStrategy(config)
+    const candidateCount = config.multiCandidates === true && request.trigger === 'manual' ? candidateLimit(config) : 1
+    const promptOptions = {
+      candidates: candidateCount,
+      variant: strat.promptVariant,
+      maxChars: strat.maxPromptChars,
+    }
+    const basePromptOptions = {
+      candidates: 1,
+      variant: strat.promptVariant,
+      maxChars: strat.maxPromptChars,
+    }
     // 1) 权威上下文。
-    const context = await contextReader.read(request.anchor, config, verification, signal)
+    const context = await contextReader.read(request.anchor, config, verification, signal, {
+      trimStrategy: strat.trimStrategy,
+      promptOptions: basePromptOptions,
+      turnFactsMode: strat.turnFactsMode,
+    })
     reason = invalidated()
     if (reason) return { kind: RESULT_STALE, reason }
     if (context.ok !== true) {
@@ -479,7 +518,6 @@ export function createPredictorService(options) {
       diagnostics.count('unavailable')
       return { kind: 'unavailable', reason: resolvedRoute.reason }
     }
-    const candidateCount = config.multiCandidates === true && request.trigger === 'manual' ? candidateLimit(config) : 1
     const callConfig = candidateCount > 1
       ? { ...config, maxOutputTokens: Math.max(Number(config.maxOutputTokens) || 0, MULTI_CANDIDATE_OUTPUT_TOKENS, candidateCount * OUTPUT_TOKENS_PER_CANDIDATE) }
       : config
@@ -487,8 +525,37 @@ export function createPredictorService(options) {
     let preparedHandle = null
     let route = resolvedRoute
     let modelWindow = 0
+    // §05 Main-session prefix path (auto trigger only, strictly pre-dispatch checked, zero post-dispatch fallback retries).
+    let mainPrefixReq = null
+    if (strat.mainPrefixEnabled && request.trigger === 'auto' && candidateCount === 1) {
+      const mp = buildMainPrefixRequest({
+        session: getSession(request.anchor.sessionId),
+        anchor: request.anchor,
+        verification,
+        route: resolvedRoute,
+        config,
+        capabilities: hostCapabilities,
+        sessionLogExcluded,
+        dataAuthorized: strat.mainPrefixDataAuthorized,
+        maxPromptChars: strat.maxPromptChars,
+      })
+      if (mp.ok) {
+        mainPrefixReq = mp.request
+        diagnostics.record('main-prefix-selected', {
+          estimatedInputTokens: mp.request.estimatedInputTokens,
+          finalAnswerCount: mp.request.finalAnswerCount,
+        })
+      } else {
+        diagnostics.record('main-prefix-fallback', { reason: sanitizeReasonCode(mp.reason) })
+      }
+    }
     if (typeof modelProvider.prepareOnly === 'function') {
-      const prep = await modelProvider.prepareOnly({ route: resolvedRoute, config: callConfig, signal })
+      const prep = await modelProvider.prepareOnly({
+        route: resolvedRoute,
+        config: callConfig,
+        signal,
+        allowFallback: mainPrefixReq === null,
+      })
       if (!prep.ok) {
         diagnostics.count('unavailable')
         return { kind: 'unavailable', reason: prep.reason }
@@ -504,15 +571,17 @@ export function createPredictorService(options) {
     const manualSuffix = request.trigger === 'manual' ? buildManualSuffix(earlier) : ''
     let baseInput = context.input
     let input = request.trigger === 'manual' ? `${baseInput}${manualSuffix}` : baseInput
-    const system = buildSystemPrompt({ candidates: candidateCount })
-    const defaultSystemTokens = estimateTokens(buildSystemPrompt())
-    const actualSystemTokens = estimateTokens(system)
+    const system = mainPrefixReq !== null ? mainPrefixReq.system : buildSystemPrompt(promptOptions)
+    const defaultSystemTokens = estimateTokens(buildSystemPrompt(basePromptOptions))
+    const actualSystemTokens = estimateTokens(buildSystemPrompt(promptOptions))
     const manualExtraTokens = Math.max(0, actualSystemTokens - defaultSystemTokens) + estimateTokens(manualSuffix)
-    let finalInputTokens = Math.max(Number(context.estimatedTokens) || 0, actualSystemTokens + estimateTokens(input) + 24)
+    let finalInputTokens = mainPrefixReq !== null
+      ? mainPrefixReq.estimatedInputTokens
+      : Math.max(Number(context.estimatedTokens) || 0, actualSystemTokens + estimateTokens(input) + 24)
     const targetInputTokens = Number(config.targetInputTokens) > 0 ? Number(config.targetInputTokens) : 0
     // N05: If manual suffix / multi-candidate template pushed a fittable request over targetInputTokens,
     // do ONE bounded local re-trim reserving the exact extra overhead (without raising user limits!).
-    if (targetInputTokens > 0 && finalInputTokens > targetInputTokens && manualExtraTokens > 0 && Array.isArray(context.fullMessages)) {
+    if (mainPrefixReq === null && targetInputTokens > 0 && finalInputTokens > targetInputTokens && manualExtraTokens > 0 && Array.isArray(context.fullMessages)) {
       const adjustedTarget = targetInputTokens - manualExtraTokens
       if (adjustedTarget >= 200) {
         const retrimmed = trimMessages(context.fullMessages, {
@@ -520,6 +589,8 @@ export function createPredictorService(options) {
           maxCodePoints: config.maxContextCodePoints,
           targetInputTokens: adjustedTarget,
           turnFacts: context.turnFacts,
+          strategy: strat.trimStrategy,
+          promptOptions: basePromptOptions,
         })
         if (retrimmed.messages.length > 0 && retrimmed.messages.at(-1)?.role === 'assistant') {
           baseInput = retrimmed.input
@@ -602,14 +673,27 @@ export function createPredictorService(options) {
     spend.called = true
     let outcome
     try {
-      outcome = await modelProvider.produce({
-        system,
-        input,
-        config: callConfig,
-        route,
-        preparedHandle,
-        signal: combinedSignal,
-      })
+      outcome = await modelProvider.produce(mainPrefixReq !== null
+        ? {
+            system: mainPrefixReq.system,
+            messages: mainPrefixReq.messages,
+            tools: mainPrefixReq.tools,
+            sessionId: mainPrefixReq.sessionId,
+            purpose: mainPrefixReq.purpose,
+            allowFallback: false,
+            config: callConfig,
+            route,
+            preparedHandle,
+            signal: combinedSignal,
+          }
+        : {
+            system,
+            input,
+            config: callConfig,
+            route,
+            preparedHandle,
+            signal: combinedSignal,
+          })
     } catch {
       outcome = { kind: 'unavailable', reason: 'provider-threw', finishKind: 'threw' }
     }
@@ -683,8 +767,16 @@ export function createPredictorService(options) {
         effort: outcome.effort ?? 'default',
         usage: outcome.usage === undefined ? 'unknown' : 'reported',
       })
-      // 单条和多条共用一个解析：单条时最多取 1 条，行为与原来一致。
-      const parsed = parseCandidatesJson(outcome.text, { maxGraphemes: config.maxSuggestionGraphemes, maxCandidates: candidateCount })
+      // 单条自动在 strictSingleField 下严格要求 {"suggestion": ...}（N04/R37）；手动路径与多条候选走 parseCandidatesJson。
+      let parsed
+      if (strat.strictSingleField && request.trigger === 'auto' && candidateCount === 1) {
+        const single = parsePredictionJson(outcome.text, { maxGraphemes: config.maxSuggestionGraphemes })
+        parsed = single.ok
+          ? { ok: true, suggestions: single.suggestion === null ? [] : [single.suggestion] }
+          : single
+      } else {
+        parsed = parseCandidatesJson(outcome.text, { maxGraphemes: config.maxSuggestionGraphemes, maxCandidates: candidateCount })
+      }
       if (parsed.ok !== true) {
         diagnostics.count('outputRejects')
         diagnostics.record('output-reject', { reason: parsed.reason })

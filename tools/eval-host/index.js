@@ -110,8 +110,8 @@ async function run(ctx, body) {
   if (typeof provider !== 'string' || typeof model !== 'string') {
     return { status: 200, body: { ok: false, error: { code: 'no-route', message: 'provider/model missing' } } }
   }
-  if (typeof body.system !== 'string' || typeof body.input !== 'string') {
-    return { status: 400, body: { ok: false, error: { code: 'bad-request', message: 'system/input required' } } }
+  if (typeof body.system !== 'string' || (typeof body.input !== 'string' && !Array.isArray(body.messages))) {
+    return { status: 400, body: { ok: false, error: { code: 'bad-request', message: 'system and (input or messages) required' } } }
   }
   const maxTokens = Math.min(2048, Math.max(1, Number(body.maxTokens) || 256))
   const started = Date.now()
@@ -132,12 +132,17 @@ async function run(ctx, body) {
   let text = ''
   let usage
   let finishKind = 'missing'
+  const streamPayload = {
+    ...prepared.config,
+    system: body.system,
+    messages: Array.isArray(body.messages)
+      ? body.messages
+      : [{ role: 'user', content: [{ type: 'text', text: body.input }] }],
+    ...(Array.isArray(body.tools) && body.tools.length > 0 ? { tools: body.tools } : {}),
+    ...(typeof body.purpose === 'string' && body.purpose !== '' ? { purpose: body.purpose } : {}),
+  }
   try {
-    for await (const chunk of prepared.stream({
-      ...prepared.config,
-      system: body.system,
-      messages: [{ role: 'user', content: [{ type: 'text', text: body.input }] }],
-    })) {
+    for await (const chunk of prepared.stream(streamPayload)) {
       if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
       else if (chunk?.type === 'usage') usage = chunk.usage
       else if (chunk?.type === 'finish') {

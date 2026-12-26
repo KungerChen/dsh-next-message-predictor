@@ -134,11 +134,11 @@ export function classifyPrefixScenario(prefixEvents, messages) {
  */
 export async function buildIsolatedDataset(options = {}) {
   const sessionsRoot = options.sessionsRoot ?? path.join(homedir(), '.dsh', 'sessions')
-  const devTarget = options.devTarget ?? 60
-  const valTarget = options.valTarget ?? 60
+  const devTarget = options.devTarget ?? 40
+  const valTarget = options.valTarget ?? 36
   const holdoutTarget = options.holdoutTarget ?? 180
   const maxSessionsToScan = options.maxSessionsToScan ?? 5000
-  const maxPerSession = options.maxPerSession ?? 15
+  const maxPerSession = options.maxPerSession ?? 25
 
   const files = []
   async function walk(dir, depth) {
@@ -210,9 +210,13 @@ export async function buildIsolatedDataset(options = {}) {
       if (expG < 2 || expG > 300 || userMsgs.some((m) => countGraphemes(m.text) > 1000)) {
         attrition.legacyLenFilteredOut += 1
       }
-      // Keep natural turns (including 1-char confirmations like "好" and >60 long turns, R25!)
-      // Only exclude giant pasted logs (> 400 graphemes expected next message) from prediction ground truth.
-      if (expG < 1 || expG > 400) continue
+      // Keep ALL natural interactive turns (1..400 graphemes), plus note >400 turns separately
+      // so automated bulk >400 sessions (e.g., 395-turn batch pipelines) don't drown human splits (R25).
+      if (expG < 1) continue
+      if (expG > 400) {
+        attrition.gt400Skipped = (attrition.gt400Skipped ?? 0) + 1
+        continue
+      }
       const lastModel = prefixEvents.findLast((e) => e.type === 'assistant/message')?.data?.message?.source
       const hasTools = prefixEvents.some((e) => e.type === 'tool/call')
       const hasToolResult = prefixEvents.some((e) => e.type === 'tool/result')
@@ -251,31 +255,25 @@ export async function buildIsolatedDataset(options = {}) {
     families.set(familyKey, fam)
   }
 
-  // Chronological split by whole task family: oldest -> Dev, middle -> Val, newest -> Holdout
+  // Chronological split by whole task family: oldest -> Dev (~35%), middle -> Val (~30%), newest -> Holdout (~35%)
+  // Never split a session/family across splits; guarantees all 3 splits are populated on finite local corpora.
   const sortedFamilies = [...families.values()].sort((a, b) => a.earliestMs - b.earliestMs)
-  const totalNeeded = devTarget + valTarget + holdoutTarget
-  // Select the most recent families that collectively cover totalNeeded (so we use recent DSH 0.3 sessions)
-  const selectedFamilies = []
-  let acc = 0
-  for (let i = sortedFamilies.length - 1; i >= 0 && acc < totalNeeded + 60; i -= 1) {
-    selectedFamilies.unshift(sortedFamilies[i])
-    acc += sortedFamilies[i].turns.length
-  }
+  const totalAvailable = sortedFamilies.reduce((sum, f) => sum + f.turns.length, 0)
+  const effDevTarget = totalAvailable >= (devTarget + valTarget + 40) ? devTarget : Math.max(1, Math.floor(totalAvailable * 0.28))
+  const effValTarget = totalAvailable >= (devTarget + valTarget + 40) ? valTarget : Math.max(1, Math.floor(totalAvailable * 0.24))
+  const effHoldoutTarget = holdoutTarget
 
   const splits = { dev: [], val: [], holdout: [] }
   const familyAssignment = { dev: new Set(), val: new Set(), holdout: new Set() }
 
-  for (const fam of selectedFamilies) {
+  for (const fam of sortedFamilies) {
     let targetSplit
-    if (splits.dev.length < devTarget) targetSplit = 'dev'
-    else if (splits.val.length < valTarget) targetSplit = 'val'
-    else if (splits.holdout.length < holdoutTarget) targetSplit = 'holdout'
+    if (splits.dev.length < effDevTarget) targetSplit = 'dev'
+    else if (splits.val.length < effValTarget) targetSplit = 'val'
+    else if (splits.holdout.length < effHoldoutTarget) targetSplit = 'holdout'
     else break
 
-    const cap = targetSplit === 'dev' ? devTarget : targetSplit === 'val' ? valTarget : holdoutTarget
-    const room = cap - splits[targetSplit].length
-    const take = fam.turns.slice(0, room)
-    for (const item of take) {
+    for (const item of fam.turns) {
       splits[targetSplit].push({ ...item, taskFamily: fam.familyKey, split: targetSplit })
     }
     familyAssignment[targetSplit].add(fam.familyKey)
