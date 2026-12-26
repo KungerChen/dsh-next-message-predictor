@@ -56,7 +56,7 @@ test('Wave 6 Fuzz 1: redactSecrets ReDoS timing, idempotency, and zero secret le
     'ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD',
     'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789jkl',
     'integrity="sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="',
-    'pwd: /Users/dev/project/src/index.js',
+    'pwd: /workspace/project/src/index.js',
     'type AuthTokenProvider = string',
     '中文测试 🚀 混合 JSON \\"quote\\" & symbols <>',
     'http://a.'.repeat(80),
