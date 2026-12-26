@@ -2,7 +2,9 @@
 //
 // One result key has exactly one production task with any number of waiters.
 // A network retry of the same requestId re-attaches instead of re-producing.
-// The last waiter leaving aborts the production task.
+// The last waiter leaving aborts the production task (unless `keepAliveOnLastWaiter`
+// is explicitly set on an already-dispatched task so a brief tab switch does not
+// throw away paid tokens).
 //
 // The per-turn credits here live in memory and cover this plugin instance,
 // including productions still running. They are forgotten when the Host half
@@ -16,6 +18,9 @@
  * @property {Set<() => boolean>} waiters
  * @property {AbortController} abort
  * @property {boolean} settled
+ * @property {object} [owner]
+ * @property {object} [meta]
+ * @property {boolean} [keepAliveOnLastWaiter]
  */
 
 /** 每次回答最多手动预测几次（第一次 + “换一条”）。客户端用同一个上限。 */
@@ -24,8 +29,10 @@ export const MAX_MANUAL_PER_TURN = 3
 /** Create one registry instance for one plugin fiber. */
 export function createRequestRegistry(options = {}) {
   const onProductionError = typeof options?.onProductionError === 'function' ? options.onProductionError : null
-  /** @type {Map<string, Production>} cacheKey -> production */
+  /** @type {Map<string, Production>} cacheKey -> active production */
   const productions = new Map()
+  /** @type {Set<Production>} all live or unwinding productions (so dispose/cancelWhere never lose one) */
+  const allProductions = new Set()
   /** @type {Map<string, {production:Production, waiters:Set<() => boolean>}>} */
   const byRequest = new Map()
   /** @type {Map<string, {autoUsed: boolean, manualCount: number}>} turn key -> ledger */
@@ -60,15 +67,7 @@ export function createRequestRegistry(options = {}) {
     else entry.manualCount += 1
   }
 
-  /**
-   * Give back a credit that bought nothing: the production ended without a
-   * model call (context read failed, the budget ledger could not be written or
-   * the daily allowance is used up, the model route could not be prepared, the
-   * turn went stale or the request was cancelled before the call, the call
-   * failed before its stream started). The service refunds whenever its
-   * production did not reach the model. Without this a transient failure would
-   * use up the turn's only automatic prediction.
-   */
+  /** Give back a credit that bought nothing (no model call was dispatched). */
   function refundCredit(turnKey, trigger) {
     const entry = turnLedger.get(turnKey)
     if (entry === undefined) return
@@ -82,10 +81,42 @@ export function createRequestRegistry(options = {}) {
     return production?.abort.signal.aborted === false ? production : undefined
   }
 
+  /** Whether any aborted production on this turnKey is still asynchronously unwinding. */
+  function hasUnwindingForTurn(turnKey) {
+    for (const production of allProductions) {
+      if (!production.settled && production.abort.signal.aborted === true && production.owner?.turnKey === turnKey) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /** Wait briefly for an already-aborted unwinding task on the same turnKey to finish its finally/refund. */
+  async function awaitUnwindingForTurn(turnKey, timeoutMs = 150) {
+    const pending = []
+    for (const production of allProductions) {
+      if (production.settled || production.abort.signal.aborted !== true) continue
+      if (production.owner?.turnKey === turnKey) pending.push(production.result)
+    }
+    if (pending.length === 0) return
+    let timer
+    try {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, timeoutMs)
+          timer?.unref?.()
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   /**
    * Start one production task.
    * @param {string} cacheKey - result cache key.
-   * @param {(signal: AbortSignal) => Promise<{kind: string, text?: string, reason?: string}>} run
+   * @param {(signal: AbortSignal, production: Production) => Promise<{kind: string, text?: string, reason?: string}>} run
    * @returns {Production}
    */
   function startProduction(cacheKey, run, owner) {
@@ -95,11 +126,14 @@ export function createRequestRegistry(options = {}) {
       abort: new AbortController(),
       settled: false,
       owner,
+      meta: undefined,
+      keepAliveOnLastWaiter: false,
       result: Promise.resolve(),
     }
     productions.set(cacheKey, production)
+    allProductions.add(production)
     production.result = Promise.resolve()
-      .then(() => run(production.abort.signal))
+      .then(() => run(production.abort.signal, production))
       .catch((error) => {
         if (!production.abort.signal.aborted && onProductionError !== null) {
           try { onProductionError(error) } catch { /* diagnostics must never throw */ }
@@ -108,6 +142,7 @@ export function createRequestRegistry(options = {}) {
       })
       .finally(() => {
         production.settled = true
+        allProductions.delete(production)
         if (productions.get(cacheKey) === production) productions.delete(cacheKey)
       })
     return production
@@ -133,6 +168,7 @@ export function createRequestRegistry(options = {}) {
       detach()
       resolve({ kind: 'unavailable', reason: 'cancelled' })
       if (production.settled || production.waiters.size > 0) return false
+      if (production.keepAliveOnLastWaiter === true) return false
       production.abort.abort()
       return true
     }
@@ -159,8 +195,9 @@ export function createRequestRegistry(options = {}) {
 
   /** Cancel every waiter of the matching production(s), without affecting peers. */
   function cancelWhere(matches) {
-    for (const production of productions.values()) {
-      if (!matches(production.owner)) continue
+    for (const production of allProductions) {
+      if (!matches(production.owner, production)) continue
+      production.keepAliveOnLastWaiter = false
       for (const cancel of production.waiters) cancel()
       production.abort.abort()
     }
@@ -169,19 +206,23 @@ export function createRequestRegistry(options = {}) {
   /** Abort every live production (plugin unload / disable). */
   function dispose() {
     for (const requestId of byRequest.keys()) release(requestId)
-    for (const production of productions.values()) {
+    for (const production of allProductions) {
+      production.keepAliveOnLastWaiter = false
       production.abort.abort()
     }
     productions.clear()
+    allProductions.clear()
     byRequest.clear()
     turnLedger.clear()
   }
 
   /** Number of live production tasks (B07: already-aborted tasks do not count). */
-  function activeCount() {
+  function activeCount(predicate) {
     let count = 0
-    for (const production of productions.values()) {
-      if (production.abort.signal.aborted !== true) count += 1
+    for (const production of allProductions) {
+      if (production.settled || production.abort.signal.aborted === true) continue
+      if (typeof predicate === 'function' && !predicate(production.owner, production)) continue
+      count += 1
     }
     return count
   }
@@ -191,6 +232,8 @@ export function createRequestRegistry(options = {}) {
     consumeCredit,
     refundCredit,
     findProduction,
+    hasUnwindingForTurn,
+    awaitUnwindingForTurn,
     startProduction,
     attach,
     release,

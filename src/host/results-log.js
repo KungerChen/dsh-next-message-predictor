@@ -20,10 +20,10 @@
 // 保存设置会让插件在同一进程里重启：index.js 用 shareWithinProcess 让新旧实例
 // 共用内存里的待匹配建议，屏幕上那条建议的去向和匹配不因重启而丢失。
 
-import { appendFile, mkdir, readFile, readdir, rename, stat, unlink } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, readdir, stat, unlink } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { writeJsonAtomic } from './atomic-json.js'
+import { renameWithRetry, writeJsonAtomic } from './atomic-json.js'
 
 import { normalizePhraseKey } from '../shared/output-validation.js'
 import { normalizeAdapterUsage, sanitizeReasonCode } from './usage-accounting.js'
@@ -119,9 +119,9 @@ function levenshtein(a, b) {
   return previous[b.length]
 }
 
-/** `events.2026-11-10T18-01-34-123Z.jsonl` -> 轮换时刻（毫秒）；认不出时返回 null。 */
+/** `events.2026-11-10T18-01-34-123Z.jsonl` (or with `-1` suffix) -> 轮换时刻（毫秒）；认不出时返回 null。 */
 function rotationTime(name) {
-  const match = /^events\.(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.jsonl$/u.exec(name)
+  const match = /^events\.(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z(?:-[a-z0-9]+)?\.jsonl$/u.exec(name)
   if (match === null) return null
   const time = Date.parse(`${match[1]}T${match[2]}:${match[3]}:${match[4]}.${match[5]}Z`)
   return Number.isFinite(time) ? time : null
@@ -189,6 +189,8 @@ function newResultsStore() {
     /** 空闲过期清理：全进程对同一文件只有一份定时器。 */
     pruneTimer: undefined,
     pruneTimerToken: undefined,
+    pruneAt: Infinity,
+    activeReaders: 0,
   }
 }
 
@@ -209,6 +211,8 @@ function normalizeResultsStore(store) {
   if (store.recordingStatePromise === undefined) store.recordingStatePromise = null
   if (typeof store.recordingStateError !== 'boolean') store.recordingStateError = false
   if (typeof store.recordingStatePending !== 'boolean') store.recordingStatePending = false
+  if (typeof store.pruneAt !== 'number') store.pruneAt = Infinity
+  if (typeof store.activeReaders !== 'number') store.activeReaders = 0
   return store
 }
 
@@ -287,10 +291,15 @@ export function createResultsLog(options) {
           store.pausedSince = state.pausedSince
           store.gaps = state.gaps
           store.rotateFailed = state.rotationFailing
+          store.recordingStateError = false
         } catch (error) {
           if (error.code !== 'ENOENT') {
             // Unknown gap history must not be replaced with a healthy empty state.
             store.recordingStateError = true
+            // Transient Windows file-lock errors can recover on a later retry; don't cache the failure forever.
+            if (error.code === 'EBUSY' || error.code === 'EPERM' || error.code === 'EACCES') {
+              store.recordingStatePromise = null
+            }
             logger('[next-message-predictor] results state unreadable; recording paused until repaired')
           }
         }
@@ -361,25 +370,39 @@ export function createResultsLog(options) {
       }
 
   /** 距离最早一条待匹配建议过期还有多少毫秒；没有待匹配建议时返回 null。 */
-  function nextPruneDelay() {
+  function nextPruneAt() {
     let earliest = Infinity
     for (const entry of pending.values()) {
-      if (typeof entry.at === 'number' && entry.at < earliest) earliest = entry.at
+      const exp = typeof entry.expiresAt === 'number'
+        ? entry.expiresAt
+        : typeof entry.at === 'number' ? entry.at + PENDING_TTL_MS : Infinity
+      if (exp < earliest) earliest = exp
     }
-    if (earliest === Infinity) return null
-    return Math.max(0, earliest + PENDING_TTL_MS - now())
+    return earliest === Infinity ? null : earliest
   }
 
   function armIdlePrune() {
-    if (store.pruneTimer !== undefined) return
-    const delay = nextPruneDelay()
-    if (delay === null) return
+    const targetAt = nextPruneAt()
+    if (targetAt === null) {
+      store.pruneAt = Infinity
+      return
+    }
+    if (store.pruneTimer !== undefined) {
+      // Only re-arm if a newly added entry expires strictly earlier than the armed timer.
+      if (targetAt >= store.pruneAt) return
+      clearTimeout(store.pruneTimer)
+      store.pruneTimer = undefined
+      store.pruneTimerToken = undefined
+    }
+    const delay = Math.max(0, targetAt - now())
     const token = {}
     store.pruneTimerToken = token
+    store.pruneAt = targetAt
     store.pruneTimer = scheduleTimer(() => {
       if (store.pruneTimerToken !== token) return
       store.pruneTimer = undefined
       store.pruneTimerToken = undefined
+      store.pruneAt = Infinity
       prunePending()
       armIdlePrune()
     }, delay)
@@ -414,31 +437,43 @@ export function createResultsLog(options) {
       if (now() < store.nextRotateAt || !(await saveRecordingState())) return
     }
     if (!store.rotateFailed && store.pausedSince === null && store.bytes + lineBytes <= maxBytes) return
+    // Defer rotation while a summary reader is actively scanning files (prevents Windows EBUSY / ENOENT race).
+    if (store.activeReaders > 0 && store.bytes + lineBytes <= maxBytes * 2) return
     if (now() < store.nextRotateAt) return
     const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-')
     try {
       if (store.bytes > 0) {
-        // The active file can be removed while this process runs (for example
-        // when the user clears the statistics without restarting). Treat that as
-        // an empty active file so the paused recording can resume on this write
-        // instead of retrying a rename that can never succeed.
+        // Refresh actual size from disk (fixes stale `Infinity` after transient initial stat failure
+        // and detects external deletion without restarting).
         try {
-          await stat(filePath)
+          const info = await stat(filePath)
+          store.bytes = info.size
         } catch (error) {
           if (error.code !== 'ENOENT') throw error
           store.bytes = 0
         }
       }
+      if (!store.rotateFailed && store.pausedSince === null && store.bytes + lineBytes <= maxBytes) return
       if (store.bytes > 0) {
-        const destination = join(dir, `events.${stamp}.jsonl`)
-        // Never overwrite an earlier rotation with the same timestamp.
-        try {
-          await stat(destination)
-          throw Object.assign(new Error('rotation destination already exists'), { code: 'EEXIST' })
-        } catch (error) {
-          if (error.code !== 'ENOENT') throw error
+        let destination = join(dir, `events.${stamp}.jsonl`)
+        // Disambiguate same-millisecond / clock-step regular-file collisions instead of latching a 10-minute backoff.
+        // A directory or non-file blocker at the destination is still treated as a real rotation failure.
+        for (let suffix = 0; suffix < 16; suffix += 1) {
+          const candidate = suffix === 0 ? destination : join(dir, `events.${stamp}-${suffix}.jsonl`)
+          try {
+            const existing = await stat(candidate)
+            if (!existing.isFile() || suffix === 15) {
+              throw Object.assign(new Error('rotation destination already exists'), { code: 'EEXIST' })
+            }
+          } catch (error) {
+            if (error.code === 'ENOENT') {
+              destination = candidate
+              break
+            }
+            throw error
+          }
         }
-        await rename(filePath, destination)
+        await renameWithRetry(filePath, destination)
       }
       store.bytes = 0
       if (store.rotateFailed) {
@@ -713,6 +748,21 @@ export function createResultsLog(options) {
     return append(line)
   }
 
+  /** Synchronously record a granted send-on-Tab claim before in-process `user/message` fires. */
+  function noteSendClaim(suggestionId, choice) {
+    if (typeof suggestionId !== 'string' || suggestionId === '') return
+    const entry = pending.get(suggestionId)
+    if (entry === undefined) return
+    if (!entry.shown) entry.shown = true
+    const choiceProvided = choice !== null && choice !== undefined && Number.isInteger(choice.index) && choice.index >= 0
+    const index = choiceProvided ? choice.index : 0
+    const fromRing = entry.ring?.[index]?.source
+    const source = SOURCES.includes(fromRing)
+      ? fromRing
+      : SOURCES.includes(choice?.source) ? choice.source : entry.ring[0]?.source ?? 'model'
+    if (entry.accepted === null) entry.accepted = { index, source, choiceUnknown: !choiceProvided }
+  }
+
   /**
    * 用户发出下一条消息时计算与最近展示建议的匹配度（只写分数）。
    *
@@ -863,8 +913,17 @@ export function createResultsLog(options) {
     if (cache !== null && cache.days === windowDays && now() - cache.at < SUMMARY_CACHE_MS && cache.writes === store.writeCount) {
       return cache.value
     }
-    const value = await computeSummary(windowDays)
-    store.summaryCache = { days: windowDays, at: now(), writes: store.writeCount, value }
+    const writesBefore = store.writeCount
+    store.activeReaders += 1
+    let value
+    try {
+      value = await computeSummary(windowDays)
+    } finally {
+      store.activeReaders = Math.max(0, store.activeReaders - 1)
+    }
+    if (store.writeCount === writesBefore) {
+      store.summaryCache = { days: windowDays, at: now(), writes: writesBefore, value }
+    }
     return value
   }
 
@@ -957,13 +1016,13 @@ export function createResultsLog(options) {
         }
       } else if (line.kind === 'request') {
         requests += 1
-        // 延迟只统计真正调用了模型的请求：早退、禁用、缓存命中、上下文读取失败
-        // 没有路由（provider 为空）；0.4.x 及更早把“常说的话”记成 provider 'habit'，
-        // 那是本机读取，也不算。
+        // 延迟只统计真正调用了模型的请求：优先按去重后的 call 记录统计（避免双窗口共享
+        // 生产重复计入同一延迟），仅对没有 `line.c` 的旧日志从 request 行回退采集，并排除 fixed-test。
         const provider = typeof line.provider === 'string' ? line.provider : ''
         if (
+          (typeof line.c !== 'string' || line.c === '') &&
           typeof line.latencyMs === 'number' && line.latencyMs > 0 && (line.outcome === 'offer' || line.outcome === 'abstain') &&
-          provider !== '' && provider !== 'habit' && line.cached !== true
+          provider !== '' && provider !== 'habit' && provider !== 'fixed-test' && line.cached !== true
         ) {
           latencies.push(line.latencyMs)
         }
@@ -1055,6 +1114,9 @@ export function createResultsLog(options) {
       cacheFieldKnownCalls: 0,
     }
     for (const call of calls.values()) {
+      if (typeof call.latencyMs === 'number' && call.latencyMs > 0 && call.provider !== '' && call.provider !== 'habit' && call.provider !== 'fixed-test') {
+        latencies.push(call.latencyMs)
+      }
       const day = dayKey(call.t, getTimeZone())
       const dayEntry = dayTokens.get(day) ?? { requests: 0, input: 0, output: 0, reasoning: 0 }
       dayEntry.input += call.in ?? 0
@@ -1148,6 +1210,7 @@ export function createResultsLog(options) {
 
   return {
     recordCall,
+    noteSendClaim,
     recordRequest,
     markShown,
     recordOutcome,

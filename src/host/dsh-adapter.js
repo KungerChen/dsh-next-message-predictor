@@ -40,8 +40,9 @@ export function createHostAdapter(ctx) {
   let disposeRoute
 
   const connection = tryGetService(ctx, 'connection')
-  const configEditor = tryGetService(ctx, 'configEditor')
-  const sessions = tryGetService(ctx, 'sessions')
+  // Resolve sessions & configEditor lazily: DSH 0.3.0 may start or restart them after apply().
+  const getConfigEditor = () => tryGetService(ctx, 'configEditor')
+  const getSessions = () => tryGetService(ctx, 'sessions')
 
   const localBuild = () => {
     const hmr = tryGetService(ctx, 'hmr')
@@ -62,6 +63,7 @@ export function createHostAdapter(ctx) {
    */
   function sessionKnown(sessionId) {
     try {
+      const sessions = getSessions()
       if (sessions !== undefined && typeof sessions.get === 'function') {
         return sessions.get(sessionId) != null
       }
@@ -74,7 +76,7 @@ export function createHostAdapter(ctx) {
   /** A live subagent is outside the predictor's editable conversation scope. */
   function sessionManageable(sessionId) {
     try {
-      const session = sessions?.get(sessionId)
+      const session = getSessions()?.get(sessionId)
       return session != null && session.header?.origin !== 'subagent'
     } catch {
       return false
@@ -111,6 +113,7 @@ export function createHostAdapter(ctx) {
       }
     })()
     if (entry === undefined) return { ok: false, error: 'plugin entry is unavailable' }
+    const configEditor = getConfigEditor()
     if (configEditor === undefined || typeof configEditor.edit !== 'function') {
       return { ok: false, error: 'config editor is unavailable in this composition' }
     }
@@ -193,7 +196,10 @@ export function createHostAdapter(ctx) {
     ENTRY_ID,
     ROUTE,
     connectionAvailable: connection !== undefined && connection.fetch !== undefined,
-    configEditorAvailable: configEditor !== undefined && typeof configEditor.edit === 'function',
+    get configEditorAvailable() {
+      const editor = getConfigEditor()
+      return editor !== undefined && typeof editor.edit === 'function'
+    },
     sessionKnown,
     sessionManageable,
     sendClaimAvailable: () => typeof tryGetService(ctx, 'sessionController')?.state === 'function',
@@ -206,13 +212,13 @@ export function createHostAdapter(ctx) {
     registerRoute,
     /** Capability report for status/diagnostics; never a permission proof. */
     capabilities() {
-      // Resolve the optional agent registry on demand: DSH 0.3.0 may start the
-      // `agents` service after this plugin's apply(), and this report is only
-      // read later by status/diagnostics.
+      // Resolve optional services on demand: DSH 0.3.0 may start services after apply().
       const agents = tryGetService(ctx, 'agents')
+      const editor = getConfigEditor()
+      const sessions = getSessions()
       return {
         connectionFetch: connection !== undefined && connection.fetch !== undefined,
-        configEditor: configEditor !== undefined && typeof configEditor.edit === 'function',
+        configEditor: editor !== undefined && typeof editor.edit === 'function',
         sessionStore: sessions !== undefined && typeof sessions.get === 'function',
         agentRegistry: agents !== undefined && typeof agents.get === 'function',
       }

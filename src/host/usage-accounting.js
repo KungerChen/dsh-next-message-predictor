@@ -8,7 +8,7 @@
 // - fixed non-text reason codes (prevents provider error strings / synthetic markers from persisting)
 
 function nonNegInt(value) {
-  if (value === null || value === undefined) return null
+  if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) return null
   const n = Number(value)
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null
 }

@@ -24,9 +24,10 @@
 // 并发假设：DSH 单 Host 进程、预测服务全局并发 1；本模块串行写。多实例共享
 // DSH_HOME 时没有跨进程锁（已知限制，写入是原子替换，最坏情况是账本被后写者覆盖）。
 
-import { copyFile, readFile, unlink } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { copyFile, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { writeJsonAtomic } from './atomic-json.js'
+import { unlinkWithRetry, writeJsonAtomic } from './atomic-json.js'
 
 const DISPATCH_TTL_MS = 24 * 60 * 60 * 1000
 /** 回合调用次数的保留时间：与派发标记相同。 */
@@ -460,10 +461,12 @@ export function createPersistentLedger(options) {
     for (const [day, number] of orphans) {
       const entry = state.budgetDays[day]
       if (entry === undefined) continue
-      entry.unknownUsage += number
+      // v1 ledgers already counted unknownUsage when recording reserved tokens.
+      if (sourceVersion >= SCHEMA_VERSION) entry.unknownUsage += number
       entry.orphanedCalls += number
       calls += number
     }
+    if (tokens > 0 || calls > 0) store.persistPending = true
     if (sourceVersion < SCHEMA_VERSION) {
       if (tokens > 0) logger(`[next-message-predictor] ledger from an earlier version: ${tokens} reserved tokens are now counted as estimated usage (the daily total is unchanged)`)
     } else if (tokens > 0 || calls > 0) {
@@ -560,7 +563,11 @@ export function createPersistentLedger(options) {
       store.state = previous
       return { ok: false, reason: 'ledger-recovery-failed' }
     }
-    try { await unlink(pausePath) } catch {
+    try { await unlinkWithRetry(pausePath) } catch {
+      // The replacement ledger is already written cleanly on disk; keep loadState healthy
+      // so the next recovery retry only needs to unlink pausePath without re-backing up as corrupt.
+      store.loadState = 'ok'
+      store.loadError = ''
       return { ok: false, reason: 'ledger-recovery-failed' }
     }
     store.modelPaused = false
@@ -658,9 +665,11 @@ export function createPersistentLedger(options) {
     if (!check.ok) return check
     const previous = JSON.parse(JSON.stringify(store.state))
     const state = store.state
+    const reservationId = randomUUID()
     const existing = state.dispatches[key]
     const shown = existing?.shown === true
     const attempt = existing === undefined ? 1 : (Number(existing.attempt) || 1) + 1
+    const existingReserved = count(existing?.reserved)
     state.dispatches[key] = {
       at: now(),
       day,
@@ -670,7 +679,7 @@ export function createPersistentLedger(options) {
       configRevision: typeof input.configRevision === 'number' ? input.configRevision : 0,
       shown,
       attempt,
-      reserved: check.reservedTokens,
+      reserved: existingReserved + check.reservedTokens,
     }
     if (turnKey !== '') {
       const record = state.turns[turnKey] !== undefined && state.turns[turnKey].at >= now() - TURN_TTL_MS
@@ -690,8 +699,23 @@ export function createPersistentLedger(options) {
       store.persistPending = pendingBeforeReserve
       return { ok: false, reason: 'ledger-write-failed' }
     }
-    store.reserveBackups.set(key, { dispatch: existing === undefined ? undefined : { ...existing }, turnKey, trigger })
-    return { ok: true, reservedTokens: check.reservedTokens, inputTokens: check.inputTokens, maxOutputTokens: check.maxOutputTokens, day }
+    // Key rollback backup by unique reservationId (not dispatchKey) so an aborted-but-unwinding
+    // attempt settling concurrently can never clobber a newer retry's reservation or backup.
+    store.reserveBackups.set(reservationId, {
+      dispatchKey: key,
+      dispatch: existing === undefined ? undefined : { ...existing },
+      turnKey,
+      trigger,
+      reservedTokens: check.reservedTokens,
+    })
+    return {
+      ok: true,
+      reservationId,
+      reservedTokens: check.reservedTokens,
+      inputTokens: check.inputTokens,
+      maxOutputTokens: check.maxOutputTokens,
+      day,
+    }
   }
 
   /**
@@ -705,30 +729,45 @@ export function createPersistentLedger(options) {
     const state = store.state
     const day = input?.day ?? today()
     const key = input?.dispatchKey
+    const reservationId = typeof input?.reservationId === 'string' && input.reservationId !== '' ? input.reservationId : null
+    const backupKey = reservationId !== null && store.reserveBackups.has(reservationId) ? reservationId : key
     const reserved = count(input?.reservedTokens)
     if (input?.notDispatched === true) {
       if (state.dispatches[key]?.day !== day) return false
       const entry = dayEntry(day)
-      const backup = store.reserveBackups.get(key)
-      if (backup?.dispatch === undefined) delete state.dispatches[key]
-      else state.dispatches[key] = backup.dispatch
+      const backup = store.reserveBackups.get(backupKey)
+      store.reserveBackups.delete(backupKey)
+      // Check if another active reservation still exists for this exact dispatchKey.
+      let siblingActive = false
+      for (const other of store.reserveBackups.values()) {
+        if (other?.dispatchKey === key) {
+          siblingActive = true
+          break
+        }
+      }
+      if (!siblingActive) {
+        if (backup?.dispatch === undefined) delete state.dispatches[key]
+        else state.dispatches[key] = backup.dispatch
+      } else if (state.dispatches[key] !== undefined) {
+        state.dispatches[key].reserved = Math.max(0, count(state.dispatches[key].reserved) - reserved)
+        state.dispatches[key].attempt = Math.max(1, (Number(state.dispatches[key].attempt) || 1) - 1)
+      }
       if (backup !== undefined && backup.turnKey !== '' && state.turns[backup.turnKey] !== undefined) {
         const record = state.turns[backup.turnKey]
         const field = backup.trigger === 'manual' ? 'manual' : 'auto'
         record[field] = Math.max(0, record[field] - 1)
         if (record.auto === 0 && record.manual === 0) delete state.turns[backup.turnKey]
       }
-      store.reserveBackups.delete(key)
       entry.requests = Math.max(0, entry.requests - 1)
       entry.reservedTokens = Math.max(0, entry.reservedTokens - reserved)
       const undone = await persist()
       if (undone === false) store.persistPending = true
       return undone
     }
-    store.reserveBackups.delete(key)
+    store.reserveBackups.delete(backupKey)
     const entry = dayEntry(day)
     const record = typeof key === 'string' ? state.dispatches[key] : undefined
-    if (record !== undefined) record.reserved = 0
+    if (record !== undefined) record.reserved = Math.max(0, count(record.reserved) - reserved)
     entry.reservedTokens = Math.max(0, entry.reservedTokens - reserved)
     // B09e: DSH 的 TokenUsage.totalTokens = inputTokens + outputTokens +
     // cacheReadTokens + cacheWriteTokens，说明 inputTokens 已不含缓存命中；

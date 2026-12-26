@@ -1,6 +1,45 @@
 import { mkdir, open, rename, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
+const TRANSIENT_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const RETRY_DELAYS_MS = [15, 30, 60, 120, 240]
+
+function delay(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer?.unref?.()
+  })
+}
+
+/** Retry transient Windows file-lock errors (EPERM/EACCES/EBUSY) on rename. */
+export async function renameWithRetry(from, to) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(from, to)
+      return
+    } catch (error) {
+      const code = error !== null && typeof error === 'object' ? error.code : ''
+      if (!TRANSIENT_FS_CODES.has(code) || attempt >= RETRY_DELAYS_MS.length) throw error
+      await delay(RETRY_DELAYS_MS[attempt])
+    }
+  }
+}
+
+/** Retry transient Windows file-lock errors on unlink; ENOENT is treated as already removed. */
+export async function unlinkWithRetry(file) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await unlink(file)
+      return
+    } catch (error) {
+      const code = error !== null && typeof error === 'object' ? error.code : ''
+      if (code === 'ENOENT') return
+      if (!TRANSIENT_FS_CODES.has(code) || attempt >= RETRY_DELAYS_MS.length) throw error
+      await delay(RETRY_DELAYS_MS[attempt])
+    }
+  }
+}
+
 /** Same-directory replacement; a failed write leaves the previous file intact. */
 export async function writeJsonAtomic(file, value) {
   const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`
@@ -14,7 +53,8 @@ export async function writeJsonAtomic(file, value) {
     await handle.sync()
     await handle.close()
     handle = undefined
-    await rename(temp, file)
+    await renameWithRetry(temp, file)
+    created = false
   } finally {
     if (handle !== undefined) await handle.close().catch(() => {})
     if (created) await unlink(temp).catch(() => {})

@@ -63,6 +63,9 @@ import { buildMainPrefixRequest } from './main-prefix.js'
 const REQUEST_MEMORY_MS = 30 * 1000
 const MAX_REQUEST_MEMORY = 200
 const MAX_RESULT_CACHE = 100
+/** Multi-session Host concurrency: up to 3 global tasks, at most 2 auto so manual always has a reserved slot, max 1 per session. */
+const MAX_GLOBAL_PRODUCTIONS = 3
+const MAX_AUTO_PRODUCTIONS = 2
 /** B01: 只允许对最近 30 分钟内完成的回合补发（Host 侧最终限制）。 */
 const COMPLETION_RESEND_WINDOW_MS = 30 * 60 * 1000
 /** B09d：内存集合上限，避免长会话无限增长。 */
@@ -224,12 +227,6 @@ export function createPredictorService(options) {
    * 把它们告诉模型，避免换来换去还是同一句。
    */
   const offeredTexts = boundedMap(200)
-  /**
-   * 每个生产任务自己的计量信息（路由、耗时、用量），按结果键存放，有界。
-   * 不用一个全局“最近一次”变量：被取消的任务完成时会覆盖它，另一条请求的
-   * 结果记录就会带上别人的模型和耗时。
-   */
-  const productionMeta = boundedMap(100)
   let disposed = false
 
   diagnostics.record('service-ready', {
@@ -440,10 +437,16 @@ export function createPredictorService(options) {
    * `spend.called` 在真正向模型（或离线测试建议）发出调用时置为 true；调用没有发出
    * （流开始前就失败）时再置回 false。调用方据此决定这一次是否占用本回合的预测机会。
    */
-  async function runProduction(request, signal, verification, staleReason, setMeta, spend) {
+  async function runProduction(request, signal, verification, staleReason, setMeta, spend, production) {
     const config = effective.config
     const dispatchKey = dispatchKeyFor(request)
-    const invalidated = () => signal.aborted ? 'cancelled' : staleReason()
+    const timeoutSignal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(config.timeoutMs) : undefined
+    const combinedSignal = signal === undefined || signal === null
+      ? timeoutSignal
+      : timeoutSignal === undefined
+        ? signal
+        : AbortSignal.any([signal, timeoutSignal])
+    const invalidated = () => (signal?.aborted ? 'cancelled' : staleReason())
     let reason = invalidated()
     if (reason) return { kind: RESULT_STALE, reason }
     // B01: 补发窗口以 Host 观察到的 turn/end 时间为准（与客户端缓存无关）。
@@ -500,12 +503,17 @@ export function createPredictorService(options) {
       variant: strat.promptVariant,
       maxChars: strat.maxPromptChars,
     }
-    // 1) 权威上下文。
-    const context = await contextReader.read(request.anchor, config, verification, signal, {
+    // 1) 权威上下文（受统一 timeoutMs 保护，避免卡死并发槽）。
+    const context = await contextReader.read(request.anchor, config, verification, combinedSignal, {
       trimStrategy: strat.trimStrategy,
       promptOptions: basePromptOptions,
       turnFactsMode: strat.turnFactsMode,
     })
+    if (timeoutSignal?.aborted && !signal?.aborted) {
+      diagnostics.count('unavailable')
+      diagnostics.record('context-timeout', { elapsedMs: Date.now() - started })
+      return { kind: 'unavailable', reason: 'timeout' }
+    }
     reason = invalidated()
     if (reason) return { kind: RESULT_STALE, reason }
     if (context.ok !== true) {
@@ -564,10 +572,15 @@ export function createPredictorService(options) {
     if (typeof modelProvider.prepareOnly === 'function') {
       const prep = await modelProvider.prepareOnly({
         route: resolvedRoute,
+        sessionSelection: context.modelSelection,
         config: callConfig,
-        signal,
+        signal: combinedSignal,
         allowFallback: mainPrefixReq === null,
       })
+      if (timeoutSignal?.aborted && !signal?.aborted) {
+        diagnostics.count('unavailable')
+        return { kind: 'unavailable', reason: 'timeout' }
+      }
       if (!prep.ok) {
         diagnostics.count('unavailable')
         return { kind: 'unavailable', reason: prep.reason }
@@ -673,16 +686,15 @@ export function createPredictorService(options) {
       if (reservation) await ledger.settle({ ...reservation, dispatchKey, notDispatched: true }).catch(() => {})
       return { kind: RESULT_STALE, reason }
     }
-    // 3) 一次辅助模型调用（超时由 AbortSignal.timeout 叠加；不重试）。
-    const timeoutSignal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(config.timeoutMs) : undefined
-    const combinedSignal = signal === undefined || signal === null
-      ? timeoutSignal
-      : timeoutSignal === undefined
-        ? signal
-        : AbortSignal.any([signal, timeoutSignal])
+    // 3) 一次辅助模型调用（超时由 runProduction 顶部建立的 combinedSignal 统一控制；不重试）。
     diagnostics.count('providerCalls')
     lastRoute = route
     spend.called = true
+    // Once a model call is actually dispatched, allow up to 1 background finisher to complete into
+    // sessionState + resultCache if the user briefly switches tabs (while turn remains unstale).
+    if (production != null && request.trigger === 'auto' && registry.activeCount((_o, p) => p.keepAliveOnLastWaiter === true && p.waiters.size === 0) < 1) {
+      production.keepAliveOnLastWaiter = true
+    }
     let outcome
     try {
       outcome = await modelProvider.produce(mainPrefixReq !== null
@@ -917,17 +929,22 @@ export function createPredictorService(options) {
       return { status: 400, body: { ok: false, error: { code: 'bad-request', message: validation.error } } }
     }
     const request = validation.request
+    const cacheOnly = raw?.cacheOnly === true
     const sessionId = request.anchor.sessionId
     const turn = sessionTurnIdentity(request.anchor)
     const initialState = sessionState.snapshot(sessionId, turn)
     const expected = request.sessionVersion
+    // Ensure persistent ledger is loaded before consulting hasDispatch / turnCredit.
+    if (ledger !== null && typeof ledger.ensureLoaded === 'function') {
+      await ledger.ensureLoaded().catch(() => {})
+    }
     // Requests from pre-synchronization clients remain usable until the
     // session first changes pause state. Every modern client supplies its generation.
     request.sessionVersion = initialState
     // 后台重启后，窗口不知道这一回合之前手动预测过几次，会从第 0 次重新数；
     // 但持久账本还记得，原样处理会回一个“已预测过”，用户白按一次。
     // 账本记得、内存里又没有对应结果或进行中的任务时，顺延到下一个没用过的次数。
-    if (request.trigger === 'manual' && ledger !== null) {
+    if (!cacheOnly && request.trigger === 'manual' && ledger !== null) {
       while (
         request.attempt < 9 &&
         cachedOffer(cacheKeyFor(request)) === undefined &&
@@ -1018,7 +1035,60 @@ export function createPredictorService(options) {
       return respond(cached, { cached: true })
     }
     let production = registry.findProduction(cacheKey)
+    if (cacheOnly) {
+      // Zero-cost cache/in-flight hydration for session switch-back or secondary windows:
+      // also check active or cached auto/manual offers for this exact turn before returning miss.
+      if (production === undefined && request.trigger === 'auto') {
+        for (let attempt = 2; attempt >= 0; attempt -= 1) {
+          const manualProbe = { ...request, trigger: 'manual', attempt }
+          const manualCached = cachedOffer(cacheKeyFor(manualProbe))
+          if (manualCached !== undefined) {
+            diagnostics.count('cacheHits')
+            diagnostics.record('offer', { trigger: request.trigger, source: 'cache' })
+            return respond(manualCached, { cached: true })
+          }
+          const manualActive = registry.findProduction(cacheKeyFor(manualProbe))
+          if (manualActive !== undefined) {
+            production = manualActive
+            break
+          }
+        }
+      }
+      if (production === undefined) {
+        return { status: 200, body: predictResponse(request, { kind: RESULT_ABSTAIN, reason: 'cache-miss' }) }
+      }
+    }
     if (production === undefined) {
+      // Wait briefly ONLY if a just-aborted task on the same turn is unwinding its credit refund
+      // (avoid yielding a microtask in the common case so concurrent waiters attach cleanly).
+      if (registry.hasUnwindingForTurn(turnKey)) {
+        await registry.awaitUnwindingForTurn(turnKey)
+        if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
+        const afterUnwind = cachedOffer(cacheKey)
+        if (afterUnwind !== undefined) {
+          diagnostics.count('cacheHits')
+          diagnostics.record('offer', { trigger: request.trigger, source: 'cache' })
+          return respond(afterUnwind, { cached: true })
+        }
+        production = registry.findProduction(cacheKey)
+      }
+      // If a manual click arrives on the same session while an undispatched auto task is still preparing,
+      // cancel the undispatched auto task so the user's explicit click runs immediately.
+      if (production === undefined && request.trigger === 'manual') {
+        const hadAuto = registry.activeCount((owner, prod) => owner?.sessionId === sessionId && owner?.trigger === 'auto' && prod.keepAliveOnLastWaiter !== true) > 0
+        if (hadAuto) {
+          registry.cancelWhere((owner, prod) => owner?.sessionId === sessionId && owner?.trigger === 'auto' && prod.keepAliveOnLastWaiter !== true)
+          if (registry.hasUnwindingForTurn(turnKey)) await registry.awaitUnwindingForTurn(turnKey)
+          if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
+          production = registry.findProduction(cacheKey)
+        }
+      }
+    }
+    if (production === undefined) {
+      if (request.trigger === 'auto' && ledger !== null && typeof ledger.hasDispatch === 'function' && ledger.hasDispatch(dispatchKey)) {
+        diagnostics.count('duplicateDispatches')
+        return respond({ kind: RESULT_ABSTAIN, reason: 'already-dispatched' })
+      }
       // 内存里的次数管本进程（含进行中的任务）；账本里的次数在插件重启后仍然有效
       // （保存设置就会重启插件）。两者取更严的一个；账本在预留时还会再核对一次。
       const persistedCredit = ledger === null || typeof ledger.turnCredit !== 'function' ||
@@ -1032,7 +1102,11 @@ export function createPredictorService(options) {
         const after = staleReason()
         return respond(after ? { kind: RESULT_STALE, reason: after } : fallback ?? refused)
       }
-      if (registry.activeCount() >= 1) {
+      // Concurrency: max 1 active task per session, max 3 globally, and auto capped at 2 so manual always has a reserved slot.
+      const sessionBusy = registry.activeCount((owner) => owner?.sessionId === sessionId) >= 1
+      const globalBusy = registry.activeCount() >= MAX_GLOBAL_PRODUCTIONS
+      const autoBusy = request.trigger === 'auto' && registry.activeCount((owner) => owner?.trigger === 'auto') >= MAX_AUTO_PRODUCTIONS
+      if (sessionBusy || globalBusy || autoBusy) {
         diagnostics.count('unavailable')
         return respond({ kind: RESULT_UNAVAILABLE, reason: 'busy', retryAfterMs: 500 })
       }
@@ -1043,12 +1117,21 @@ export function createPredictorService(options) {
         turnId: request.anchor.turnId,
         completedEventSeq: request.anchor.completedEventSeq,
       })
-      production = registry.startProduction(cacheKey, async (productionSignal) => {
+      production = registry.startProduction(cacheKey, async (productionSignal, currentProd) => {
         const spend = { called: false }
         let outcome
         try {
-          outcome = await runProduction(request, productionSignal, verification, staleReason, (value) => productionMeta.set(cacheKey, value), spend)
+          outcome = await runProduction(
+            request,
+            productionSignal,
+            verification,
+            staleReason,
+            (value) => { currentProd.meta = value },
+            spend,
+            currentProd,
+          )
         } finally {
+          currentProd.keepAliveOnLastWaiter = false
           // 没有调用模型就结束的任务不占用本回合的预测机会：上下文读取失败、路由
           // 不可用、账本没写成、每日额度已满、回合在调用前过期或被取消、调用在流开始
           // 前失败，以及意外抛错，都把内存里的次数退回。账本里的回合次数只在预留成功
@@ -1067,6 +1150,11 @@ export function createPredictorService(options) {
           if (after) return { kind: RESULT_STALE, reason: after }
           if (productionSignal.aborted) return { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }
           if (local.length > 0) result = { ...result, local }
+          // Register offer in sessionState BEFORE writing offeredTexts / resultCache so concurrent
+          // waiters or subsequent cache hits never see an unregistered suggestionId as invalid.
+          if (!sessionState.registerOffer(result, sessionId, turn, initialState, request.anchor, revision)) {
+            return { kind: RESULT_UNAVAILABLE, reason: 'session-state-capacity' }
+          }
           // Only model candidates are remembered for "another one", WITH original suggestionId & expiresAt (N04/N18/R44).
           const existingEntries = (offeredTexts.get(turnKey) ?? []).filter((e) => e && e.expiresAt > now())
           const existingTexts = new Set(existingEntries.map((e) => e.text))
@@ -1077,14 +1165,19 @@ export function createPredictorService(options) {
         } else {
           const fallback = await localFallback(request, result, staleReason, filterContext)
           if (productionSignal.aborted) return { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }
-          if (fallback !== null) result = fallback
+          if (fallback !== null) {
+            if (!sessionState.registerOffer(fallback, sessionId, turn, initialState, request.anchor, revision)) {
+              return { kind: RESULT_UNAVAILABLE, reason: 'session-state-capacity' }
+            }
+            result = fallback
+          }
         }
         if (result.kind === RESULT_OFFER) cacheOffer(cacheKey, result)
         return result
-      }, { sessionId, turn })
+      }, { sessionId, turn, turnKey, trigger: request.trigger })
     }
     const result = await registry.attach(production, request.requestId, signal)
-    meta = productionMeta.get(cacheKey)
+    meta = production.meta
     if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
     const after = staleReason()
     return respond(after ? { kind: RESULT_STALE, reason: after } : result)
@@ -1243,6 +1336,9 @@ export function createPredictorService(options) {
       !completion.isCurrent() || !sessionState.claimSend(suggestionId, sessionId, sessionVersion, expectedConfigRevision)) {
       return refuse('session-state-changed')
     }
+    if (results !== null && typeof results.noteSendClaim === 'function') {
+      try { results.noteSendClaim(suggestionId, acceptedChoice(body)) } catch { /* stats only */ }
+    }
     diagnostics.count('sendClaims')
     return operationResult(operation, { granted: true, sessionVersion })
   }
@@ -1334,7 +1430,10 @@ export function createPredictorService(options) {
     }
     const candidate = normalizeConfig(persisted.config)
     const nextRevision = configRevision(candidate.config)
-    if (nextRevision !== revision) lastRoute = null
+    if (nextRevision !== revision) {
+      lastRoute = null
+      registry.cancelWhere(() => true)
+    }
     effective = candidate
     revision = nextRevision
     configErrors = [...candidate.errors]

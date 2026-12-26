@@ -141,7 +141,17 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
     const current = snapshot(sessionId, turn)
     if (current.hostId !== expectedHostId || current.pauseRevision !== expectedPauseRevision) return { reason: 'session-state-changed' }
     if (current.paused !== paused) {
-      if (!pauses.has(sessionId) && pauses.size >= MAX_PAUSE_SESSIONS) return { reason: 'session-pause-capacity' }
+      if (!pauses.has(sessionId) && pauses.size >= MAX_PAUSE_SESSIONS) {
+        // Evict stale unpaused entries older than OFFER_TTL_MS before hitting capacity.
+        const cutoff = now() - OFFER_TTL_MS
+        for (const [id, entry] of pauses) {
+          if (entry.paused === false && entry.resumedAt > 0 && entry.resumedAt < cutoff) {
+            pauses.delete(id)
+            if (pauses.size < MAX_PAUSE_SESSIONS) break
+          }
+        }
+        if (pauses.size >= MAX_PAUSE_SESSIONS) return { reason: 'session-pause-capacity' }
+      }
       pauses.set(sessionId, { paused, revision: ++sequence, resumedAt: paused ? 0 : now() })
       publish(sessionId, '')
     }
@@ -176,7 +186,16 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
       if (evicted !== undefined) {
         const evictedKey = terminalKey(evicted.sessionId, evicted.turn)
         const evictedTerm = terminals.get(evictedKey)
-        if (evictedTerm?.event !== 'accepted') {
+        // Only bump turnRevision if no other live sibling offer remains on the same (sessionId, turn),
+        // so evicting an older auto offer never breaks a newer manual offer on the same turn.
+        let hasLiveSibling = false
+        for (const other of projectedOffers.values()) {
+          if (other.sessionId === evicted.sessionId && other.turn === evicted.turn && other.expiresAt > timestamp) {
+            hasLiveSibling = true
+            break
+          }
+        }
+        if (!hasLiveSibling && evictedTerm?.event !== 'accepted') {
           terminals.set(evictedKey, {
             event: evictedTerm?.event ?? '',
             revision: ++sequence,
@@ -188,7 +207,9 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
         }
       }
     }
-    terminals.set(key, { ...previous, expiresAt: Math.max(previous?.expiresAt ?? 0, offer.expiresAt) })
+    // Re-read terminal AFTER eviction loop so a same-turn eviction revision bump is never clobbered.
+    const currentTerm = terminals.get(key)
+    terminals.set(key, { ...currentTerm, expiresAt: Math.max(currentTerm?.expiresAt ?? 0, offer.expiresAt) })
     projectedOffers.set(offer.suggestionId, {
       sessionId,
       turn,
@@ -234,7 +255,13 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
 
   function claimSend(suggestionId, sessionId, expected, configRevision) {
     const offer = sendableOffer(suggestionId, sessionId, expected, configRevision)
-    if (offer === null || sendClaims.size >= MAX_SEND_CLAIMS) return false
+    if (offer === null) return false
+    // Bounded FIFO eviction once 65,536 send claims have accumulated so long-lived hosts never deadlock.
+    while (sendClaims.size >= MAX_SEND_CLAIMS) {
+      const oldest = sendClaims.values().next().value
+      if (oldest === undefined) break
+      sendClaims.delete(oldest)
+    }
     sendClaims.add(terminalKey(sessionId, offer.turn))
     return true
   }
