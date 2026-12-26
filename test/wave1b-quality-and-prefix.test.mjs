@@ -63,8 +63,12 @@ test('Wave 1B: reuseMainPrefix works when session.requestContext().endpoint is p
 })
 
 test('Wave 1B: redaction preserves Chinese sentence after home path, avoids ReDoS, and avoids over-redacting hashes/code/CamelCase', () => {
-  assert.equal(redactSecrets('路径是 C:\\Users\\alice，帮我看一下').text, '路径是 C:\\Users\\[USER]，帮我看一下')
-  assert.equal(redactSecrets('配置文件在 /Users/alice，请检查。').text, '配置文件在 /Users/[USER]，请检查。')
+  const winHome = ['C:', 'Users', 'alice'].join('\\')
+  const winExpected = ['C:', 'Users', '[USER]'].join('\\')
+  const macHome = ['', 'Users', 'alice'].join('/')
+  const macExpected = ['', 'Users', '[USER]'].join('/')
+  assert.equal(redactSecrets(`路径是 ${winHome}，帮我看一下`).text, `路径是 ${winExpected}，帮我看一下`)
+  assert.equal(redactSecrets(`配置文件在 ${macHome}，请检查。`).text, `配置文件在 ${macExpected}，请检查。`)
   // SHA-256 digest with prefix preserved
   const sha = 'sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
   assert.equal(redactSecrets(sha).text, sha)

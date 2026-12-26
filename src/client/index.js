@@ -152,11 +152,20 @@ function createClient(react) {
       // Page-level signals only: focus/blur and tab visibility change whether a
       // suggestion may be painted. Composer-scoped observers live in the overlay.
       ctx.effect(() => {
+        let lastFocusStatusAt = 0
         const bump = () => runtime.noteDomMutation()
         const onFocusIn = () => bump()
         const activate = () => {
           bump()
-          if (pageVisible() && pageFocused()) void runtime.loadStatus()
+          if (pageVisible() && pageFocused()) {
+            const ts = Date.now()
+            const cfg = runtime.configStore.getSnapshot()
+            const upd = runtime.updateStore.getSnapshot()
+            if (cfg.hostError !== '' || upd.phase === 'checking' || ts - lastFocusStatusAt >= 10000) {
+              lastFocusStatusAt = ts
+              void runtime.loadStatus()
+            }
+          }
         }
         window.addEventListener('focus', activate)
         window.addEventListener('blur', bump)
@@ -387,11 +396,29 @@ function createClient(react) {
         }
       }, 'next-message-predictor: sidebar entry')
 
+      const debugHandle = {
+        ...runtime.debugApi(),
+        version: PLUGIN_VERSION,
+        buildId: PLUGIN_BUILD_ID,
+        viewId: runtime.getViewId(),
+        /** The interface language in use right now (a language id). */
+        language: () => t.language(),
+        /** Open this plugin's panel in the main area (same as clicking the sidebar entry). */
+        openPanel() {
+          if (layout === null) return false
+          try {
+            layout.selectPanel(PANEL_ID)
+            return true
+          } catch {
+            return false
+          }
+        },
+      }
       ctx.effect(
         () => () => {
           runtime.dispose()
           try {
-            delete window.__nextMessagePredictor
+            if (window.__nextMessagePredictor === debugHandle) delete window.__nextMessagePredictor
           } catch {
             /* ignore */
           }
@@ -400,24 +427,7 @@ function createClient(react) {
       )
 
       try {
-        window.__nextMessagePredictor = {
-          ...runtime.debugApi(),
-          version: PLUGIN_VERSION,
-          buildId: PLUGIN_BUILD_ID,
-          viewId: runtime.getViewId(),
-          /** The interface language in use right now (a language id). */
-          language: () => t.language(),
-          /** Open this plugin's panel in the main area (same as clicking the sidebar entry). */
-          openPanel() {
-            if (layout === null) return false
-            try {
-              layout.selectPanel(PANEL_ID)
-              return true
-            } catch {
-              return false
-            }
-          },
-        }
+        window.__nextMessagePredictor = debugHandle
       } catch {
         /* non-browser environment */
       }

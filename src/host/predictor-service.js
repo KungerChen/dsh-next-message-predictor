@@ -1499,7 +1499,7 @@ export function createPredictorService(options) {
       route,
       modelMode: effective.config.modelMode,
       promptVersion: PROMPT_VERSION,
-      capabilities: { ...capabilities, sessionState: true, sendClaim: adapter.sendClaimAvailable?.() === true },
+      capabilities: { ...capabilities, sessionState: true, sendClaim: adapter.sendClaimAvailable?.() === true, cachePeek: true },
       budget: ledger !== null && typeof ledger.snapshot === 'function' ? ledger.snapshot() : null,
       diagnostics: diagnostics.snapshot(),
       offerTtlMs: OFFER_TTL_MS,

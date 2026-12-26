@@ -124,8 +124,12 @@ export function nmpFallbackToDraft({ runtime, painted, card, input, actions, rea
 export async function nmpClaimAndAdopt({ runtime, painted, card, input, actions, signal, isCurrent, checkFullPreview }) {
   const started = performance.now()
   const reason = await runtime.claimSend(painted, signal)
-  if (signal.aborted || !isCurrent() || performance.now() - started >= SEND_CLAIM_TIMEOUT_MS ||
-    input !== findInput(card) || nmpReadAdoption(runtime, painted, card, input) === null) return
+  if (signal.aborted || !isCurrent() || input !== findInput(card) || nmpReadAdoption(runtime, painted, card, input) === null) return
+  if (performance.now() - started >= SEND_CLAIM_TIMEOUT_MS) {
+    // Hit the exact timeout boundary before external fallback timer fired: fill draft only and report.
+    nmpFallbackToDraft({ runtime, painted, card, input, actions, reason: 'send-interrupted' })
+    return
+  }
   if (typeof checkFullPreview === 'function' && checkFullPreview() !== true) {
     // Preview narrowed / truncated while waiting for Host grant: never submit; fill draft only if still valid.
     nmpFallbackToDraft({ runtime, painted, card, input, actions, reason: 'send-draft-only' })
@@ -167,9 +171,11 @@ export function createOverlayComponent(react, runtime, t) {
     inputActionsRef.current = inputActions
     const visibleRef = useRef(null)
     const sendingRef = useRef(null)
+    const adoptRef = useRef(null)
     const [geometry, setGeometry] = useState(null)
     const [fit, setFit] = useState(null)
-    const [fullPreview, setFullPreview] = useState(true)
+    // Fail-closed until rendered layout actually measures textRef as unclipped (N20/R23/R46).
+    const [fullPreview, setFullPreview] = useState(false)
     const [env, setEnv] = useState(null)
 
     if (typeof useChat !== 'function' || typeof useSession !== 'function' || typeof useInput !== 'function') {
@@ -229,7 +235,25 @@ export function createOverlayComponent(react, runtime, t) {
           runtime.noteDomMutation()
         }, 80)
       }
-      const onPortalMutation = () => {
+      const onPortalMutation = (records) => {
+        // Ignore streaming chat token mutations that cannot open/close a popup or dialog.
+        const relevant = Array.isArray(records) && records.some((record) => {
+          if (record.type === 'attributes') return true
+          for (const node of record.addedNodes) {
+            if (node && node.nodeType === 1) {
+              if (node.matches?.('[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]') ||
+                node.querySelector?.('[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]')) return true
+            }
+          }
+          for (const node of record.removedNodes) {
+            if (node && node.nodeType === 1) {
+              if (node.matches?.('[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]') ||
+                node.querySelector?.('[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]')) return true
+            }
+          }
+          return false
+        })
+        if (!relevant) return
         if (portalScheduled !== undefined) return
         portalScheduled = setTimeout(() => {
           portalScheduled = undefined
@@ -268,8 +292,12 @@ export function createOverlayComponent(react, runtime, t) {
         clearTimeout(compositionEndTimer)
         compositionEndTimer = setTimeout(syncComposing, 0)
       }
+      const onFocusOut = (event) => {
+        if (eventInsideCard(event, card)) syncComposing()
+      }
       document.addEventListener('compositionstart', onCompositionStart, true)
       document.addEventListener('compositionend', onCompositionEnd, true)
+      document.addEventListener('focusout', onFocusOut, true)
       syncComposing()
       return () => {
         if (observer !== undefined) observer.disconnect()
@@ -279,6 +307,8 @@ export function createOverlayComponent(react, runtime, t) {
         clearTimeout(compositionEndTimer)
         document.removeEventListener('compositionstart', onCompositionStart, true)
         document.removeEventListener('compositionend', onCompositionEnd, true)
+        document.removeEventListener('focusout', onFocusOut, true)
+        runtime.noteComposing(false)
       }
     }, [sessionId])
 
@@ -393,6 +423,8 @@ export function createOverlayComponent(react, runtime, t) {
       notice.kind !== 'predicting'
 
     // Measure the live editor and mirror its typography, including after resizing.
+    // Re-binds when `sessionId` changes; deliberately excludes `assist.text` / `assist.suggestionId`
+    // so cycling candidates never tears down ResizeObserver or flashes geometry to null.
     useLayoutEffect(() => {
       if (!visible && noticeText === '' && !wantButton) {
         setGeometry(null)
@@ -402,41 +434,67 @@ export function createOverlayComponent(react, runtime, t) {
       const card = findCard(anchor)
       const input = findInput(card)
       if (anchor === null || card === null || input === null) return undefined
+      let rafId = 0
       const measure = () => {
         const next = measureEditor(anchor, card, input)
         setGeometry((previous) => sameEnv(previous, next) ? previous : next)
       }
+      const scheduleMeasure = () => {
+        if (rafId !== 0) return
+        if (typeof requestAnimationFrame === 'function') {
+          rafId = requestAnimationFrame(() => {
+            rafId = 0
+            measure()
+          })
+        } else {
+          measure()
+        }
+      }
+      const onScroll = (event) => {
+        const target = event?.target
+        if (target !== window && target !== document && !(typeof Node === 'function' && target instanceof Node && target.contains(card))) {
+          return
+        }
+        scheduleMeasure()
+      }
       measure()
-      const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null
+      const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(scheduleMeasure) : null
       if (observer !== null) {
         observer.observe(input)
         observer.observe(card)
       }
-      window.addEventListener('resize', measure)
-      window.addEventListener('scroll', measure, true)
+      window.addEventListener('resize', scheduleMeasure)
+      window.addEventListener('scroll', onScroll, true)
       return () => {
+        if (rafId !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
         if (observer !== null) observer.disconnect()
-        window.removeEventListener('resize', measure)
-        window.removeEventListener('scroll', measure, true)
+        window.removeEventListener('resize', scheduleMeasure)
+        window.removeEventListener('scroll', onScroll, true)
         setGeometry(null)
       }
-    }, [visible, noticeText !== '', wantButton, assist.text, assist.suggestionId, env === null ? '' : env.draft])
+    }, [sessionId, visible, noticeText !== '', wantButton])
 
     // The suggestion owns Tab once it has been measured and painted (`showGhost`).
     // A long one is not hidden any more: it is clamped to two lines with an
     // ellipsis and Tab still fills in the complete text (B08). Measuring goes on
-    // while it shows, so resizing the composer repaints it in place.
+    // while it shows, so resizing the composer or chip width updates fullPreview in place.
     useLayoutEffect(() => {
       if (!visible || geometry === null) {
         setFit(null)
         setFullPreview(false)
-        return
+        return undefined
       }
-      setFit({ suggestionId: assist.suggestionId, geometry })
-      setFullPreview(nmpIsFullPreviewVisible(textRef.current))
-    }, [visible, geometry, assist.text, assist.suggestionId])
+      setFit((prev) => (prev !== null && prev.suggestionId === assist.suggestionId ? prev : { suggestionId: assist.suggestionId }))
+      const checkFull = () => setFullPreview(nmpIsFullPreviewVisible(textRef.current))
+      checkFull()
+      const textEl = textRef.current
+      if (textEl === null || typeof ResizeObserver !== 'function') return undefined
+      const observer = new ResizeObserver(checkFull)
+      observer.observe(textEl)
+      return () => observer.disconnect()
+    }, [visible, geometry, assist.text, assist.suggestionId, assist.candidateIndex, assist.candidates.length, env?.focused, configState.config.sendOnTab])
 
-    const showGhost = visible && fit !== null && fit.suggestionId === assist.suggestionId && fit.geometry === geometry
+    const showGhost = visible && geometry !== null && fit !== null && fit.suggestionId === assist.suggestionId
     useLayoutEffect(() => {
       visibleRef.current = showGhost ? assist : null
       // Revoke even if a later render restores the previous draft or candidate.
@@ -456,10 +514,11 @@ export function createOverlayComponent(react, runtime, t) {
     }, [showGhost, assist, env, sessionId])
     useEffect(() => {
       if (!showGhost) return
-      if (assist.suggestionId === '' || shownReportedRef.current === assist.suggestionId) return
-      shownReportedRef.current = assist.suggestionId
+      const shownKey = `${assist.suggestionId}:${assist.candidateIndex}`
+      if (assist.suggestionId === '' || shownReportedRef.current === shownKey) return
+      shownReportedRef.current = shownKey
       runtime.noteShown()
-    }, [showGhost, assist.suggestionId, runtime])
+    }, [showGhost, assist.suggestionId, assist.candidateIndex, runtime])
     const showNotice = !showGhost && noticeText !== '' && geometry !== null
     useLayoutEffect(() => {
       if (!showGhost && !showNotice) return undefined
@@ -565,9 +624,11 @@ export function createOverlayComponent(react, runtime, t) {
         .catch(() => { if (isCurrent()) runtime.noteSendFeedback(painted.sessionId, 'send-interrupted') })
         .finally(cleanup)
     }
+    // Keep keyboard handler bound to the latest adopt closure (with fresh fullPreview).
+    adoptRef.current = adopt
 
-    // Tab adopts, Esc dismisses — captured before the composer keymap and only
-    // for this exact card/editor/offer. Any failure falls through untouched.
+    // Tab adopts, Esc dismisses (or cancels in-flight prediction) — captured before
+    // the composer keymap and only for this exact card/editor/offer.
     useEffect(() => {
       const onKeyDown = (event) => {
         if (event.defaultPrevented === true) return
@@ -576,12 +637,12 @@ export function createOverlayComponent(react, runtime, t) {
           return
         }
         // The predict shortcut (Alt+\ unless changed in settings) asks for one
-        // prediction now; it is the only shortcut here that uses a modifier.
-        const manualChord = eventMatchesShortcut(
-          event,
-          parseShortcut(runtime.configStore.getSnapshot().config.predictShortcut) ?? parseShortcut(DEFAULT_PREDICT_SHORTCUT),
-        )
-        if (!manualChord && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return
+        // prediction now; Shift+shortcut steps backward in the current candidate ring.
+        const parsedShortcut = parseShortcut(runtime.configStore.getSnapshot().config.predictShortcut) ?? parseShortcut(DEFAULT_PREDICT_SHORTCUT)
+        const manualChord = eventMatchesShortcut(event, parsedShortcut)
+        const reverseChord = !manualChord && parsedShortcut !== null && !parsedShortcut.shift &&
+          eventMatchesShortcut(event, { ...parsedShortcut, shift: true })
+        if (!manualChord && !reverseChord && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return
         if (isComposingEvent(event)) return
         if (runtime.signalsStore.getSnapshot().composing === true) return
         const target = event.target
@@ -592,6 +653,11 @@ export function createOverlayComponent(react, runtime, t) {
         if (!eventInsideCard(event, ownCard)) return
         const input = findInput(ownCard)
         if (!editorHasFocus(input) || !input.contains(target)) return
+        if (reverseChord && visibleRef.current && runtime.stepPreviousCandidate()) {
+          event.preventDefault()
+          event.stopPropagation()
+          return
+        }
         if (manualChord) {
           // Off means off: with the feature disabled the key is left alone.
           if (runtime.configStore.getSnapshot().config.enabled !== true) return
@@ -603,9 +669,16 @@ export function createOverlayComponent(react, runtime, t) {
           runtime.predictNow()
           return
         }
+        if (event.key === 'Escape' && !visibleRef.current) {
+          if (!readComposing(input) && !hasOpenMenuOrDialog(ownCard) && runtime.cancelInflight()) {
+            event.preventDefault()
+            event.stopPropagation()
+          }
+          return
+        }
         if (!visibleRef.current) return
         if (event.key === 'Tab') {
-          adopt(event)
+          adoptRef.current?.(event)
           return
         }
         // O06: 空草稿且光标在开头时，右方向键也可填入（不干扰正常光标移动）。
@@ -614,7 +687,7 @@ export function createOverlayComponent(react, runtime, t) {
           if (selection !== null && selection.rangeCount > 0) {
             const range = selection.getRangeAt(0)
             if (range.collapsed && range.startOffset === 0 && input.contains(range.startContainer)) {
-              adopt(event, visibleRef.current, true)
+              adoptRef.current?.(event, visibleRef.current, true)
             }
           }
           return
@@ -816,9 +889,15 @@ export function createOverlayComponent(react, runtime, t) {
           'data-nmp-send-feedback': '',
           role: 'status',
           style: {
-            position: 'absolute', bottom: '4px', right: '8px', zIndex: 3, padding: '2px 6px',
-            borderRadius: '4px', background: 'var(--dsw-alias-bg-layer-1)',
-            color: 'var(--dsw-alias-label-secondary)', fontSize: '11px',
+            position: 'absolute',
+            top: geometry !== null ? `${geometry.top}px` : '4px',
+            right: '8px',
+            zIndex: 3,
+            padding: '2px 6px',
+            borderRadius: '4px',
+            background: 'var(--dsw-alias-bg-layer-1)',
+            color: 'var(--dsw-alias-label-secondary)',
+            fontSize: '11px',
           },
         }, t(notice.reason === 'send-draft-only' ? 'ghost.sendDraftOnly' :
           notice.reason === 'send-outcome-unknown' ? 'ghost.sendNotConfirmed' : 'ghost.sendNotSent'))
@@ -835,6 +914,9 @@ export function createOverlayComponent(react, runtime, t) {
               // Keep the caret in the input: the click must not move focus.
               onMouseDown: (event) => event.preventDefault(),
               onClick: () => {
+                if (configState.config.requireInputFocus === true && !env?.focused) {
+                  findInput(findCard(anchorRef.current))?.focus?.()
+                }
                 runtime.predictNow()
               },
               style: {
@@ -873,18 +955,19 @@ export function createSessionPauseComponent(react, runtime, t) {
     const control = useStore(react, runtime.sessionControlStore)
     useStore(react, runtime.shellStore)
     if (!configState.config.enabled || control.sessionId !== sessionId || !control.show || state.sessionId !== sessionId) return null
-    const action = t(state.paused ? 'ghost.sessionResume' : 'ghost.sessionPause')
     const error = state.reason === '' ? '' : nmpLookupCode(t, 'reason', state.reason)
-    const disabled = state.pending || !state.available || !control.canEdit
+    const sessionReady = state.available === true || state.pauseAvailable === true
+    const disabled = state.pending || !sessionReady || !control.canEdit
     const hint = error || t(state.paused ? 'ghost.sessionResumeHint' : 'ghost.sessionPauseHint')
     return h('span', { style: { position: 'relative', display: 'inline-flex', flex: 'none' } },
       h('button', {
         type: 'button',
-        'aria-label': action,
+        // Static toggle label paired with aria-pressed for unambiguous screen-reader polarity; dynamic tooltip in title.
+        'aria-label': t('ghost.sessionPause'),
         'aria-pressed': state.paused,
         'aria-busy': state.pending || undefined,
         'data-nmp-session-toggle': '',
-        'data-nmp-session-state': state.pending ? 'pending' : !state.available ? 'unavailable' : state.paused ? 'paused' : 'active',
+        'data-nmp-session-state': state.pending ? 'pending' : !sessionReady ? 'unavailable' : state.paused ? 'paused' : 'active',
         title: hint,
         disabled,
         onMouseDown: (event) => event.preventDefault(),
@@ -900,7 +983,7 @@ export function createSessionPauseComponent(react, runtime, t) {
           background: state.paused ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
           color: 'var(--dsw-alias-label-secondary)',
           opacity: disabled ? 0.5 : 1,
-          cursor: disabled ? 'default' : 'pointer',
+          cursor: state.pending ? 'progress' : disabled ? 'default' : 'pointer',
         },
       }, h('svg', {
         width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',

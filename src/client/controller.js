@@ -111,7 +111,9 @@ const RPC_TIMEOUT_PREDICT_MARGIN_MS = 15000
 const STATUS_RETRY_DELAYS_MS = [2000, 5000, 15000, 30000]
 const SESSION_POLL_MS = 800
 const SESSION_BACKGROUND_POLL_MS = 5000
-const SESSION_FRESH_MS = 2000
+// Greater than SESSION_POLL_MS + SESSION_RPC_TIMEOUT_MS (2600ms) and background poll (5000ms)
+// so a slow 3s+ model response or normal window return never fails with false stale-view.
+const SESSION_FRESH_MS = 6000
 const SESSION_RPC_TIMEOUT_MS = 1800
 
 const NO_CANDIDATES = Object.freeze([])
@@ -147,7 +149,7 @@ const INITIAL_ASSIST = {
  * Kept apart from the assist state, which sync() resets freely.
  */
 const INITIAL_NOTICE = { kind: '', reason: '', sessionId: '', at: 0 }
-const INITIAL_SESSION_STATE = { available: false, pending: false, paused: false, terminal: '', reason: '', sessionId: '' }
+const INITIAL_SESSION_STATE = { available: false, pauseAvailable: false, pending: false, paused: false, terminal: '', reason: '', sessionId: '' }
 const INITIAL_SESSION_CONTROL = { sessionId: '', show: false, canEdit: false }
 
 const INITIAL_CONFIG_STATE = {
@@ -229,8 +231,13 @@ export function createClientRuntime(options) {
   let sessionPollTimer
   let sessionRead = null
   let sessionWrite = null
+  let terminalWrite = null
   let lastSessionCheckAt = 0
   let knownSessionSnapshot = null
+  /** Sessions observed in `running: true` before switching away (2 min TTL), so returning after completion auto-triggers. */
+  const runningSessions = new Map()
+  /** Deduped cacheOnly Host peek keys per turn anchor so switch-back hydrates finished background/peer offers once. */
+  const cachePeekedAnchors = new Set()
   /** @type {Set<string>} turn keys auto-served this session */
   const servedAuto = new Set()
   /** @type {Map<string, number>} turn key -> manual predictions asked on it (first + "another one") */
@@ -288,12 +295,19 @@ export function createClientRuntime(options) {
     return /^(?:好|好的|可以|行|同意|确认|批准|继续|按这个来|直接执行|ok|yes|proceed)[。．.！!]*$/iu.test(t)
   }
 
+  function clearManualFallback(reportClosed = false) {
+    const fallback = manualFallback
+    manualFallback = null
+    if (fallback !== null && reportClosed) {
+      reportOutcome(fallback.record.suggestionId, fallback.record.sessionId, 'closed')
+    }
+    return fallback
+  }
+
   function invalidateAnchorNow(env, status = 'abstained', reason = 'stale-context') {
     const key = anchorIdentityKey(env)
     if (key !== '') addBounded(invalidatedAnchors, key)
-    const fallback = manualFallback
-    manualFallback = null
-    if (fallback !== null) reportOutcome(fallback.record.suggestionId, fallback.record.sessionId, 'closed')
+    clearManualFallback(true)
     if (env?.sessionId) offersBySession.delete(env.sessionId)
     if (env) suspendedOffers.delete(turnKeyOf(env))
     clearTimer()
@@ -378,6 +392,7 @@ export function createClientRuntime(options) {
       turnKey: state.turnKey,
       completedEventSeq: state.completedEventSeq,
       contextRevision: state.contextRevision,
+      configRevision: state.configRevision,
       sessionVersion: state.sessionVersion,
     }
   }
@@ -398,7 +413,7 @@ export function createClientRuntime(options) {
     const cached = offersBySession.get(env.sessionId)
     if (cached === undefined) return false
     const record = cached.record
-    if (record.expiresAt <= now()) {
+    if (record.expiresAt <= now() || (record.configRevision !== undefined && record.configRevision !== configStore.getSnapshot().revision)) {
       offersBySession.delete(env.sessionId)
       return false
     }
@@ -689,7 +704,7 @@ export function createClientRuntime(options) {
     } else if (Date.now() >= expiresAt) {
       finishUpdate('failed', 'unconfirmed')
     } else {
-      updateTimer = setTimeout(() => void loadStatus(2000), Math.min(LOCAL_UPDATE_RECHECK_MS, expiresAt - Date.now()))
+      updateTimer = setTimeout(() => void loadStatus(2000, true), Math.min(LOCAL_UPDATE_RECHECK_MS, expiresAt - Date.now()))
       updateTimer?.unref?.()
     }
   }
@@ -716,7 +731,7 @@ export function createClientRuntime(options) {
       // The next renderer must see its result before reporting completion.
       request.settled = true
     }
-    if (!disposed) void loadStatus(2000)
+    if (!disposed) void loadStatus(2000, true)
     return true
   }
 
@@ -737,13 +752,14 @@ export function createClientRuntime(options) {
       const body = await rpc(OPERATION_STATUS, {}, undefined, timeoutMs)
       if (disposed || generation !== statusGeneration) return { ok: false, error: 'stale-status' }
       if (!body || body.ok !== true || body.value === null || typeof body.value !== 'object') {
-        const message = body && body.error && body.error.message ? body.error.message : 'status unavailable'
+        const errorCode = body && body.error && typeof body.error.code === 'string' && body.error.code !== '' ? body.error.code : ''
+        const message = errorCode || (body && body.error && body.error.message ? body.error.message : 'status-unavailable')
         return statusFailed(String(message))
       }
       const value = body.value
       cancelStatusRetry()
       statusRetryAttempt = 0
-      configStore.set({
+      const nextState = {
         ready: true,
         config: coerceConfig(value.config),
         revision: typeof value.configRevision === 'number' ? value.configRevision : 0,
@@ -758,7 +774,11 @@ export function createClientRuntime(options) {
         mode: typeof value.mode === 'string' ? value.mode : '',
         hostVersion: typeof value.version === 'string' ? value.version : '',
         localBuild: clientBuildId ? nmpLocalBuildStatus(value.localBuild, clientBuildId) : null,
-      })
+      }
+      const prev = configStore.getSnapshot()
+      if (!prev.ready || JSON.stringify(prev) !== JSON.stringify(nextState)) {
+        configStore.set(nextState)
+      }
       return { ok: true, value }
     } catch (error) {
       if (disposed || generation !== statusGeneration) return { ok: false, error: 'stale-status' }
@@ -783,8 +803,9 @@ export function createClientRuntime(options) {
     try {
       const body = await rpc(OPERATION_CONFIG_SET, { patch }, undefined, RPC_TIMEOUT_SAVE_MS)
       if (!body || body.ok !== true) {
+        const code = body && body.error && typeof body.error.code === 'string' && body.error.code !== '' ? body.error.code : ''
         const message = body && body.error && typeof body.error.message === 'string' ? body.error.message : ''
-        return { ok: false, error: message }
+        return { ok: false, error: code || message }
       }
       const value = body.value ?? {}
       configStore.set({
@@ -861,8 +882,9 @@ export function createClientRuntime(options) {
   function sessionStateReason(env) {
     if (!coordinating()) return ''
     const state = sessionStore.getSnapshot()
+    const staleThreshold = sessionRead !== null ? SESSION_FRESH_MS * 2 : SESSION_FRESH_MS
     if (state.sessionId !== env.sessionId || state.pending || !state.available ||
-      queryKey(sessionQuery) !== queryKey(stateQueryFor(env)) || now() - lastSessionCheckAt > SESSION_FRESH_MS) {
+      queryKey(sessionQuery) !== queryKey(stateQueryFor(env)) || now() - lastSessionCheckAt > staleThreshold) {
       return state.reason || 'session-state-unavailable'
     }
     if (state.paused) return 'session-paused'
@@ -913,7 +935,7 @@ export function createClientRuntime(options) {
 
   function invalidateSessionWork(sessionId, wholeSession, state) {
     clearNotice()
-    manualFallback = null
+    clearManualFallback(true)
     if (wholeSession) {
       completionArm = null
       pendingBySession.delete(sessionId)
@@ -942,10 +964,10 @@ export function createClientRuntime(options) {
     }
     const pauseChanged = known !== null && (!sameHost || value.pauseRevision !== known.value.pauseRevision)
     const terminalChanged = sameTurn && value.turnRevision !== known.value.turnRevision
-    const next = { ...value, available: true, pending: false, reason: '' }
+    const next = { ...value, available: true, pauseAvailable: true, pending: false, reason: '' }
     knownSessionSnapshot = { query, value }
     lastSessionCheckAt = now()
-    if (!previous.available || previous.pending || previous.reason || !sameSessionVersion(previous, next) ||
+    if (!previous.available || !previous.pauseAvailable || previous.pending || previous.reason || !sameSessionVersion(previous, next) ||
       previous.paused !== next.paused || previous.terminal !== next.terminal) sessionStore.set(() => next)
     const active = assistStore.getSnapshot()
     if (value.paused) offersBySession.delete(query.sessionId)
@@ -965,9 +987,9 @@ export function createClientRuntime(options) {
     if (active.status === 'offered' && latestEnv !== null && active.sessionId === latestEnv.sessionId) {
       rememberOffer(active, latestEnv)
     }
-    sessionStore.set({ available: false, pending: false, reason })
+    sessionStore.set({ available: false, pauseAvailable: false, pending: false, reason })
     clearNotice()
-    manualFallback = null
+    clearManualFallback(true)
     completionArm = null
     clearWork(state?.paused ? 'paused' : state?.terminal || 'idle')
   }
@@ -1000,8 +1022,10 @@ export function createClientRuntime(options) {
       cancelSessionRead()
       if (sessionQuery?.sessionId !== query.sessionId) {
         stopSessionTracking()
-        sessionStore.set({ sessionId: query.sessionId })
+        sessionStore.set({ sessionId: query.sessionId, pauseAvailable: false })
       } else {
+        // Keep pauseAvailable intact across turn transitions within the SAME sessionId
+        // so the SessionPause button does not flicker disabled on every turn boundary.
         sessionStore.set({ available: false })
       }
       sessionQuery = query
@@ -1015,7 +1039,7 @@ export function createClientRuntime(options) {
     const query = sessionQuery
     const state = sessionStore.getSnapshot()
     if (query?.sessionId !== sessionId || state.sessionId !== sessionId || sessionWrite !== null ||
-      !state.available || now() - lastSessionCheckAt > SESSION_FRESH_MS) {
+      (!state.available && !state.pauseAvailable) || now() - lastSessionCheckAt > SESSION_FRESH_MS * 2) {
       void refreshSessionState()
       return false
     }
@@ -1035,9 +1059,12 @@ export function createClientRuntime(options) {
     if (disposed || abort.signal.aborted || sessionWrite !== abort) return false
     sessionWrite = null
     if (body?.ok !== true) {
-      const reason = body?.error?.code === 'session-pause-capacity' ? body.error.code : 'session-pause-failed'
-      sessionStore.set({ pending: false, available: false, reason })
+      const code = body?.error?.code
+      const reason = code === 'session-pause-capacity' || code === 'session-state-changed' ? code : 'session-pause-failed'
+      sessionStore.set({ pending: false, available: false, pauseAvailable: false, reason })
       invalidateSessionWork(query.sessionId, true, state)
+      // Surface the failure via visible composer notice as well as the accessible status span.
+      noticeStore.set({ kind: 'none', reason, sessionId, at: now() })
       // Preserve the failure long enough to read it. The next poll confirms
       // the current state even when the Host committed but its reply was lost.
       scheduleSessionRead()
@@ -1132,6 +1159,9 @@ export function createClientRuntime(options) {
       sessionId: env.sessionId,
       turnId: env.turnId,
       turnKey: tkey,
+      completedEventSeq: env.completedEventSeq,
+      contextRevision: env.contextRevision,
+      offerDraftRev: env.draftRev,
       configRevision: requestedRevision,
     })
     let body
@@ -1154,10 +1184,26 @@ export function createClientRuntime(options) {
       activeRequest = null
       // B07: 传输失败允许自动重试一次；模型/内容失败不重试。
       if (retryCount < 1) {
-        setAssist({ ...INITIAL_ASSIST, status: 'waiting', sessionId: env.sessionId, turnId: env.turnId, turnKey: tkey })
+        setAssist({
+          ...INITIAL_ASSIST,
+          status: 'waiting',
+          sessionId: env.sessionId,
+          turnId: env.turnId,
+          turnKey: tkey,
+          completedEventSeq: env.completedEventSeq,
+          contextRevision: env.contextRevision,
+          offerDraftRev: env.draftRev,
+          configRevision: requestedRevision,
+        })
         timer = setTimeout(() => {
           timer = undefined
-          if (!disposed) void requestPrediction(trigger, env, 1, attempt)
+          const currentEnv = latestEnv
+          if (disposed || currentEnv === null) return
+          if (!sameAnchor(currentEnv, env) || currentEnv.draftRev !== env.draftRev || !eligibility(currentEnv).ok) {
+            endWithoutOffer({ ...INITIAL_ASSIST, status: 'failed', reason: 'transport', error: textOf(error), sessionId: env.sessionId })
+            return
+          }
+          void requestPrediction(trigger, currentEnv, 1, attempt)
         }, RETRY_DELAY_MS)
         timer?.unref?.()
         return
@@ -1176,12 +1222,18 @@ export function createClientRuntime(options) {
       endWithoutOffer({ ...INITIAL_ASSIST, status: 'failed', reason: `invalid-response:${validation.error}`, sessionId: env.sessionId })
       return
     }
+    // If the Host just returned an authoritative matching sessionVersion, refresh local freshness
+    // so a slow 3s-8s model call is never discarded as stale-view just because the client poll aged.
+    if (sessionVersion !== undefined && body.sessionVersion !== undefined && sameSessionVersion(body.sessionVersion, sessionVersion)) {
+      lastSessionCheckAt = now()
+    }
     const current = latestEnv
     // The view moved on while the Host was answering, or this anchor was already invalidated by Host: never paint this result.
     if (
       !sameAnchor(current, env) || current.draftRev !== env.draftRev || invalidatedAnchors.has(anchorIdentityKey(env)) ||
       !eligibility(current).ok || configStore.getSnapshot().revision !== requestedRevision
     ) {
+      clearManualFallback(true)
       setAssist({ ...INITIAL_ASSIST, status: 'abstained', reason: 'stale-view', sessionId: env.sessionId })
       return
     }
@@ -1189,11 +1241,13 @@ export function createClientRuntime(options) {
     if (result.kind === 'offer') {
       if (sessionVersion !== undefined && (!sameSessionVersion(body.sessionVersion, sessionVersion) ||
         !currentSessionVersion(body.sessionVersion))) {
+        clearManualFallback(true)
         clearWork('idle')
         void refreshSessionState()
         return
       }
       if (body.configRevision !== requestedRevision || result.expiresAt <= now()) {
+        clearManualFallback(true)
         clearOffer('idle')
         if (body.configRevision !== requestedRevision) void loadStatus()
         return
@@ -1243,11 +1297,27 @@ export function createClientRuntime(options) {
     }
     // B07: Host 并发忙时按 retryAfterMs 自动重试一次；模型失败不重试。
     if (result.kind === 'unavailable' && retryCount < 1 && (result.reason === 'busy' || typeof result.retryAfterMs === 'number')) {
-      setAssist({ ...INITIAL_ASSIST, status: 'waiting', sessionId: env.sessionId, turnId: env.turnId, turnKey: tkey })
+      setAssist({
+        ...INITIAL_ASSIST,
+        status: 'waiting',
+        sessionId: env.sessionId,
+        turnId: env.turnId,
+        turnKey: tkey,
+        completedEventSeq: env.completedEventSeq,
+        contextRevision: env.contextRevision,
+        offerDraftRev: env.draftRev,
+        configRevision: requestedRevision,
+      })
       const delay = Math.max(RETRY_DELAY_MS, Number(result.retryAfterMs) || 0)
       timer = setTimeout(() => {
         timer = undefined
-        if (!disposed) void requestPrediction(trigger, env, 1, attempt)
+        const currentEnv = latestEnv
+        if (disposed || currentEnv === null) return
+        if (!sameAnchor(currentEnv, env) || currentEnv.draftRev !== env.draftRev || !eligibility(currentEnv).ok) {
+          endWithoutOffer({ ...INITIAL_ASSIST, status: 'unavailable', reason: result.reason, hintMs: result.retryAfterMs, sessionId: env.sessionId })
+          return
+        }
+        void requestPrediction(trigger, currentEnv, 1, attempt)
       }, delay)
       timer?.unref?.()
       return
@@ -1286,7 +1356,53 @@ export function createClientRuntime(options) {
       reportOutcome(fallback.record.suggestionId, fallback.record.sessionId, 'closed')
       return
     }
+    // Clear any stray 'none' notice triggered by setAssist(patch) before restoring the previous suggestion.
+    clearNotice()
     showOffer(current, { ...fallback.record, offerDraftRev: current.draftRev })
+  }
+
+  /** Zero-cost Host cache peek on session switch-back: hydrates background/peer offers with zero LLM call. */
+  async function peekHostCache(env) {
+    if (disposed || env === null || !env.sessionId || !env.turnId || !(env.completedEventSeq > 0)) return
+    const key = anchorIdentityKey(env)
+    if (key === '' || cachePeekedAnchors.has(key) || invalidatedAnchors.has(key)) return
+    const check = eligibility(env)
+    if (!check.ok) return
+    const sessionVersion = coordinating() ? sessionStore.getSnapshot() : undefined
+    const requestedRevision = configStore.getSnapshot().revision
+    addBounded(cachePeekedAnchors, key)
+    try {
+      const id = makeRequestId()
+      const anchor = anchorFor(env)
+      const body = await rpc(OPERATION_PREDICT, {
+        schemaVersion: SCHEMA_VERSION,
+        operation: OPERATION_PREDICT,
+        requestId: id,
+        viewId,
+        anchor,
+        expectedConfigRevision: requestedRevision,
+        ...(sessionVersion === undefined ? {} : { sessionVersion: {
+          hostId: sessionVersion.hostId, pauseRevision: sessionVersion.pauseRevision, turnRevision: sessionVersion.turnRevision,
+        } }),
+        trigger: 'auto',
+        cacheOnly: true,
+      }, undefined, 1500)
+      if (disposed || body?.result?.kind !== 'offer') return
+      const validation = validateResponseForClient(body, { requestId: id, anchor })
+      if (!validation.ok) return
+      const current = latestEnv
+      const assist = assistStore.getSnapshot()
+      if (
+        current === null || !sameAnchor(current, env) || current.draftRev !== env.draftRev ||
+        (assist.status !== 'idle' && assist.status !== 'closed') ||
+        configStore.getSnapshot().revision !== requestedRevision ||
+        !eligibility(current).ok || body.result.expiresAt <= now()
+      ) return
+      if (sessionVersion !== undefined && (!sameSessionVersion(body.sessionVersion, sessionVersion) || !currentSessionVersion(body.sessionVersion))) return
+      showOffer(current, { ...body.result, sessionVersion: body.sessionVersion })
+    } catch {
+      /* optional cache peek; ignore errors */
+    }
   }
 
   /**
@@ -1368,8 +1484,26 @@ export function createClientRuntime(options) {
       if (completionArm === null || completionArm.idleAt !== null) {
         completionArm = { turnIdAtArm: env.turnId, idleAt: null, configRevision: configState.revision }
       }
+      runningSessions.delete(env.sessionId)
+      runningSessions.set(env.sessionId, { turnIdAtArm: env.turnId, at: now(), configRevision: configState.revision })
+      while (runningSessions.size > SESSION_CACHE_LIMIT) runningSessions.delete(runningSessions.keys().next().value)
       clearWork('idle', 'overwritten')
       return
+    }
+    // If we previously observed this session running before switching away and it completed while away,
+    // arm completion now (bounded to 2 min TTL) so returning to the session auto-predicts cleanly.
+    const wasRunning = runningSessions.get(env.sessionId)
+    if (wasRunning !== undefined) {
+      runningSessions.delete(env.sessionId)
+      if (
+        completionArm === null &&
+        env.turnId !== '' &&
+        env.turnId !== wasRunning.turnIdAtArm &&
+        now() - wasRunning.at <= 120000 &&
+        wasRunning.configRevision === configState.revision
+      ) {
+        completionArm = { turnIdAtArm: wasRunning.turnIdAtArm, idleAt: now(), configRevision: configState.revision }
+      }
     }
     if (completionArm !== null) {
       completionArm.idleAt ??= now()
@@ -1427,7 +1561,9 @@ export function createClientRuntime(options) {
       if (suspended !== undefined) {
         const active = assistStore.getSnapshot()
         if (
-          suspended.record.expiresAt <= now() || suspended.record.turnId !== env.turnId ||
+          suspended.record.expiresAt <= now() ||
+          (suspended.record.configRevision !== undefined && suspended.record.configRevision !== configState.revision) ||
+          suspended.record.turnId !== env.turnId ||
           suspended.record.completedEventSeq !== env.completedEventSeq || suspended.record.contextRevision !== env.contextRevision ||
           (coordinated.available && !currentSessionVersion(suspended.record.sessionVersion))
         ) {
@@ -1460,12 +1596,15 @@ export function createClientRuntime(options) {
       return
     }
     if (state.status === 'requesting' || state.status === 'waiting') {
+      const check = eligibility(env)
+      const transientSessionRefresh = !check.ok && check.reason === 'session-state-unavailable' && sessionRead !== null
       if (
         !sameAnchor(previous, env) || previous.draftRev !== env.draftRev ||
-        state.configRevision !== configState.revision || !eligibility(env).ok
+        state.configRevision !== configState.revision || (!check.ok && !transientSessionRefresh)
       ) {
         // B01：窗口不可见/失焦导致 waiting 被取消时，记下待补发。
-        if (state.status === 'waiting' && eligibility(env).reason === 'window-inactive') rememberPending(state)
+        if (state.status === 'waiting' && check.reason === 'window-inactive') rememberPending(state)
+        clearManualFallback(true)
         clearWork('idle')
       }
       return
@@ -1482,8 +1621,11 @@ export function createClientRuntime(options) {
     if (pending !== undefined) {
       const windowMinutes = Number(configState.config.autoWindowMinutes)
       const resendWindowMs = Number.isFinite(windowMinutes) && windowMinutes > 0 ? windowMinutes * 60 * 1000 : RESEND_WINDOW_MS
-      if (now() - pending.at > resendWindowMs || env.turnId !== pending.turnId) {
+      const hydratingEarlier = pending.completedEventSeq > 0 && env.completedEventSeq < pending.completedEventSeq
+      if (now() - pending.at > resendWindowMs || (!hydratingEarlier && env.turnId !== pending.turnId)) {
         pendingBySession.delete(env.sessionId)
+      } else if (hydratingEarlier) {
+        return
       } else if (configState.config.manualOnly === true) {
         // 手动模式下不补发自动预测。
         pendingBySession.delete(env.sessionId)
@@ -1512,6 +1654,16 @@ export function createClientRuntime(options) {
       if (check.ok) scheduleAuto(env, tkey)
       // B01：失焦/不可见时先记下，聚焦后补发（Host 仍有 30 分钟窗口）。
       else if (check.reason === 'window-inactive') rememberPending({ ...env, turnKey: tkey })
+      return
+    }
+    // Zero-cost Host cache hydration when switching back to a session whose offer finished in background or another window.
+    if (
+      configState.capabilities?.cachePeek === true &&
+      (state.status === 'idle' || state.status === 'closed') &&
+      env.completedEventSeq > 0 &&
+      eligibility(env).ok
+    ) {
+      void peekHostCache(env)
     }
   }
 
@@ -1582,7 +1734,7 @@ export function createClientRuntime(options) {
     if (acceptedTurns.has(tkey)) return refuse('turn-closed')
     // Asking for another one: the suggestion on screen steps aside while the
     // model is asked, and is kept in case nothing new comes back.
-    manualFallback = null
+    clearManualFallback(true)
     if (status === 'offered') {
       const state = assistStore.getSnapshot()
       if (state.suggestionId !== '') manualFallback = { record: offerRecord(state) }
@@ -1594,8 +1746,44 @@ export function createClientRuntime(options) {
     clearTimer()
     completionArm = null
     noticeStore.set({ kind: 'predicting', reason: '', sessionId, at: now() })
+    // If a dismiss RPC just fired on this session, wait for its new turnRevision before dispatching
+    // so applySessionSnapshot cannot race and abort this explicit manual prediction.
+    if (terminalWrite !== null && terminalWrite.sessionId === sessionId) {
+      const pendingWrite = terminalWrite.promise
+      void pendingWrite.finally(() => {
+        const currentEnv = latestEnv
+        if (disposed || currentEnv === null || !sameAnchor(currentEnv, env) || currentEnv.draftRev !== env.draftRev) return
+        void requestPrediction('manual', currentEnv, 0, used)
+      })
+      return { ok: true }
+    }
     void requestPrediction('manual', env, 0, used)
     return { ok: true }
+  }
+
+  /** Step backward through the current local candidate ring without calling the model. */
+  function stepPreviousCandidate() {
+    const state = assistStore.getSnapshot()
+    if (state.status !== 'offered' || state.candidates.length <= 1) return false
+    const total = state.candidates.length
+    const prev = (state.candidateIndex - 1 + total) % total
+    setAssist({ ...state, text: state.candidates[prev], candidateIndex: prev })
+    return true
+  }
+
+  /** Cancel an in-flight manual/auto prediction immediately (e.g. Esc while predicting). */
+  function cancelInflight() {
+    const state = assistStore.getSnapshot()
+    if (state.status !== 'requesting' && state.status !== 'waiting') return false
+    clearTimer()
+    abortInflight()
+    clearNotice()
+    if (manualFallback !== null) {
+      endWithoutOffer({ ...INITIAL_ASSIST, status: 'idle', sessionId: state.sessionId })
+    } else {
+      setAssist({ ...INITIAL_ASSIST, status: 'idle', sessionId: state.sessionId, turnKey: state.turnKey, turnId: state.turnId })
+    }
+    return true
   }
 
   function offerMatches(state, env) {
@@ -1634,7 +1822,12 @@ export function createClientRuntime(options) {
     if (capabilities.sendClaim !== true) return 'send-unavailable'
     try {
       const body = await rpc(OPERATION_SEND_CLAIM, {
-        suggestionId: painted.suggestionId, sessionId: painted.sessionId, expectedConfigRevision: revision, sessionVersion,
+        suggestionId: painted.suggestionId,
+        sessionId: painted.sessionId,
+        expectedConfigRevision: revision,
+        sessionVersion,
+        ...(Number.isInteger(painted.candidateIndex) ? { index: painted.candidateIndex } : {}),
+        ...(typeof painted.sources?.[painted.candidateIndex] === 'string' ? { source: painted.sources[painted.candidateIndex] } : {}),
       }, signal, SEND_CLAIM_TIMEOUT_MS)
       if (signal.aborted || disposed) return 'session-state-changed'
       const result = body?.ok === true ? body.value : null
@@ -1737,7 +1930,8 @@ export function createClientRuntime(options) {
 
   function reportTerminal(operation, payload) {
     const query = sessionQuery
-    void rpc(operation, payload).then((body) => {
+    const token = { sessionId: payload?.sessionId ?? '', promise: null }
+    const promise = rpc(operation, payload).then((body) => {
       if (query === null || query !== sessionQuery || disposed) return
       const state = body?.value?.sessionState
       if (state !== undefined && body.value.turn === sessionTurnIdentity(query.anchor)) {
@@ -1747,8 +1941,13 @@ export function createClientRuntime(options) {
           return
         }
       }
-      void refreshSessionState()
-    }).catch(() => { void refreshSessionState() })
+      return refreshSessionState()
+    }).catch(() => refreshSessionState()).finally(() => {
+      if (terminalWrite === token) terminalWrite = null
+    })
+    token.promise = promise
+    terminalWrite = token
+    void promise
   }
 
   /** O07: another ghost plugin was detected; step aside until it disappears. */
@@ -1847,11 +2046,12 @@ export function createClientRuntime(options) {
     if (state.status === 'offered') remembered = rememberOffer(state, latestEnv)
     else if (state.status === 'waiting') rememberPending(state)
     latestEnv = null
+    noteComposing(false)
     const lastDisplay = displayStore.getSnapshot()
     if (lastDisplay.reason !== '' || lastDisplay.shown) displayStore.set({ detached: true })
     updateSessionControl(null)
     completionArm = null
-    manualFallback = null
+    clearManualFallback(true)
     clearWork('closed', remembered ? undefined : 'closed')
     stopSessionTracking()
   }
@@ -1875,6 +2075,8 @@ export function createClientRuntime(options) {
     detachView,
     eligibility,
     predictNow,
+    stepPreviousCandidate,
+    cancelInflight,
     refreshSessionState,
     toggleSessionPause,
     canOfferAnother,
@@ -1937,7 +2139,7 @@ export function createRouteRpc() {
         return await response.json()
       } catch (error) {
         if (deadline.signal.aborted) throw error
-        throw new Error(`invalid-json (HTTP ${response.status})`)
+        throw new Error(`invalid-json:HTTP ${response.status}`)
       }
     } catch (error) {
       // Our own deadline, not the caller's cancellation.
