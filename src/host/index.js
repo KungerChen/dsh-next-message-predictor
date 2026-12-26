@@ -17,7 +17,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { CONFIG_SET_MIN_BODY_BYTES, normalizeConfig } from '../shared/config.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { createHostAdapter } from './dsh-adapter.js'
-import { createSessionContextReader, textOfContent } from './context-builder.js'
+import { createSessionContextReader, isInvalidatingEvent, textOfContent } from './context-builder.js'
 import { createModelProvider } from './model-provider.js'
 import { createPersistentLedger } from './budget-ledger.js'
 import { createResultsLog } from './results-log.js'
@@ -198,11 +198,10 @@ export function apply(ctx, rawConfig) {
     },
   })
 
-  // Immediately cancel stale/keep-alive productions when a session advances (user message, new turn, revert/compact).
+  // Immediately cancel stale/keep-alive productions when a session advances (human user message, new turn, revert/compact/rewind/branch).
   ctx.on('session/event', (session, event) => {
     try {
-      const type = event !== null && typeof event === 'object' ? event.type : ''
-      if (type !== 'user/message' && type !== 'turn/start' && type !== 'session/revert' && type !== 'session/compact' && type !== 'context/compact') return
+      if (!isInvalidatingEvent(event)) return
       const sessionId = typeof session?.id === 'string' ? session.id : typeof session?.sessionId === 'string' ? session.sessionId : ''
       if (sessionId !== '') service.invalidateSession(sessionId)
     } catch {

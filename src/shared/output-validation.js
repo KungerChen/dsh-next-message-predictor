@@ -6,13 +6,17 @@
 // message or an abstain, never a repaired or truncated fragment.
 // This file is concatenated into the browser bundle: plain declarations only.
 
+const GRAPHEME_SEGMENTER =
+  typeof Intl === 'object' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter('zh', { granularity: 'grapheme' })
+    : null
+
 /** Count user-visible grapheme clusters (never split emoji or CJK extensions). */
 export function countGraphemes(text) {
   if (typeof text !== 'string' || text === '') return 0
-  if (typeof Intl === 'object' && typeof Intl.Segmenter === 'function') {
-    const segmenter = new Intl.Segmenter('zh', { granularity: 'grapheme' })
+  if (GRAPHEME_SEGMENTER !== null) {
     let count = 0
-    for (const _ of segmenter.segment(text)) count += 1
+    for (const _ of GRAPHEME_SEGMENTER.segment(text)) count += 1
     return count
   }
   return Array.from(text).length

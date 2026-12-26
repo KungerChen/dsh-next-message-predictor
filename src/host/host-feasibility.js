@@ -43,6 +43,7 @@ export function inspectHostCapabilities(ctx, sessionId) {
 
   const mainPrefixBlockers = []
   if (!hasPrepareCall) mainPrefixBlockers.push('no-llm-prepare-call')
+  if (typeof sessions?.get !== 'function') mainPrefixBlockers.push('no-sessions-service')
   if (hasSessionLogService && !hasSessionLogExclusion) mainPrefixBlockers.push('session-log-exclusion-unavailable')
   if (typeof sessionId === 'string' && sessionId !== '') {
     if (!hasLiveSession) mainPrefixBlockers.push('no-live-session')

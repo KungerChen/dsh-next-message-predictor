@@ -175,9 +175,16 @@ test('Stage 1 (N07/N08/R39): dual-window shared call & 0/1/2 exiting windows wit
       if (exitCount >= 2) await service.handle({ schemaVersion: 1, operation: 'release', requestId: `r2-${exitCount}` })
       releaseModel()
       await Promise.all([p1, p2])
-      // Allow background production finish (when all waiters left) to settle ledger & recordCall
-      await new Promise((r) => setTimeout(r, 50))
+      // Allow background production finish (when all waiters left) to settle ledger & recordCall deterministically
+      if (typeof ledger.flush === 'function') await ledger.flush()
       await results.flush()
+      for (let wait = 0; wait < 20; wait += 1) {
+        const check = await results.summary(7)
+        if (check.callCount >= 1) break
+        await new Promise((r) => setTimeout(r, 25))
+        if (typeof ledger.flush === 'function') await ledger.flush()
+        await results.flush()
+      }
       const summary = await results.summary(7)
       assert.equal(modelCalls, 1, `exitCount=${exitCount}: model called once`)
       assert.equal(summary.callCount, 1, `exitCount=${exitCount}: 1 deduplicated call`)

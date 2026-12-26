@@ -106,7 +106,7 @@ export function buildMainPrefixRequest(input) {
   const trailingText = typeof trailing?.content === 'string'
     ? trailing.content.trim()
     : Array.isArray(trailing?.content)
-      ? trailing.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('').trim()
+      ? trailing.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n').trim()
       : ''
   const expectedSeq = verification?.assistantSeq
   const hasSeqTags = derived.some((m) => m?.role === 'assistant' && (typeof m.seq === 'number' || typeof m.sourceEventSeq === 'number'))

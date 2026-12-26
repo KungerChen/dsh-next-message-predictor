@@ -123,6 +123,8 @@ export function createRequestRegistry(options = {}) {
     /** @type {Production} */
     const production = {
       waiters: new Set(),
+      foregroundWaiters: 0,
+      waiterViews: new Map(),
       abort: new AbortController(),
       settled: false,
       owner,
@@ -149,7 +151,9 @@ export function createRequestRegistry(options = {}) {
   }
 
   /** Wait independently for a shared result. A released waiter gets no offer. */
-  function attach(production, requestId, signal) {
+  function attach(production, requestId, signal, options = {}) {
+    const passive = options?.passive === true
+    const viewId = typeof options?.viewId === 'string' && options.viewId !== '' ? options.viewId : ''
     let group = byRequest.get(requestId)
     if (group === undefined) {
       group = { production, waiters: new Set() }
@@ -158,9 +162,19 @@ export function createRequestRegistry(options = {}) {
       return Promise.resolve({ kind: 'stale', reason: 'request-id-reused' })
     }
     const { promise, resolve } = Promise.withResolvers()
+    let detached = false
     const detach = () => {
+      if (detached) return
+      detached = true
       signal?.removeEventListener('abort', cancel)
-      production.waiters.delete(cancel)
+      if (production.waiters.delete(cancel)) {
+        if (!passive) production.foregroundWaiters = Math.max(0, production.foregroundWaiters - 1)
+        if (viewId !== '') {
+          const left = (production.waiterViews.get(viewId) ?? 1) - 1
+          if (left <= 0) production.waiterViews.delete(viewId)
+          else production.waiterViews.set(viewId, left)
+        }
+      }
       group.waiters.delete(cancel)
       if (group.waiters.size === 0 && byRequest.get(requestId) === group) byRequest.delete(requestId)
     }
@@ -179,6 +193,8 @@ export function createRequestRegistry(options = {}) {
       return true
     }
     production.waiters.add(cancel)
+    if (!passive) production.foregroundWaiters += 1
+    if (viewId !== '') production.waiterViews.set(viewId, (production.waiterViews.get(viewId) ?? 0) + 1)
     group.waiters.add(cancel)
     if (signal?.aborted) cancel()
     else signal?.addEventListener('abort', cancel, { once: true })
@@ -233,11 +249,12 @@ export function createRequestRegistry(options = {}) {
     return count
   }
 
-  /** Abort the oldest waiterless background keep-alive production to free a slot for an active user request. */
-  function evictOldestKeepAlive() {
+  /** Abort the oldest waiterless background keep-alive production (optionally matching predicate) to free a slot. */
+  function evictOldestKeepAlive(predicate) {
     for (const production of allProductions) {
       if (production.settled || production.abort.signal.aborted === true) continue
       if (production.keepAliveOnLastWaiter === true && production.waiters.size === 0) {
+        if (typeof predicate === 'function' && !predicate(production.owner, production)) continue
         production.keepAliveOnLastWaiter = false
         production.abort.abort()
         return true

@@ -1020,7 +1020,7 @@ export function isInvalidatingEvent(event) {
     const source = event.data !== null && typeof event.data === 'object' ? event.data.source : undefined
     return source !== null && typeof source === 'object' && source.kind === 'user'
   }
-  return /compact|rewind|rollback|branch\/fork|branch\/switch/u.test(event.type)
+  return /compact|revert|rewind|rollback|branch\/fork|branch\/switch/u.test(event.type)
 }
 
 const FILE_WRITE_TOOLS = /^(?:edit|edit_file|write|write_file|write_to_file|apply_patch|patch|str_replace|str_replace_editor|replace_file_content|multi_replace_file_content|multi_edit|create_file|delete_file|notebook_edit)$/iu
@@ -1282,6 +1282,7 @@ export function createSessionContextReader(options) {
     const state = getOrCreateLiveState(session)
     if (event.type === 'turn/end') {
       state.lastTurnEndSeq = typeof event.seq === 'number' ? event.seq : 0
+      state.lastTurnEndTurn = typeof event.data?.turn === 'number' ? event.data.turn : 0
       state.lastTurnEndAt = typeof event.time === 'number' ? event.time : Date.now()
       state.lastTurnEndCompleted = event.data?.reason?.kind === 'completed'
       state.invalidatedAfter = false
@@ -1384,8 +1385,8 @@ export function createSessionContextReader(options) {
       if (session !== undefined && session !== null && live !== session) return false
       if (live.seq < seq + 1) return false
       const state = liveStates.get(live)
-      // 运行中观察到新的失效事件（新回合/用户消息/压缩/回退）即过期（包括冷会话变为活跃会话后）。
-      if (state !== undefined && state.invalidatedAfter) return false
+      // 运行中观察到新的失效事件（新回合/用户消息/压缩/回退）或更新的回合完成即过期。
+      if (state !== undefined && (state.invalidatedAfter || state.lastTurnEndSeq > seq)) return false
       return true
     }
     // 1) 插件运行中见过的 turn/end：快速路径。
@@ -1396,6 +1397,9 @@ export function createSessionContextReader(options) {
     }
     if (liveState !== undefined && liveState.lastTurnEndSeq === seq) {
       if (!liveState.lastTurnEndCompleted) return { ok: false, reason: 'turn-not-completed' }
+      if (liveState.lastTurnEndTurn > 0 && liveState.lastTurnEndTurn !== Number(turnId[1])) {
+        return { ok: false, reason: 'turn-not-completed' }
+      }
       if (!isCurrent()) return { ok: false, reason: 'stale-context' }
       return {
         ok: true,
@@ -1405,7 +1409,7 @@ export function createSessionContextReader(options) {
         isCurrent,
       }
     }
-    // 2) 重启/未观察：读完整会话日志，确认 turn/end 之后没有失效事件。
+    // 2) 重启/未观察：读完整会话日志，确认 turn/end 之后没有失效事件，并顺带汇总本回合统计避免 read() 二次读盘。
     const query = getSessionQuery()
     if (typeof query?.readSession !== 'function') {
       return { ok: false, reason: session === undefined || session === null ? 'unknown-session' : 'unverified-completion' }
@@ -1427,11 +1431,13 @@ export function createSessionContextReader(options) {
       if (isInvalidatingEvent(events[index])) return { ok: false, reason: 'stale-context' }
     }
     if (!isCurrent()) return { ok: false, reason: 'stale-context' }
+    const turnStats = summarizeTurn(events, Number(turnId[1]), { liveToolResults: liveState?.liveToolResults })
     return {
       ok: true,
       turn: Number(turnId[1]),
       assistantSeq: Number(turnId[2]),
       completedAt: typeof end.time === 'number' ? end.time : 0,
+      turnStats,
       isCurrent,
     }
   }
@@ -1461,8 +1467,24 @@ export function createSessionContextReader(options) {
       return { ok: false, reason: 'stale-context' }
     }
     const events = Array.isArray(snapshot?.events) ? snapshot.events : []
-    const final = events.findLast((event) => event?.type === 'assistant/message' && event?.seq === verified.assistantSeq)
-      ?? events.findLast((event) => event?.type === 'assistant/message')
+    // Verify the VERY LAST assistant/message in the surface is our verified assistantSeq,
+    // and no invalidating event appears after it (prevents stale-turn leakage when session advanced).
+    let finalIndex = -1
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      if (events[i]?.type === 'assistant/message') {
+        finalIndex = i
+        break
+      }
+    }
+    const final = finalIndex >= 0 ? events[finalIndex] : undefined
+    if (final !== undefined && typeof final.seq === 'number' && final.seq > verified.assistantSeq) {
+      return { ok: false, reason: 'stale-context' }
+    }
+    if (finalIndex >= 0) {
+      for (let i = finalIndex + 1; i < events.length; i += 1) {
+        if (isInvalidatingEvent(events[i])) return { ok: false, reason: 'stale-context' }
+      }
+    }
     const finalMessage = final?.data?.message
     if (
       final?.seq !== verified.assistantSeq || final?.data?.turn !== verified.turn || final?.data?.interrupted === true ||
@@ -1482,20 +1504,23 @@ export function createSessionContextReader(options) {
           redactions += result.redactions
           return { role: message.role, text: result.text }
         })
-    // O08：回合事实摘要（工具调用/改文件/测试），不含正文；live 统计优先，冷会话读日志。
+    // O08：回合事实摘要（工具调用/改文件/测试），不含正文；live 统计与 verifyAnchor 缓存优先，避免二次读盘。
     let stats = null
     const live = getSession(anchor.sessionId)
-    const liveState = live === undefined || live === null ? undefined : liveStates.get(live)
-    if (liveState !== undefined && liveState.statsByTurn.has(verified.turn)) stats = liveState.statsByTurn.get(verified.turn)
-    else if (liveState !== undefined && liveState.lastTurnEndSeq === anchor.completedEventSeq && liveState.currentTurn === verified.turn) {
-      stats = { toolCalls: 0, fileWrites: 0, testRuns: 0 }
-    }
-    if (stats === null) {
-      try {
-        const log = await sessionQuery.readSession(anchor.sessionId)
-        if (Array.isArray(log?.events)) stats = summarizeTurn(log.events, verified.turn, { liveToolResults: liveState?.liveToolResults })
-      } catch {
-        stats = null
+    if (config?.includeTurnFacts !== false) {
+      const liveState = live === undefined || live === null ? undefined : liveStates.get(live)
+      if (liveState !== undefined && liveState.statsByTurn.has(verified.turn)) stats = liveState.statsByTurn.get(verified.turn)
+      else if (verified.turnStats !== undefined && verified.turnStats !== null) stats = verified.turnStats
+      else if (liveState !== undefined && liveState.lastTurnEndSeq === anchor.completedEventSeq && liveState.currentTurn === verified.turn) {
+        stats = { toolCalls: 0, fileWrites: 0, testRuns: 0 }
+      }
+      if (stats === null) {
+        try {
+          const log = await sessionQuery.readSession(anchor.sessionId)
+          if (Array.isArray(log?.events)) stats = summarizeTurn(log.events, verified.turn, { liveToolResults: liveState?.liveToolResults })
+        } catch {
+          stats = null
+        }
       }
     }
     const conversationLanguage = detectConversationLanguage(redacted)
@@ -1543,9 +1568,11 @@ export function createSessionContextReader(options) {
     if (lastTrimmed.role !== 'assistant') return { ok: false, reason: 'no-final-assistant-text' }
     const source = finalMessage.source
     let modelSelection = { provider: source.provider, model: source.model }
-    if (config.modelMode === 'session' && isImportedModelSource(modelSelection)) {
-      modelSelection = await readImportedSessionModel(sessionQuery, anchor.sessionId, signal)
-      if (!verified.isCurrent()) return { ok: false, reason: 'stale-context' }
+    if (isImportedModelSource(modelSelection)) {
+      modelSelection = config.modelMode === 'session'
+        ? await readImportedSessionModel(sessionQuery, anchor.sessionId, signal)
+        : undefined
+      if (config.modelMode === 'session' && !verified.isCurrent()) return { ok: false, reason: 'stale-context' }
     }
     return {
       ok: true,

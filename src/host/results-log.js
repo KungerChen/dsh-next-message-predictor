@@ -513,7 +513,23 @@ export function createResultsLog(options) {
           if (!store.recordingStateError) await noteRecordingGap()
           return
         }
-        await appendFile(filePath, line, 'utf8')
+        // Retry briefly on transient Windows file locks (AV scan / concurrent reader) before declaring a recording gap.
+        let appendError = null
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          try {
+            await appendFile(filePath, line, 'utf8')
+            appendError = null
+            break
+          } catch (error) {
+            appendError = error
+            if (attempt < 3 && (error?.code === 'EBUSY' || error?.code === 'EPERM' || error?.code === 'EACCES')) {
+              await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)))
+              continue
+            }
+            break
+          }
+        }
+        if (appendError !== null) throw appendError
         store.bytes = Math.max(0, store.bytes) + lineBytes
         store.writeCount += 1
         if (store.activeReaders === 0) await cleanupOldFiles()
@@ -908,9 +924,10 @@ export function createResultsLog(options) {
     await store.queue
     await initialize()
     const windowDays = Math.max(1, Math.min(30, Number(days) || 7))
+    const timeZone = getTimeZone()
     // 设置页每次打开和点“刷新”都会要一次汇总；几秒内重复请求直接用上一次的结果。
     const cache = store.summaryCache
-    if (cache !== null && cache.days === windowDays && now() - cache.at < SUMMARY_CACHE_MS && cache.writes === store.writeCount) {
+    if (cache !== null && cache.days === windowDays && cache.timeZone === timeZone && now() - cache.at < SUMMARY_CACHE_MS && cache.writes === store.writeCount) {
       return cache.value
     }
     const writesBefore = store.writeCount
@@ -922,7 +939,7 @@ export function createResultsLog(options) {
       store.activeReaders = Math.max(0, store.activeReaders - 1)
     }
     if (store.writeCount === writesBefore) {
-      store.summaryCache = { days: windowDays, at: now(), writes: writesBefore, value }
+      store.summaryCache = { days: windowDays, timeZone, at: now(), writes: writesBefore, value }
     }
     return value
   }

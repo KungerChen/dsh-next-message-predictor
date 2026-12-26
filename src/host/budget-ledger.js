@@ -50,16 +50,24 @@ const INTERRUPTED_FINISH = new Set(['threw', 'missing', 'orphaned'])
 /** 同一进程内按文件路径共用的状态（插件重启 = 同一进程里重新 apply）。 */
 const SHARED_STORES = Symbol.for('dsh-next-message-predictor.ledger-stores.v2')
 
+const DAY_KEY_FORMATTERS = new Map()
+
 /** 计算一个 IANA 时区下的日历日键（YYYY-MM-DD）。 */
 export function dayKey(nowMs, timeZone) {
   const date = new Date(nowMs)
+  const tz = typeof timeZone === 'string' && timeZone !== '' ? timeZone : 'UTC'
   try {
-    const formatter = new Intl.DateTimeFormat('en-CA', {
-      timeZone: typeof timeZone === 'string' && timeZone !== '' ? timeZone : 'UTC',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    })
+    let formatter = DAY_KEY_FORMATTERS.get(tz)
+    if (formatter === undefined) {
+      formatter = new Intl.DateTimeFormat('en-CA', {
+        timeZone: tz,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      })
+      if (DAY_KEY_FORMATTERS.size >= 32) DAY_KEY_FORMATTERS.clear()
+      DAY_KEY_FORMATTERS.set(tz, formatter)
+    }
     return formatter.format(date)
   } catch {
     return date.toISOString().slice(0, 10)
@@ -499,7 +507,11 @@ export function createPersistentLedger(options) {
       for (const key of turnKeys.slice(0, turnKeys.length - MAX_TURNS)) delete state.turns[key]
     }
     const keepDays = new Set()
-    for (let i = 0; i < BUDGET_KEEP_DAYS + 1; i += 1) keepDays.add(dayKey(now() - i * 24 * 60 * 60 * 1000, getTimeZone()))
+    const tz = getTimeZone()
+    // Step by 12 hours so 23-hour DST spring-forward days are never skipped.
+    for (let i = 0; i <= (BUDGET_KEEP_DAYS + 1) * 2; i += 1) {
+      keepDays.add(dayKey(now() - i * 12 * 60 * 60 * 1000, tz))
+    }
     for (const day of Object.keys(state.budgetDays)) {
       if (!keepDays.has(day)) delete state.budgetDays[day]
     }
@@ -663,10 +675,12 @@ export function createPersistentLedger(options) {
     const day = today()
     const check = canReserve(input.estimate, day)
     if (!check.ok) return check
-    const previous = JSON.parse(JSON.stringify(store.state))
     const state = store.state
     const reservationId = randomUUID()
     const existing = state.dispatches[key]
+    const prevDispatch = existing === undefined ? undefined : { ...existing }
+    const prevTurn = turnKey !== '' && state.turns[turnKey] !== undefined ? { ...state.turns[turnKey] } : undefined
+    const prevDay = state.budgetDays[day] !== undefined ? { ...state.budgetDays[day] } : undefined
     const shown = existing?.shown === true
     const attempt = existing === undefined ? 1 : (Number(existing.attempt) || 1) + 1
     const existingReserved = count(existing?.reserved)
@@ -696,7 +710,14 @@ export function createPersistentLedger(options) {
     entry.reservedTokens += check.reservedTokens
     const ok = await persist()
     if (ok === false) {
-      store.state = previous
+      if (prevDispatch === undefined) delete state.dispatches[key]
+      else state.dispatches[key] = prevDispatch
+      if (turnKey !== '') {
+        if (prevTurn === undefined) delete state.turns[turnKey]
+        else state.turns[turnKey] = prevTurn
+      }
+      if (prevDay === undefined) delete state.budgetDays[day]
+      else state.budgetDays[day] = prevDay
       store.persistPending = pendingBeforeReserve
       return { ok: false, reason: 'ledger-write-failed' }
     }
@@ -704,7 +725,6 @@ export function createPersistentLedger(options) {
     // attempt settling concurrently can never clobber a newer retry's reservation or backup.
     store.reserveBackups.set(reservationId, {
       dispatchKey: key,
-      dispatch: existing === undefined ? undefined : { ...existing },
       turnKey,
       trigger,
       reservedTokens: check.reservedTokens,
@@ -731,15 +751,16 @@ export function createPersistentLedger(options) {
     const day = input?.day ?? today()
     const key = input?.dispatchKey
     const reservationId = typeof input?.reservationId === 'string' && input.reservationId !== '' ? input.reservationId : null
-    const backupKey = reservationId !== null && store.reserveBackups.has(reservationId) ? reservationId : key
+    const backupKey = reservationId !== null ? reservationId : key
+    const backup = store.reserveBackups.get(backupKey)
+    // Idempotency guard: if caller supplied a reservationId that already settled, ignore duplicate settle calls.
+    if (reservationId !== null && backup === undefined) return false
+    store.reserveBackups.delete(backupKey)
     const reserved = count(input?.reservedTokens)
     if (input?.notDispatched === true) {
-      const backup = store.reserveBackups.get(backupKey)
-      store.reserveBackups.delete(backupKey)
       const currentDispatch = typeof key === 'string' ? state.dispatches[key] : undefined
       if (backup === undefined && currentDispatch?.day !== day) return false
       const entry = dayEntry(day)
-      // Check if another active reservation still exists for this exact dispatchKey.
       let siblingActive = false
       for (const other of store.reserveBackups.values()) {
         if (other?.dispatchKey === key) {
@@ -747,19 +768,14 @@ export function createPersistentLedger(options) {
           break
         }
       }
-      // Only delete/restore the dispatch record when this reservation is still the latest owner
-      // (a newer retry may have already reserved and settled cleanly while this aborted call unwound).
-      const ownsRecord = currentDispatch !== undefined && (
-        reservationId === null ||
-        currentDispatch.lastReservationId === undefined ||
-        currentDispatch.lastReservationId === reservationId
-      )
-      if (ownsRecord && !siblingActive) {
-        if (backup?.dispatch === undefined) delete state.dispatches[key]
-        else state.dispatches[key] = backup.dispatch
-      } else if (currentDispatch !== undefined) {
+      // Commutative decrement: never restore a stale snapshot that could resurrect an already-rolled-back sibling.
+      if (currentDispatch !== undefined) {
         currentDispatch.reserved = Math.max(0, count(currentDispatch.reserved) - reserved)
-        currentDispatch.attempt = Math.max(1, (Number(currentDispatch.attempt) || 1) - 1)
+        const nextAttempt = (Number(currentDispatch.attempt) || 1) - 1
+        currentDispatch.attempt = Math.max(0, nextAttempt)
+        if (currentDispatch.attempt <= 0 && currentDispatch.shown !== true && !siblingActive) {
+          delete state.dispatches[key]
+        }
       }
       if (backup !== undefined && backup.turnKey !== '' && state.turns[backup.turnKey] !== undefined) {
         const record = state.turns[backup.turnKey]
@@ -773,7 +789,6 @@ export function createPersistentLedger(options) {
       if (undone === false) store.persistPending = true
       return undone
     }
-    store.reserveBackups.delete(backupKey)
     const entry = dayEntry(day)
     const record = typeof key === 'string' ? state.dispatches[key] : undefined
     if (record !== undefined) record.reserved = Math.max(0, count(record.reserved) - reserved)
@@ -856,6 +871,7 @@ export function createPersistentLedger(options) {
     markShown: serialize(markShown),
     snapshot,
     dispatchKeys,
+    flush: () => store.mutations,
     filePath,
   }
 }
