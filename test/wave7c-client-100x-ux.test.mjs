@@ -96,6 +96,13 @@ test('Wave 7C 100x UX: type-ahead prefix continuation keeps suffix alive, switch
   const snap1 = runtime.assistStore.getSnapshot()
   assert.equal(snap1.status, 'offered')
   assert.equal(snap1.matchedPrefix, '先跑')
+  // Guard against React #185 render loops: repeated sync() with unchanged continuation env must emit 0 notifications!
+  let assistNotifyCount = 0
+  const unsubAssist = runtime.assistStore.subscribe(() => { assistNotifyCount += 1 })
+  runtime.sync(makeEnv({ draft: '先跑', draftRev: 1 }))
+  runtime.sync(makeEnv({ draft: '先跑', draftRev: 1 }))
+  unsubAssist()
+  assert.equal(assistNotifyCount, 0, 'idempotent sync during prefix continuation must not notify assistStore')
   const adopt1 = runtime.prepareAdoption(envPrefix)
   assert.ok(adopt1)
   assert.equal(adopt1.insertText, '回归测试，再提交代码')

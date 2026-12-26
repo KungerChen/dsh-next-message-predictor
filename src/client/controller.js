@@ -54,9 +54,24 @@ export function createStore(initial) {
       }
     },
     set(patch) {
-      const next = typeof patch === 'function' ? patch(state) : { ...state, ...patch }
-      if (next === state) return
-      state = next
+      if (typeof patch !== 'function') {
+        if (patch === null || typeof patch !== 'object') return
+        const keys = Object.keys(patch)
+        if (keys.length === 0) return
+        let changed = false
+        for (const key of keys) {
+          if (!Object.is(state[key], patch[key])) {
+            changed = true
+            break
+          }
+        }
+        if (!changed) return
+        state = { ...state, ...patch }
+      } else {
+        const next = patch(state)
+        if (next === state) return
+        state = next
+      }
       for (const listener of listeners) listener()
     },
   }
@@ -1721,13 +1736,21 @@ export function createClientRuntime(options) {
           }
           suppressedTurns.delete(tkey)
           if (active.status === 'offered' && active.suggestionId === sourceRec.suggestionId) {
-            setAssist({
-              text: matched.text,
-              candidateIndex: matched.index,
-              matchedPrefix: env.draft,
-              offerDraftRev: env.draftRev,
-              contextRevision: env.contextRevision,
-            })
+            if (
+              active.text !== matched.text ||
+              active.candidateIndex !== matched.index ||
+              active.matchedPrefix !== env.draft ||
+              active.offerDraftRev !== env.draftRev ||
+              active.contextRevision !== env.contextRevision
+            ) {
+              setAssist({
+                text: matched.text,
+                candidateIndex: matched.index,
+                matchedPrefix: env.draft,
+                offerDraftRev: env.draftRev,
+                contextRevision: env.contextRevision,
+              })
+            }
           } else {
             showOffer(env, {
               ...sourceRec,

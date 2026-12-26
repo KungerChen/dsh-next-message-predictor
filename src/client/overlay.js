@@ -104,23 +104,51 @@ export function nmpNextPartialChunk(text) {
   return wordMatch ? wordMatch[0] : text
 }
 
+function nmpLastTextNode(node) {
+  if (!node) return null
+  if (node.nodeType === 3) return node.nodeValue && node.nodeValue.length > 0 ? node : null
+  for (let i = (node.childNodes?.length ?? 0) - 1; i >= 0; i -= 1) {
+    const found = nmpLastTextNode(node.childNodes[i])
+    if (found) return found
+  }
+  return null
+}
+
 /** Fail-closed caret pixel measurement inside the composer for type-ahead prefix continuation. */
 export function nmpMeasureCaretPosition(anchor, input) {
   if (!anchor || !input || !input.isConnected || typeof window === 'undefined' || typeof window.getSelection !== 'function') return null
   const selection = window.getSelection()
   if (!selection || selection.rangeCount === 0) return null
   const range = selection.getRangeAt(0)
-  if (!range.collapsed || !input.contains(range.startContainer)) return null
-  let rect = range.getBoundingClientRect()
-  if ((!rect || (rect.height <= 0 && rect.width <= 0)) && range.startContainer.nodeType === 3 && range.startOffset > 0) {
-    try {
-      const probe = document.createRange()
-      probe.setStart(range.startContainer, range.startOffset - 1)
-      probe.setEnd(range.startContainer, range.startOffset)
-      const r = probe.getBoundingClientRect()
-      if (r && r.height > 0) rect = { left: r.right, right: r.right, top: r.top, bottom: r.bottom, height: r.height, width: 1 }
-    } catch {
-      return null
+  if (!range.collapsed || (range.startContainer !== input && !input.contains(range.startContainer))) return null
+  const rects = typeof range.getClientRects === 'function' ? range.getClientRects() : null
+  let rect = rects && rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect()
+  if (!rect || rect.height <= 0) {
+    let textNode = null
+    let endOffset = 0
+    if (range.startContainer.nodeType === 3 && range.startOffset > 0) {
+      textNode = range.startContainer
+      endOffset = range.startOffset
+    } else if (range.startContainer.nodeType === 1 && range.startOffset > 0) {
+      for (let i = range.startOffset - 1; i >= 0; i -= 1) {
+        const candidate = nmpLastTextNode(range.startContainer.childNodes[i])
+        if (candidate) {
+          textNode = candidate
+          endOffset = candidate.nodeValue.length
+          break
+        }
+      }
+    }
+    if (textNode && endOffset > 0) {
+      try {
+        const probe = document.createRange()
+        probe.setStart(textNode, endOffset - 1)
+        probe.setEnd(textNode, endOffset)
+        const r = probe.getBoundingClientRect()
+        if (r && r.height > 0) rect = { left: r.right, right: r.right, top: r.top, bottom: r.bottom, height: r.height, width: 1 }
+      } catch {
+        return null
+      }
     }
   }
   if (!rect || rect.height <= 0) return null
@@ -485,6 +513,12 @@ export function createOverlayComponent(react, runtime, t) {
       runtime.sync(nextEnv)
     })
 
+    const isPrefixMatched =
+      assist.matchedPrefix !== '' &&
+      draft === assist.matchedPrefix &&
+      assist.text.startsWith(draft) &&
+      draft.length < assist.text.length
+
     const visible =
       assist.status === 'offered' &&
       assist.text !== '' &&
@@ -492,7 +526,7 @@ export function createOverlayComponent(react, runtime, t) {
       env.sessionId === sessionId &&
       !running &&
       candidate?.completedEventSeq === assist.completedEventSeq &&
-      draft === '' &&
+      (draft === '' || isPrefixMatched) &&
       draftRev === assist.offerDraftRev &&
       signals.composing !== true &&
       runtime.canDisplayOffer(env)
@@ -615,8 +649,12 @@ export function createOverlayComponent(react, runtime, t) {
         setCaretPos((prev) => (prev && next && Math.abs(prev.topPx - next.topPx) < 0.5 && Math.abs(prev.indentPx - next.indentPx) < 0.5 ? prev : next))
       }
       updateCaret()
+      const rafId = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(updateCaret) : 0
       document.addEventListener('selectionchange', updateCaret)
-      return () => document.removeEventListener('selectionchange', updateCaret)
+      return () => {
+        if (rafId !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
+        document.removeEventListener('selectionchange', updateCaret)
+      }
     }, [isContinuation, env?.focused, geometry, draft, draftRev])
 
     // The suggestion owns Tab once it has been measured and painted (`showGhost`).
@@ -627,8 +665,12 @@ export function createOverlayComponent(react, runtime, t) {
     const fullPreviewLatchRef = useRef({ key: '', lockedFalse: false })
     useLayoutEffect(() => {
       if (!visible || geometry === null || isContinuation) {
-        setFit(isContinuation && visible && geometry !== null ? { suggestionId: assist.suggestionId } : null)
-        setFullPreview(false)
+        if (isContinuation && visible && geometry !== null) {
+          setFit((prev) => (prev !== null && prev.suggestionId === assist.suggestionId ? prev : { suggestionId: assist.suggestionId }))
+        } else {
+          setFit((prev) => (prev === null ? prev : null))
+        }
+        setFullPreview((prev) => (prev === false ? prev : false))
         fullPreviewLatchRef.current = { key: '', lockedFalse: false }
         return undefined
       }
