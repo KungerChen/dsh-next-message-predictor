@@ -22,16 +22,33 @@ export function countGraphemes(text) {
   return Array.from(text).length
 }
 
-const CONTROL_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F-\u009F]/u
+const CONTROL_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/u
+const ZERO_WIDTH_BLANK_RE = /[\u200B\u200C\u2060\s]+/gu
 const PROTOCOL_MARKER_RE = /<\|[^>]*\|>/u
-// Match actual HTML/XML markup tags (e.g. <b>, <div>, <script>, <img src=...>, <input type="text">)
+// Match actual HTML/XML markup tags (including HTML5 `<svg/onload=...>` slash attribute separators)
 // without rejecting TypeScript generics (`Promise<string>`), boolean comparisons (`len() <i && j > 0`),
 // or CLI placeholders (`--input <input>`).
 const HTML_TAG_NAMES = 'a|abbr|address|article|aside|audio|b|base|bdi|bdo|blockquote|body|br|button|canvas|caption|cite|code|col|colgroup|data|datalist|dd|del|details|dfn|dialog|div|dl|dt|em|embed|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|i|iframe|img|input|ins|kbd|label|legend|li|link|main|map|mark|meta|meter|nav|noscript|object|ol|optgroup|option|output|p|param|picture|pre|progress|q|rp|rt|ruby|s|samp|script|section|select|small|source|span|strong|style|sub|summary|sup|svg|table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|track|u|ul|var|video|wbr'
 const HTML_TAG_RE = new RegExp(
-  `(?<![A-Za-z0-9_])(?:<\\/(?:${HTML_TAG_NAMES})\\s*>|<(?:${HTML_TAG_NAMES})(?:\\s+[A-Za-z_:][\\w:.-]*(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s"'=<>\`&|]+))?)+\\s*\\/?>|(?<!(?:--[A-Za-z0-9_-]{1,32}\\s))<(?:${HTML_TAG_NAMES})\\s*\\/?>)`,
+  `(?<![A-Za-z0-9_])(?:<\\/(?:${HTML_TAG_NAMES})\\s*>|<(?:${HTML_TAG_NAMES})(?:[\\s/]+[A-Za-z_:][\\w:.-]*(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s"'=<>\`&|]+))?)+\\s*\\/?>|(?<!(?:--[A-Za-z0-9_-]{1,32}\\s))<(?:${HTML_TAG_NAMES})\\s*\\/?>)`,
   'iu',
 )
+
+/** Reject lone UTF-16 surrogates while preserving valid surrogate pairs (e.g. emoji 🚀). */
+function hasLoneSurrogate(text) {
+  if (typeof text.isWellFormed === 'function') return !text.isWellFormed()
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0
+      if (next < 0xDC00 || next > 0xDFFF) return true
+      i += 1
+    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+      return true
+    }
+  }
+  return false
+}
 
 /** Unwrap ONLY a clean full-response markdown JSON fence (and optional UTF-8 BOM). */
 function unwrapJsonEnvelope(raw) {
@@ -164,10 +181,10 @@ export function validateSuggestionText(raw, options) {
     options !== undefined && typeof options.maxGraphemes === 'number' ? options.maxGraphemes : 160
   if (typeof raw !== 'string') return { ok: false, reason: 'non-string' }
   const text = raw.trim()
-  if (text === '') return { ok: false, reason: 'empty' }
+  if (text === '' || text.replace(ZERO_WIDTH_BLANK_RE, '') === '') return { ok: false, reason: 'empty' }
   // U+2028 / U+2029 / U+0085 也是换行：只查 \r\n 会放过“看起来一行、实际多行”的输出。
   if (/[\r\n\u0085\u2028\u2029]/u.test(text)) return { ok: false, reason: 'multiline' }
-  if (CONTROL_RE.test(text)) return { ok: false, reason: 'control-character' }
+  if (CONTROL_RE.test(text) || hasLoneSurrogate(text)) return { ok: false, reason: 'control-character' }
   if (PROTOCOL_MARKER_RE.test(text)) return { ok: false, reason: 'protocol-marker' }
   if (HTML_TAG_RE.test(text)) return { ok: false, reason: 'html-tag' }
   // A long payload is rejected, never truncated: truncation can cut a negation,

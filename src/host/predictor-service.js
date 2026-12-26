@@ -408,12 +408,13 @@ export function createPredictorService(options) {
     if (config.habitSuggestions === true) {
       let habits = []
       if (Array.isArray(fullMessages)) {
-        // Reuse already-read session messages in memory to avoid a redundant second readSurface() I/O.
+        // Reuse already-read session messages in memory with 3x headroom so post-filtering
+        // (praise/restricted phrases) never starves valid habits!
         const userTexts = fullMessages.filter((m) => m?.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '').map((m) => m.text)
         habits = findHabitPhrases(userTexts, {
           maxGraphemes: config.maxSuggestionGraphemes,
           minCount: config.habitMinCount,
-          maxPhrases: LOCAL_PHRASES_MAX,
+          maxPhrases: LOCAL_PHRASES_MAX * 3,
         })
       } else if (typeof contextReader.habitPhrases === 'function') {
         try {

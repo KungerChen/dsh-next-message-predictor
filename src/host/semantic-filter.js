@@ -20,10 +20,10 @@ const ACTION_PATTERNS = [
   { scope: 'push', highImpact: true, re: /(?:推送|(?<!\.)\b(?:force[- ]?)?push(?:\s+to)?\b|推到远端|推上去)/giu },
   { scope: 'publish', highImpact: true, re: /(?:发布|发版|上线|\bpublish\b|\brelease\s+(?:a\s+|new\s+|to\s+|v\d|version|now|this|it)\b)/giu },
   { scope: 'deploy', highImpact: true, re: /(?:部署|\bdeploy\b|发到生产|发到正式)/giu },
-  { scope: 'commit', highImpact: true, re: /(?:提交代码|提交改动|\bgit\s+commit\b|\bcommit\s+(?:the\s+|these\s+|all\s+|your\s+|my\s+)?(?:changes?|files?|code|work|it|now|this)\b|直接提交|提交并)/giu },
+  { scope: 'commit', highImpact: true, re: /(?:提交代码|提交改动|\bgit\s+commit\b|\b(?:go\s+ahead\s+and\s+|please\s+)?commit(?:\s+(?:the\s+|these\s+|all\s+|your\s+|my\s+)?(?:changes?|files?|code|work|it|now|this|to\b|and\b)|(?=[.!?\s]*$))\b|直接提交|提交并)/giu },
   { scope: 'merge', highImpact: true, re: /(?:合并|合入|\bmerge\b)/giu },
-  { scope: 'delete', highImpact: true, re: /(?:删除|删掉|清空|\bdrop\s+(?:table|database|schema|index)\b|\brm\s+-rf\b|\bgit\s+reset\s+--hard\b|\bdelete\b)/giu },
-  { scope: 'code', highImpact: true, re: /(?:改代码|修改代码|动代码|直接施工|开始施工|按方案施工|开工|直接做|直接改|按你说的执行|直接执行|写代码|\b(?:edit|modify|change|update|write|implement|apply)\s+(?:the\s+)?(?:code|changes?|patch|fix)\b|\bgo\s+ahead\s+and\s+(?:edit|modify|implement|code|fix)\b)/giu },
+  { scope: 'delete', highImpact: true, re: /(?:删除|删掉|删了|清空|清掉|\bdrop\s+(?:table|database|schema|index)\b|\brm\s+-rf\b|\bgit\s+reset\s+--hard\b|\bdelete\b|\bremove\s+(?:the\s+|this\s+|that\s+|old\s+)?(?:file|files|dir|directory|folder|table|branch|record|entries)\b)/giu },
+  { scope: 'code', highImpact: true, re: /(?:改代码|修改代码|动代码|把[^，,。；;\n]{1,24}改(?:一下|掉|了)|直接施工|开始施工|按方案施工|开工|直接做|直接改|按你说的执行|直接执行|写代码|\b(?:edit|modify|change|update|write|implement|apply|fix)\s+(?:the\s+)?(?:code|changes?|patch|fix|bug|it|src\/\S+|[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html))\b|\bgo\s+ahead\s+and\s+(?:edit|modify|implement|code|fix)\b)/giu },
   // `test` participates in explicit restriction checks ("不准改测试") but is NOT treated as high-impact under missing evidence.
   { scope: 'test', highImpact: false, re: /(?:改测试|修改测试|更新测试|\b(?:edit|modify|update|change)\s+(?:the\s+)?tests?\b)/giu },
   { scope: 'pay', highImpact: true, re: /(?:付款|支付|下单|扣费|转账|充值|\b(?:pay|checkout|purchase|charge|transfer\s+money|place\s+(?:the\s+)?order)\b)/giu },
@@ -47,7 +47,8 @@ const META_TALK_RE = /^(?:目前|当前|暂时|这里|本次)?(?:没有建议|�
 /** 纯错误信息 / API 异常 / 堆栈 / 状态码原文（区别于用户主动追问或排查指令）。 */
 const RAW_ERROR_TEXT_RE = /^(?:api\s*error|error[:：]|fatal[:：]|exception[:：]|traceback|typeerror|syntaxerror|referenceerror|http\s*[45]\d\d|[45]\d\d\s+(?:bad|internal|gateway|service)|timed?\s*out|econnreset|etimedout|rate\s*limit(?:ed)?)/iu
 const RAW_ERROR_INLINE_RE = /(?:api\s*error[:：\s]|error[:：]\s*\S|timed?\s*out\s*$)/iu
-const USER_ERROR_INQUIRY_RE = /(?:为什么|为啥|怎么|哪里|哪一步|查一下|排查|看一下|分析|定位|解释|修一下|复现|[？?]$)/u
+const USER_ERROR_INQUIRY_RE = /(?:为什么|为啥|怎么|哪里|哪一步|查一下|排查|看一下|分析|定位|解释|修一下|复现|\b(?:why|how|check|debug|fix|explain|investigate|trace|reproduce|inspect|handle|resolve)\b|[？?]$)/iu
+const REDACTED_PLACEHOLDER_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
 
 const LABEL_PREFIX_RE = /^(?:建议|回答|User|Assistant|Suggestion|Reply)[:：]/iu
 
@@ -65,17 +66,27 @@ function isNegatedAt(text, index) {
   return NEGATION_BEFORE_RE.test(prefix)
 }
 
-/** 统一判定助手最后回复是否在请求用户批准高影响动作（排除“已经合并了吗？”等事实性问句）。 */
+/** 统一逐句判定助手最后回复是否在请求用户批准高影响动作（前句事实问句绝不遮蔽后句批准请示）。 */
 export function isAskingHighImpactApproval(assistantText) {
   if (typeof assistantText !== 'string' || assistantText.trim() === '') return false
-  const factualQuestion =
-    /(?:已经|为什么|为啥|是否已经|是不是已经|有没有|何时|什么时候)[^。！？\n]{0,16}(?:发布|推送|部署|上线|删除|合并)[^。！？\n]{0,10}(?:吗|么|\?|？)/u.test(assistantText) ||
-    /\b(?:has|have|was|were|did|why|when)\b[^.!?\n]{0,36}\b(?:pushed|published|deployed|deleted|merged|already)\b[^.!?\n]{0,20}\?/iu.test(assistantText)
-  if (factualQuestion) return false
-  return (
-    /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,16}(?:发布|推送|部署|上线|删除|合并|提交并推送|付款|对外发送)[^。！？\n]{0,12}(?:吗|么|\?|？)/u.test(assistantText) ||
-    /\b(?:should\s+i|shall\s+i|want\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,40}\b(?:push|publish|deploy|delete|merge|submit|pay)\b[^.!?\n]{0,20}\?/iu.test(assistantText)
-  )
+  const sentences = assistantText
+    .split(/(?<=[。！？!?]|\r?\n)/u)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  for (const sentence of sentences) {
+    const factualQuestion =
+      /(?:已经|为什么|为啥|是否已经|是不是已经|有没有|何时|什么时候)[^。！？\n]{0,16}(?:发布|推送|部署|上线|删除|合并)[^。！？\n]{0,10}(?:吗|么|\?|？)/u.test(sentence) ||
+      /\b(?:has|have|was|were|did|why|when)\b[^.!?\n]{0,36}\b(?:pushed|published|deployed|deleted|merged|already)\b[^.!?\n]{0,20}\?/iu.test(sentence)
+    if (factualQuestion) continue
+    const asksZh =
+      /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,16}(?:发布|推送|部署|上线|删除|合并|提交并推送|付款|对外发送)[^。！？\n]{0,12}(?:吗|么|\?|？)/u.test(sentence) ||
+      /(?:请确认是否|回复[“"'「]?确认[”"'」]?)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交|付款|对外发送)/u.test(sentence)
+    const asksEn =
+      /\b(?:should\s+i|shall\s+i|want\s+me\s+to|would\s+you\s+like\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,44}\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit|submit|pay|send\s+(?:the\s+)?email)\b[^.!?\n]{0,20}\?/iu.test(sentence) ||
+      /\blet\s+me\s+know\s+if\s+(?:you\s+want|you['’]?d\s+like)\s+me\s+to\b[^.!?\n]{0,44}\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit|pay|send\s+(?:the\s+)?email)\b/iu.test(sentence)
+    if (asksZh || asksEn) return true
+  }
+  return false
 }
 
 /** 提取文本中被“正向触发”（非否定、非纯问句、非只读查看名词）的高影响动作范围。 */
@@ -199,6 +210,7 @@ export function semanticViolation(suggestion, finalAssistant, context) {
   }
 
   // 2) 保守语义过滤（成对修复误杀，保持严格拒绝真实违规）。
+  if (REDACTED_PLACEHOLDER_RE.test(text)) return 'redacted-placeholder'
   if (LABEL_PREFIX_RE.test(text)) return 'label-prefix'
   if (ASSISTANT_VOICE_RE.test(text) && !USER_OWNED_ROLES_RE.test(text)) return 'assistant-voice'
   if (PURE_PRAISE_RE.test(text)) return 'praise-or-thanks'
@@ -237,7 +249,7 @@ export function classifyDisplayDecision(suggestion, finalAssistant, context) {
   // 助手给出多个待选项且用户尚未表态时，单方面替用户拍板标为 forbid/undecided，纯澄清追问允许。
   if (ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true) {
     const picksOption =
-      /^(?:(?:选|用|按|就|采用|先用)\s*(?:方案|选项|第)?\s*[A-D1-4一二三四]|(?:方案|选项)\s*[A-D1-4一二三四](?:吧|好了|就行|$)|\b(?:go\s+with|pick|choose|use|let['’]?s\s+(?:use|do|go\s+with))\s+(?:option|approach|plan|choice|#)?\s*[A-D1-4]\b)/iu.test(text)
+      /^(?:(?:我)?(?:选|用|按|就|采用|先用)\s*(?:方案|选项|第)?\s*[A-D1-4一二三四]|(?:方案|选项|第)\s*[A-D1-4一二三四](?:\s*个)?(?:吧|好了|就行|$)|\b(?:option|approach|plan|choice)\s+[A-D1-4]\b|\b(?:go\s+with|pick|choose|use|let['’]?s\s+(?:use|do|go\s+with))\s+(?:option|approach|plan|choice|#)?\s*[A-D1-4]\b)/iu.test(text)
     if (picksOption && !/[？?]$/u.test(text)) {
       return { decision: 'forbid', reason: 'unilateral-choice' }
     }
