@@ -10,6 +10,8 @@
 
 2026-12-14 查询 npm：`latest` 与 `next` 均为 `0.3.0-rc.2`，本机 DSH Desktop 也是 `0.3.0-rc.2`。0.3.0-rc.2 上核对过插件使用的 Host 接口（`connection.fetch.register`、`configEditor.edit`、`sessionQuery.readSurface/readSession/observeSession`、`sessionController.state`、`llm.prepareCall/stream`、`session/event`、`hmr.reconcileProfile` 等）与 Client 接口（五个槽位、`useChat`/`useSession`/`useInput`/`useSessionStatus`/`inputActions`、`layout`、`locale`、`data-composer-*` 标记），结构保持兼容；`agents` 能力改为按需解析以适配 0.3.0 的启动顺序。隔离验证与未覆盖范围见 [DSH 0.3.0-rc.2 兼容性记录](maintenance/20261214-dsh-030-compat.md#20261214-dsh-030-compat)。
 
+2026-12-26 在 DSH `0.3.0-rc.5` 上完成 V4.0 宿主可行性复核与双端隔离验证：核实 `dsh-session-store` 的 `requestHeader/requestContext/toolHistory/deriveMessages`、`dsh-llm` 的无副作用 `prepareCall` 与 `purpose` 透传，以及 `sessionLogDeepSeek.registerExclusion`（插件已注册 `purpose === 'next-message-predictor'` 豁免，避免预测调用向主会话追加事件）；隔离 Web（P1 13/13、P2 9/9、双窗口同步 10/10、短语 18/19 含 R37 实证）与隔离原生 Electron Desktop（布局 11/11、会话 9/9、焦点 4/4）通过，详情见 [V4.0 五阶段施工记录](maintenance/20261226-v4-five-stage.md#20261226-v4-five-stage)。
+
 rc.3 导入的助手回复使用 `deepseek-chat-export` 标记来源。插件在「跟随会话模型」模式下用 DSH 的会话模型投影解析实际路由。尚无会话选择时使用 DSH 默认模型。打开导入历史不会触发自动预测。见 [DSH 导入实现](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.3/packages/experimental/deepseek-chat-import/src/conversation.ts#L426-L428)。
 
 0.7.0 的焦点显示、Tab 一键发送和本地更新已经用户桌面验收。0.8.0 在其上修复数据层问题（脱敏残余、上下文限制与最终请求诊断、统计完整性、账本可靠性）与 Tab 发送失败路径，并扩充到 DSH 0.3.0-rc.2；0.8.0 已于 2026-12-14 发布，验证范围见 [0.8.0 的验证](RELEASE.md#release-validation-080)。隔离 DSH Web 的具体宿主版本、检查结果及未覆盖范围见 [0.7.0 的验证](RELEASE.md#release-validation-070)。
