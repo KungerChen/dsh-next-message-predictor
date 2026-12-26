@@ -245,3 +245,66 @@ test('§05 buildMainPrefixRequest: eligible live session preserves exact prefix 
   assert.equal(overBudget.ok, false)
   assert.match(overBudget.reason, /cold-cache-over-budget/)
 })
+
+test('reuseMainPrefix config field defaults to false and activates main-prefix path in predictor-service when eligible', async () => {
+  const { DEFAULT_CONFIG, checkConfigField } = await import('../src/shared/config.js')
+  assert.equal(DEFAULT_CONFIG.reuseMainPrefix, false)
+  assert.equal(checkConfigField('reuseMainPrefix', true).ok, true)
+  assert.equal(checkConfigField('reuseMainPrefix', 'yes').ok, false)
+
+  let capturedStreamPayload = null
+  const llm = {
+    async prepareCall(cfg) {
+      return {
+        config: { ...cfg },
+        async *stream(payload) {
+          capturedStreamPayload = payload
+          yield { type: 'text-delta', text: '{"suggestion":"跑测试"}' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      }
+    },
+  }
+  const provider = createModelProvider({ getLlm: () => llm, getDefaultModel: () => ({ provider: 'deepseek-official', model: 'deepseek-flash' }) })
+  const liveSession = {
+    requestHeader: () => ({ system: 'MAIN_SYS_PROMPT', tools: [{ name: 'read_file' }] }),
+    requestContext: () => ({ provider: 'deepseek-official', model: 'deepseek-flash' }),
+    toolHistory: () => ({ tools: [{ name: 'read_file' }] }),
+    deriveMessages: () => [
+      { role: 'user', content: [{ type: 'text', text: '检查状态' }] },
+      { role: 'assistant', seq: 9, content: [{ type: 'text', text: '已检查完毕。' }] },
+    ],
+  }
+  const contextReader = {
+    async verifyAnchor() { return { ok: true, turn: 2, assistantSeq: 9, completedAt: 1000, isCurrent: () => true } },
+    async read() {
+      return {
+        ok: true,
+        messages: [{ role: 'user', text: '检查状态' }, { role: 'assistant', text: '已检查完毕。' }],
+        fullMessages: [{ role: 'user', text: '检查状态' }, { role: 'assistant', text: '已检查完毕。' }],
+        constraints: { restrictions: new Set(), allowedScopes: new Set(), evidenceStatus: 'readable' },
+        input: '[用户] 检查状态\n\n[助手] 已检查完毕。',
+        modelSelection: { provider: 'deepseek-official', model: 'deepseek-flash' },
+        truncated: false, codePoints: 16, estimatedTokens: 600, redactions: 0, source: 'sessionQuery.readSurface',
+      }
+    },
+  }
+  const service = createPredictorService({
+    config: normalizeConfig({ enabled: true, reuseMainPrefix: true, redactSecrets: false, modelMode: 'fixed', provider: 'deepseek-official', model: 'deepseek-flash', targetInputTokens: 4000 }).config,
+    adapter: { registerRoute: () => ({ ok: true, route: '/r', dispose: () => {} }) },
+    contextReader,
+    modelProvider: provider,
+    getSession: () => liveSession,
+    hostCapabilities: { mainPrefixSupported: true, sessionLogService: true, sessionLogExclusionApi: true },
+    sessionLogExcluded: true,
+    now: () => 2000,
+  })
+  const res = await service.handle(makePredictRequest())
+  assert.equal(res.body.result.kind, 'offer')
+  assert.equal(res.body.result.text, '跑测试')
+  assert.equal(capturedStreamPayload.system, 'MAIN_SYS_PROMPT')
+  assert.equal(capturedStreamPayload.purpose, PREDICTION_PURPOSE)
+  assert.equal(capturedStreamPayload.sessionId, 'sess-s3')
+  assert.equal(capturedStreamPayload.messages.length, 3)
+  service.dispose()
+})

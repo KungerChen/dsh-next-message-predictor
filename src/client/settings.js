@@ -88,7 +88,7 @@ const NMP_KBD_STYLE = {
 /** Options that "restore defaults" in the advanced block puts back. */
 const NMP_ADVANCED_FIELDS = [
   'triggerDelayMs', 'autoWindowMinutes', 'manualLimit', 'candidateCount', 'habitMinCount',
-  'contextMessages', 'targetInputTokens', 'maxContextCodePoints', 'includeTurnFacts', 'redactSecrets',
+  'contextMessages', 'targetInputTokens', 'maxContextCodePoints', 'includeTurnFacts', 'redactSecrets', 'reuseMainPrefix',
   'maxSuggestionGraphemes', 'maxOutputTokens', 'timeoutMs', 'dailyRequestLimit', 'dailyTokenBudget', 'announceSuggestions', 'sendOnTab',
 ]
 
@@ -270,6 +270,7 @@ export function createSettingsComponent(react, runtime, t) {
     const [recording, setRecording] = useState(false)
     const [confirmSend, setConfirmSend] = useState(false)
     const [confirmRedact, setConfirmRedact] = useState(false)
+    const [confirmMainPrefix, setConfirmMainPrefix] = useState(false)
     const [confirmLedgerReset, setConfirmLedgerReset] = useState(false)
     const [advancedOpen, setAdvancedOpen] = useState(nmpReadAdvancedOpen)
     // Pinned phrases: edited as a whole and written with one Save (every config
@@ -1398,6 +1399,7 @@ export function createSettingsComponent(react, runtime, t) {
     }
 
     const redact = config.redactSecrets !== false
+    const reuseMainPrefix = config.reuseMainPrefix === true
     const turnFacts = config.includeTurnFacts !== false
     const advancedChanged = NMP_ADVANCED_FIELDS.some((field) => config[field] !== DEFAULT_CONFIG[field])
     const restoreAdvanced = () => {
@@ -1407,6 +1409,7 @@ export function createSettingsComponent(react, runtime, t) {
       setDrafts({})
       setFieldErrors({})
       setConfirmRedact(false)
+      setConfirmMainPrefix(false)
       void save(patch, 'settings.advancedRestored')
     }
 
@@ -1488,6 +1491,59 @@ export function createSettingsComponent(react, runtime, t) {
                       style: { ...buttonStyle(busy), borderColor: NMP_DANGER, color: NMP_DANGER },
                     },
                     t('settings.redactConfirmButton'),
+                  ),
+                ),
+              )
+            : null,
+          row(
+            'reuseMainPrefix',
+            t('settings.reuseMainPrefix'),
+            nmpSwitch(h, {
+              name: 'reuseMainPrefix',
+              checked: reuseMainPrefix,
+              disabled: busy,
+              label: t('settings.reuseMainPrefix'),
+              onClick: () => {
+                if (busy) return
+                if (!reuseMainPrefix) setConfirmMainPrefix(true)
+                else {
+                  setConfirmMainPrefix(false)
+                  toggle('reuseMainPrefix', false, 'settings.saved')
+                }
+              },
+            }),
+            {
+              note: reuseMainPrefix ? (redact ? t('warn.reuseMainPrefixNeedsNoRedact') : t('warn.reuseMainPrefix')) : '',
+              noteColor: reuseMainPrefix && redact ? NMP_WARNING : NMP_DANGER,
+            },
+          ),
+          confirmMainPrefix && !reuseMainPrefix
+            ? h(
+                'div',
+                {
+                  'data-nmp-setting': 'mainPrefixConfirm',
+                  role: 'alertdialog',
+                  style: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '10px 12px', borderRadius: '8px', border: `1px solid ${NMP_DANGER}`, fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
+                },
+                h('div', { style: { color: NMP_DANGER, fontWeight: 600 } }, t('settings.mainPrefixConfirmTitle')),
+                h('div', null, t('settings.mainPrefixConfirmBody')),
+                h(
+                  'div',
+                  { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+                  h('button', { type: 'button', 'data-nmp-setting': 'mainPrefixCancel', disabled: busy, onClick: () => setConfirmMainPrefix(false), style: buttonStyle(busy) }, t('settings.cancel')),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      'data-nmp-setting': 'mainPrefixConfirmButton',
+                      disabled: busy,
+                      onClick: () => {
+                        setConfirmMainPrefix(false)
+                        toggle('reuseMainPrefix', true, 'settings.mainPrefixOn')
+                      },
+                      style: { ...buttonStyle(busy), borderColor: NMP_DANGER, color: NMP_DANGER },
+                    },
+                    t('settings.mainPrefixConfirmButton'),
                   ),
                 ),
               )

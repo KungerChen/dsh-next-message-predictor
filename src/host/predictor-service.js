@@ -182,14 +182,16 @@ export function createPredictorService(options) {
   const runtimeOptions = options.runtimeOptions !== null && typeof options.runtimeOptions === 'object' ? options.runtimeOptions : {}
 
   function activeStrategy(config) {
+    const mainPrefixEnabled = runtimeOptions.mainPrefixEnabled === true || config?.reuseMainPrefix === true
+    const mainPrefixDataAuthorized = runtimeOptions.mainPrefixDataAuthorized === true || config?.reuseMainPrefix === true
     return {
       trimStrategy: runtimeOptions.trimStrategy ?? (config?.trimStrategy === 'legacy' ? 'legacy' : 'enhanced'),
       promptVariant: runtimeOptions.promptVariant === 'v3' ? 'v3' : 'v4-short',
       maxPromptChars: Number.isInteger(runtimeOptions.maxPromptChars) && runtimeOptions.maxPromptChars > 0 ? runtimeOptions.maxPromptChars : 40,
       turnFactsMode: typeof runtimeOptions.turnFactsMode === 'string' ? runtimeOptions.turnFactsMode : 'clues',
       strictSingleField: runtimeOptions.strictSingleField !== false,
-      mainPrefixEnabled: runtimeOptions.mainPrefixEnabled === true,
-      mainPrefixDataAuthorized: runtimeOptions.mainPrefixDataAuthorized === true,
+      mainPrefixEnabled,
+      mainPrefixDataAuthorized,
     }
   }
 

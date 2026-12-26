@@ -102,6 +102,12 @@ export const DEFAULT_CONFIG = {
    * 设置页会给出风险提示并要求二次确认。
    */
   redactSecrets: true,
+  /**
+   * §05 主会话前缀复用（默认关闭）：自动预测在满足同路由、纯文本、未开启脱敏与
+   * 预算限制时，复用主会话前缀以命中服务端 KV 缓存；不满足条件时自动回退摘要模式。
+   * 开启需在设置页二次确认发送范围扩大的风险。
+   */
+  reuseMainPrefix: false,
   triggerDelayMs: 250,
   timeoutMs: 8000,
   requestBodyLimitBytes: 8192,
@@ -339,7 +345,7 @@ const LIST_FIELDS = {
   },
 }
 
-const BOOLEAN_FIELDS = ['enabled', 'announceSuggestions', 'manualOnly', 'showPredictButton', 'requireInputFocus', 'sendOnTab', 'multiCandidates', 'habitSuggestions', 'includeTurnFacts', 'redactSecrets', 'sidebarEntry']
+const BOOLEAN_FIELDS = ['enabled', 'announceSuggestions', 'manualOnly', 'showPredictButton', 'requireInputFocus', 'sendOnTab', 'multiCandidates', 'habitSuggestions', 'includeTurnFacts', 'redactSecrets', 'reuseMainPrefix', 'sidebarEntry']
 
 /** Own-property test that also works for objects without a prototype. */
 function hasOwn(object, key) {
