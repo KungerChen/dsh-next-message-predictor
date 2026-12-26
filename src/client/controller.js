@@ -130,6 +130,8 @@ const INITIAL_ASSIST = {
   candidates: NO_CANDIDATES,
   sources: NO_CANDIDATES,
   candidateIndex: 0,
+  /** Exact plain-text draft prefix matching the active offer during type-ahead / multi-step partial adoption. */
+  matchedPrefix: '',
   suggestionId: '',
   turnKey: '',
   turnId: '',
@@ -672,6 +674,7 @@ export function createClientRuntime(options) {
       candidates,
       sources,
       candidateIndex,
+      matchedPrefix: typeof result.matchedPrefix === 'string' ? result.matchedPrefix : '',
       suggestionId: result.suggestionId,
       expiresAt: result.expiresAt,
       sessionId: env.sessionId,
@@ -899,7 +902,7 @@ export function createClientRuntime(options) {
   }
 
   /** Evaluate whether this exact view could be offered a suggestion right now. */
-  function eligibility(env) {
+  function eligibility(env, options) {
     const configState = configStore.getSnapshot()
     if (!configState.ready) return { ok: false, reason: 'config-loading' }
     if (configState.hostError !== '') return { ok: false, reason: 'host-unavailable' }
@@ -917,7 +920,13 @@ export function createClientRuntime(options) {
     if (env.sessionRemoved === true) return { ok: false, reason: 'session-removed' }
     if (env.awaitingFirstTurn === true) return { ok: false, reason: 'awaiting-first-turn' }
     if (env.canEdit !== true) return { ok: false, reason: 'not-editable' }
-    if (!semanticEmpty(env)) return { ok: false, reason: 'draft-not-empty' }
+    if (options?.allowMatchedPrefix === true) {
+      if ((env.occurrencesCount ?? 0) > 0 || (env.attachmentCount ?? 0) > 0 || (env.queuedCount ?? 0) > 0 || env.claimed === true) {
+        return { ok: false, reason: 'draft-not-empty' }
+      }
+    } else if (!semanticEmpty(env)) {
+      return { ok: false, reason: 'draft-not-empty' }
+    }
     if (env.phase !== 'plain') return { ok: false, reason: 'input-frozen' }
     if (env.composing) return { ok: false, reason: 'composing' }
     if (env.pendingInteraction === true) return { ok: false, reason: 'pending-interaction' }
@@ -1011,12 +1020,13 @@ export function createClientRuntime(options) {
       pendingBySession.delete(sessionId)
     }
     offersBySession.delete(sessionId)
+    const activeTurnKey = latestEnv !== null ? turnKeyOf(latestEnv) : ''
     for (const [key, cached] of suspendedOffers) {
-      if (cached.record.sessionId === sessionId && (wholeSession || key === turnKeyOf(latestEnv))) suspendedOffers.delete(key)
+      if (cached.record.sessionId === sessionId && (wholeSession || (activeTurnKey !== '' && key === activeTurnKey))) suspendedOffers.delete(key)
     }
     clearWork(state?.paused ? 'paused' : state?.terminal || 'idle')
-    if (state?.terminal === 'accepted') addBounded(acceptedTurns, turnKeyOf(latestEnv))
-    if (state?.terminal === 'dismissed') addBounded(dismissedTurns, turnKeyOf(latestEnv))
+    if (activeTurnKey !== '' && state?.terminal === 'accepted') addBounded(acceptedTurns, activeTurnKey)
+    if (activeTurnKey !== '' && state?.terminal === 'dismissed') addBounded(dismissedTurns, activeTurnKey)
   }
 
   function applySessionSnapshot(query, value) {
@@ -1043,7 +1053,8 @@ export function createClientRuntime(options) {
     if (value.paused) offersBySession.delete(query.sessionId)
     if (pauseChanged || (value.paused && active.status !== 'paused') || terminalChanged ||
       (value.terminal === 'accepted' && active.status === 'offered')) {
-      if (!terminalChanged || active.status !== value.terminal || active.turnKey !== turnKeyOf(latestEnv)) {
+      const currentTurnKey = latestEnv !== null ? turnKeyOf(latestEnv) : ''
+      if (!terminalChanged || active.status !== value.terminal || active.turnKey !== currentTurnKey) {
         invalidateSessionWork(query.sessionId, pauseChanged || value.paused, value)
       }
     }
@@ -1191,6 +1202,11 @@ export function createClientRuntime(options) {
       }
       const check = eligibility(current)
       if (!check.ok) {
+        if (check.reason === 'window-inactive') {
+          rememberPending({ ...current, turnKey: turnKeyOf(current) })
+          clearOffer('idle')
+          return
+        }
         setAssist({ ...INITIAL_ASSIST, status: 'abstained', reason: check.reason, sessionId: current.sessionId })
         return
       }
@@ -1280,7 +1296,7 @@ export function createClientRuntime(options) {
           timer = undefined
           const currentEnv = latestEnv
           if (disposed || currentEnv === null) return
-          if (!sameAnchor(currentEnv, env) || currentEnv.draftRev !== env.draftRev || !eligibility(currentEnv).ok) {
+          if (!sameAnchor(currentEnv, env) || !semanticEmpty(currentEnv) || !eligibility(currentEnv).ok) {
             endWithoutOffer({ ...INITIAL_ASSIST, status: 'failed', reason: 'transport', error: textOf(error), sessionId: env.sessionId })
             return
           }
@@ -1489,21 +1505,28 @@ export function createClientRuntime(options) {
         while (cachePeekedAnchors.size > CLIENT_SET_LIMIT) cachePeekedAnchors.delete(cachePeekedAnchors.keys().next().value)
         return
       }
-      backgroundRequestedAnchors.delete(key)
-      cachePeekedAnchors.delete(key)
-      cachePeekedAnchors.set(key, { status: 'hit', at: now() })
-      while (cachePeekedAnchors.size > CLIENT_SET_LIMIT) cachePeekedAnchors.delete(cachePeekedAnchors.keys().next().value)
       const validation = validateResponseForClient(body, { requestId: id, anchor })
       if (!validation.ok) return
+      if (sessionVersion !== undefined && body.sessionVersion !== undefined && sameSessionVersion(body.sessionVersion, sessionVersion)) {
+        lastSessionCheckAt = now()
+      }
       const current = latestEnv
       const assist = assistStore.getSnapshot()
+      const tkey = current !== null ? turnKeyOf(current) : ''
+      const recoverableStatus = assist.status === 'idle' || assist.status === 'closed' ||
+        (assist.status === 'abstained' && (assist.reason === 'stale-view' || assist.reason === 'window-inactive' || assist.reason === 'menu-open'))
       if (
         current === null || !sameAnchor(current, env) || !semanticEmpty(current) ||
-        (assist.status !== 'idle' && assist.status !== 'closed') ||
+        !recoverableStatus ||
+        suppressedTurns.has(tkey) || dismissedTurns.has(tkey) || acceptedTurns.has(tkey) || invalidatedAnchors.has(key) ||
         configStore.getSnapshot().revision !== requestedRevision ||
         !eligibility(current).ok || body.result.expiresAt <= now()
       ) return
       if (sessionVersion !== undefined && (!sameSessionVersion(body.sessionVersion, sessionVersion) || !currentSessionVersion(body.sessionVersion))) return
+      backgroundRequestedAnchors.delete(key)
+      cachePeekedAnchors.delete(key)
+      cachePeekedAnchors.set(key, { status: 'hit', at: now() })
+      while (cachePeekedAnchors.size > CLIENT_SET_LIMIT) cachePeekedAnchors.delete(cachePeekedAnchors.keys().next().value)
       showOffer(current, { ...body.result, sessionVersion: body.sessionVersion })
     } catch {
       if (peekAbort === abort) peekAbort = null
@@ -1540,6 +1563,7 @@ export function createClientRuntime(options) {
     }
     if (configState.config.enabled !== true) {
       if (assistStore.getSnapshot().status !== 'disabled') {
+        clearManualFallback(true)
         clearWork('closed', 'closed')
         completionArm = null
         setAssist({ ...INITIAL_ASSIST, status: 'disabled' })
@@ -1548,6 +1572,7 @@ export function createClientRuntime(options) {
     }
     if (!canRunBuild(configState)) {
       completionArm = null
+      clearManualFallback(true)
       clearWork('unavailable', 'closed')
       if (assistStore.getSnapshot().reason !== 'build-mismatch') {
         setAssist({ ...INITIAL_ASSIST, status: 'unavailable', reason: 'build-mismatch' })
@@ -1556,6 +1581,7 @@ export function createClientRuntime(options) {
     }
     if (!configState.capabilities || configState.capabilities.connectionFetch !== true) {
       if (assistStore.getSnapshot().status !== 'unsupported') {
+        clearManualFallback(true)
         clearWork('closed', 'closed')
         completionArm = null
         setAssist({ ...INITIAL_ASSIST, status: 'unsupported', reason: 'host-route-unavailable' })
@@ -1563,6 +1589,7 @@ export function createClientRuntime(options) {
       return
     }
     if (!env.sessionId) {
+      clearManualFallback(true)
       clearWork('closed', 'closed')
       completionArm = null
       return
@@ -1574,6 +1601,7 @@ export function createClientRuntime(options) {
         remembered = saveDepartingView(previous, previousState)
       }
       boundSessionId = env.sessionId
+      clearManualFallback(true)
       // 记下来等着恢复的建议还没有结束，不上报“已关闭”。
       clearWork('closed', remembered ? undefined : 'closed')
       completionArm = null
@@ -1581,6 +1609,7 @@ export function createClientRuntime(options) {
     const coordinated = sessionStore.getSnapshot()
     if (coordinating() && coordinated.sessionId === env.sessionId && (coordinated.paused || coordinated.pending)) {
       completionArm = null
+      clearManualFallback(true)
       clearWork(coordinated.paused ? 'paused' : 'idle')
       return
     }
@@ -1591,6 +1620,7 @@ export function createClientRuntime(options) {
       runningSessions.delete(env.sessionId)
       runningSessions.set(env.sessionId, { turnIdAtArm: env.turnId, at: now(), configRevision: configState.revision, seenIdleAt: 0 })
       while (runningSessions.size > SESSION_CACHE_LIMIT) runningSessions.delete(runningSessions.keys().next().value)
+      clearManualFallback(true)
       clearWork('idle', 'overwritten')
       return
     }
@@ -1643,13 +1673,76 @@ export function createClientRuntime(options) {
     const terminalSameTurn =
       (stateBefore.status === 'accepted' || stateBefore.status === 'dismissed' || stateBefore.status === 'failed') &&
       stateBefore.turnKey === tkey
-    // User edit or IME composition starts: hide now and never auto-revive this
-    // turn. A terminal state for the same turn is never overwritten by this
-    // branch (accepting inserts text, which necessarily makes the draft non-empty).
+    // Helper: check if plain single-line non-empty draft is an exact strict prefix of a candidate
+    // in the current/suspended offer (enables multi-step Ctrl+ArrowRight & type-ahead suffix ghosting).
+    const matchPrefixContinuation = (candidateRec) => {
+      if (candidateRec === null || candidateRec === undefined || !candidateRec.suggestionId) return null
+      if (typeof env.draft !== 'string' || env.draft.length === 0 || env.draft.includes('\n')) return null
+      if (env.composing || env.canEdit !== true || env.phase !== 'plain') return null
+      if ((env.occurrencesCount ?? 0) > 0 || (env.attachmentCount ?? 0) > 0 || (env.queuedCount ?? 0) > 0 || env.claimed === true) return null
+      if (candidateRec.turnKey !== tkey || candidateRec.completedEventSeq !== env.completedEventSeq) return null
+      if (candidateRec.completedEventSeq === 0 && candidateRec.contextRevision !== env.contextRevision) return null
+      if (candidateRec.configRevision !== undefined && candidateRec.configRevision !== configState.revision) return null
+      if (candidateRec.expiresAt <= now()) return null
+      if (coordinated.available && !currentSessionVersion(candidateRec.sessionVersion)) return null
+      const cands = Array.isArray(candidateRec.candidates) && candidateRec.candidates.length > 0
+        ? candidateRec.candidates
+        : (typeof candidateRec.text === 'string' && candidateRec.text !== '' ? [candidateRec.text] : [])
+      const curIdx = Number.isInteger(candidateRec.candidateIndex) && candidateRec.candidateIndex >= 0 && candidateRec.candidateIndex < cands.length
+        ? candidateRec.candidateIndex
+        : 0
+      const curText = cands[curIdx] ?? ''
+      if (curText.startsWith(env.draft) && env.draft.length < curText.length) {
+        return { index: curIdx, text: curText }
+      }
+      for (let i = 0; i < cands.length; i += 1) {
+        if (i === curIdx) continue
+        if (typeof cands[i] === 'string' && cands[i].startsWith(env.draft) && env.draft.length < cands[i].length) {
+          return { index: i, text: cands[i] }
+        }
+      }
+      return null
+    }
+
+    // User edit or IME composition starts: keep offer alive in prefix-continuation mode when the
+    // plain draft strictly matches a prefix of a candidate; otherwise suspend cleanly.
     if (!semanticEmpty(env) || env.composing) {
+      const active = assistStore.getSnapshot()
+      if (!env.composing && !terminalSameTurn && !acceptedTurns.has(tkey) && !dismissedTurns.has(tkey)) {
+        const sourceRec = active.status === 'offered' && active.suggestionId !== ''
+          ? active
+          : suspendedOffers.get(tkey)?.record ?? null
+        const matched = matchPrefixContinuation(sourceRec)
+        if (matched !== null) {
+          // Preserve backup in suspendedOffers so backspacing or diverging later still restores cleanly.
+          if (!suspendedOffers.has(tkey)) {
+            suspendedOffers.set(tkey, { record: offerRecord(sourceRec), at: now() })
+            while (suspendedOffers.size > SESSION_CACHE_LIMIT) suspendedOffers.delete(suspendedOffers.keys().next().value)
+          }
+          suppressedTurns.delete(tkey)
+          if (active.status === 'offered' && active.suggestionId === sourceRec.suggestionId) {
+            setAssist({
+              text: matched.text,
+              candidateIndex: matched.index,
+              matchedPrefix: env.draft,
+              offerDraftRev: env.draftRev,
+              contextRevision: env.contextRevision,
+            })
+          } else {
+            showOffer(env, {
+              ...sourceRec,
+              text: matched.text,
+              candidateIndex: matched.index,
+              matchedPrefix: env.draft,
+              contextRevision: env.contextRevision,
+              offerDraftRev: env.draftRev,
+            })
+          }
+          return
+        }
+      }
       if (!terminalSameTurn) noteSelfInput(tkey)
       // B06：用户开始输入时保留这条建议，草稿清空后可以恢复（不重新请求）。
-      const active = assistStore.getSnapshot()
       let suspendedNow = false
       if (active.status === 'offered' && active.suggestionId !== '') {
         suspendedOffers.delete(tkey)
@@ -1659,6 +1752,7 @@ export function createClientRuntime(options) {
       }
       addBounded(suppressedTurns, tkey)
       if (armedCompletion) completionArm = null
+      clearManualFallback(true)
       if (!terminalSameTurn) clearWork('suppressed', suspendedNow ? undefined : 'overwritten')
       return
     }
@@ -1700,8 +1794,8 @@ export function createClientRuntime(options) {
         (state.completedEventSeq > 0 || state.contextRevision === env.contextRevision) &&
         state.configRevision === configStore.getSnapshot().revision &&
         state.expiresAt > now()
-      if (sameTurnAndContext && versionOk && (state.offerDraftRev !== env.draftRev || state.contextRevision !== env.contextRevision)) {
-        setAssist({ offerDraftRev: env.draftRev, contextRevision: env.contextRevision })
+      if (sameTurnAndContext && versionOk && (state.offerDraftRev !== env.draftRev || state.contextRevision !== env.contextRevision || state.matchedPrefix !== '')) {
+        setAssist({ offerDraftRev: env.draftRev, contextRevision: env.contextRevision, matchedPrefix: '' })
         return
       }
       if (!offerMatches(state, env) || !versionOk) clearWork('idle', 'closed')
@@ -1736,6 +1830,8 @@ export function createClientRuntime(options) {
     }
     // B06：切回会话后恢复缓存建议（不重新请求）。
     if (restoreCachedOffer(env)) return
+    const recoverableState = state.status === 'idle' || state.status === 'closed' ||
+      (state.status === 'abstained' && (state.reason === 'stale-view' || state.reason === 'window-inactive' || state.reason === 'menu-open'))
     // B01：回合完成时窗口不可见/无焦点 → 回到可见/聚焦后补发一次。
     const pending = pendingBySession.get(env.sessionId)
     if (pending !== undefined) {
@@ -1749,7 +1845,7 @@ export function createClientRuntime(options) {
       } else if (configState.config.manualOnly === true) {
         // 手动模式下不补发自动预测。
         pendingBySession.delete(env.sessionId)
-      } else if ((state.status === 'idle' || state.status === 'closed') && !servedAuto.has(pending.turnKey) && eligibility(env).ok) {
+      } else if (recoverableState && !servedAuto.has(pending.turnKey) && eligibility(env).ok) {
         pendingBySession.delete(env.sessionId)
         scheduleAuto(env, pending.turnKey, 'resume-foreground')
         return
@@ -1779,7 +1875,7 @@ export function createClientRuntime(options) {
     // Zero-cost Host cache hydration when switching back to a session whose offer finished in background or another window.
     if (
       configState.capabilities?.cachePeek === true &&
-      (state.status === 'idle' || state.status === 'closed') &&
+      recoverableState &&
       env.completedEventSeq > 0 &&
       eligibility(env).ok
     ) {
@@ -1843,7 +1939,14 @@ export function createClientRuntime(options) {
       if (env !== null && sessionStateReason(env) === 'session-state-unavailable') void refreshSessionState()
       return refuse(check.reason)
     }
-    if (status === 'requesting' || status === 'waiting') return { ok: false, reason: 'prediction-active' }
+    if (status === 'requesting') return { ok: false, reason: 'prediction-active' }
+    if (status === 'waiting') {
+      // If waiting only on the auto-trigger delay (not a manual terminalWrite defer), let explicit Alt+\ override immediately!
+      if (activeRequest !== null || noticeStore.getSnapshot().kind === 'predicting') {
+        return { ok: false, reason: 'prediction-active' }
+      }
+      clearTimer()
+    }
     if (peekAbort !== null) {
       peekAbort.abort()
       peekAbort = null
@@ -1953,7 +2056,13 @@ export function createClientRuntime(options) {
     const state = assistStore.getSnapshot()
     if (conflictSource !== '' || state.status !== 'offered' || state.text === '') return 'no-current-offer'
     if (env != null && invalidatedAnchors.has(anchorIdentityKey(env))) return 'stale-context'
-    const check = eligibility(env)
+    const isMatchedContinuation =
+      state.matchedPrefix !== '' &&
+      env != null &&
+      env.draft === state.matchedPrefix &&
+      state.text.startsWith(env.draft) &&
+      env.draft.length < state.text.length
+    const check = eligibility(env, isMatchedContinuation ? { allowMatchedPrefix: true } : undefined)
     if (!check.ok) return check.reason
     if (state.expiresAt <= now()) return 'offer-expired'
     if (!offerMatches(state, env) || !currentSessionVersion(state.sessionVersion)) return 'stale-view'
@@ -2005,8 +2114,14 @@ export function createClientRuntime(options) {
       return null
     }
     const state = assistStore.getSnapshot()
+    const matchedPrefix = state.matchedPrefix !== '' && env.draft === state.matchedPrefix && state.text.startsWith(env.draft) && env.draft.length < state.text.length
+      ? state.matchedPrefix
+      : ''
     return {
       text: state.text,
+      insertText: matchedPrefix !== '' ? state.text.slice(matchedPrefix.length) : state.text,
+      matchedPrefix,
+      partial: matchedPrefix !== '',
       index: state.candidateIndex,
       source: state.sources[state.candidateIndex] ?? SOURCE_MODEL,
       suggestionId: state.suggestionId,
@@ -2111,6 +2226,7 @@ export function createClientRuntime(options) {
     if (typeof source !== 'string' || source === '') return
     if (conflictSource === source) return
     conflictSource = source
+    clearManualFallback(true)
     clearWork('conflict')
     setAssist({ ...INITIAL_ASSIST, status: 'conflict', reason: `conflict:${source}` })
   }

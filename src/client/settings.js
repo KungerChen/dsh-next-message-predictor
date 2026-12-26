@@ -218,7 +218,9 @@ function nmpWriteSavedMessage(msg) {
 function createHelpComponent(react) {
   const { createElement: h, useState } = react
   return function NmpHelp(props) {
-    const [open, setOpen] = useState(false)
+    const [hovered, setHovered] = useState(false)
+    const [pinned, setPinned] = useState(false)
+    const open = hovered || pinned
     const tipId = `nmp-help-${props.name}`
     return h(
       'span',
@@ -231,23 +233,27 @@ function createHelpComponent(react) {
         onClick: (event) => {
           event.preventDefault()
           event.stopPropagation()
-          setOpen((v) => !v)
+          setPinned((v) => !v)
         },
         onKeyDown: (event) => {
           if (event.key === 'Escape' && open) {
             event.preventDefault()
             event.stopPropagation()
-            setOpen(false)
+            setHovered(false)
+            setPinned(false)
           } else if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault()
             event.stopPropagation()
-            setOpen((v) => !v)
+            setPinned((v) => !v)
           }
         },
-        onMouseEnter: () => setOpen(true),
-        onMouseLeave: () => setOpen(false),
-        onFocus: () => setOpen(true),
-        onBlur: () => setOpen(false),
+        onMouseEnter: () => setHovered(true),
+        onMouseLeave: () => setHovered(false),
+        onFocus: () => setHovered(true),
+        onBlur: () => {
+          setHovered(false)
+          setPinned(false)
+        },
         style: {
           position: 'relative',
           display: 'inline-flex',
@@ -460,10 +466,13 @@ export function createSettingsComponent(react, runtime, t) {
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [attention, configState.ready])
 
-    // Cancel shortcut recording if prediction is disabled while recording.
+    // Cancel shortcut recording and stale confirmation dialogs when parent switches change.
     useEffect(() => {
       if (recording && config.enabled !== true) setRecording(false)
-    }, [recording, config.enabled])
+      if (confirmSend && (config.enabled !== true || config.sendOnTab === true)) setConfirmSend(false)
+      if (confirmRedact && config.redactSecrets === false) setConfirmRedact(false)
+      if (confirmMainPrefix && config.reuseMainPrefix === true) setConfirmMainPrefix(false)
+    }, [recording, config.enabled, confirmSend, config.sendOnTab, confirmRedact, config.redactSecrets, confirmMainPrefix, config.reuseMainPrefix])
 
     // Shortcut recorder: the next key combination becomes the predict shortcut;
     // clicking outside the recorder cancels recording cleanly so other inputs aren't hijacked.
@@ -1065,8 +1074,13 @@ export function createSettingsComponent(react, runtime, t) {
             kbd('Tab', 'k1'), t('settings.keySend')) : null,
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
             sendOnTab ? null : kbd('Tab', 'k1'), kbd('→', 'k2'), t('settings.keyAdopt')),
+          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+            kbd('Ctrl+→', 'k2p'), t('ghost.partialHint').replace(/^Ctrl\+→\s*/u, '')),
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd('Esc', 'k3'), t('settings.keyHide')),
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(keyLabel, 'k4'), t('settings.keyPredict')),
+          parseShortcut(config.predictShortcut)?.shift !== true
+            ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(`Shift+${keyLabel}`, 'k5'), tk('ghost.prevHint').replace(/^Shift\+[^\s]+\s*[-—]?\s*/u, ''))
+            : null,
         ),
       ),
     )
@@ -1715,6 +1729,7 @@ export function createSettingsComponent(react, runtime, t) {
           setDrafts({})
           setFieldErrors({})
           setFakeText(null)
+          setConfirmSend(false)
           setConfirmRedact(false)
           setConfirmMainPrefix(false)
         }

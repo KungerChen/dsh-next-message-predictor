@@ -59,18 +59,44 @@ export function nmpIsFullPreviewVisible(textEl) {
   return true
 }
 
-/** Extract the next meaningful word or clause chunk for Ctrl/Alt+ArrowRight partial adoption. */
+const NMP_WORD_SEGMENTER =
+  typeof Intl === 'object' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter('zh', { granularity: 'word' })
+    : null
+
+/** Extract the next meaningful word or clause chunk for Ctrl/Alt+ArrowRight partial adoption without splitting identifiers. */
 export function nmpNextPartialChunk(text) {
   if (typeof text !== 'string' || text === '') return ''
-  // Clause boundary first if short (Chinese/English punctuation)
+  // Short clause boundary first (Chinese/English punctuation <= 10 graphemes)
   const punctMatch = /^[^，,。；;：:！？!?\n]{1,16}[，,。；;：:！？!?]?\s*/u.exec(text)
   if (/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/u.test(text)) {
-    // CJK: take up to next punctuation if <= 10 chars, otherwise take 4-6 chars cleanly
     if (punctMatch && Array.from(punctMatch[0]).length <= 10 && Array.from(punctMatch[0]).length < Array.from(text).length) {
       return punctMatch[0]
     }
     const chars = Array.from(text)
     if (chars.length <= 5) return text
+    // Use Intl.Segmenter word boundaries so mixed "检查 config.js" never splits "config.js" mid-identifier!
+    if (NMP_WORD_SEGMENTER !== null) {
+      let acc = ''
+      let wordCount = 0
+      const segs = [...NMP_WORD_SEGMENTER.segment(text)]
+      for (let i = 0; i < segs.length; i += 1) {
+        const seg = segs[i].segment
+        // Glue dot/slash/dash identifier continuations (e.g. config.js, src/auth.js)
+        const nextSeg = segs[i + 1]?.segment ?? ''
+        const prevEndsConnector = /[./_-]$/u.test(acc)
+        const isConnector = /^[./_-]+$/u.test(seg)
+        acc += seg
+        if (!isConnector && !prevEndsConnector && seg.trim() !== '') wordCount += 1
+        if (isConnector || /^[./_-]+$/u.test(nextSeg)) continue
+        if ((wordCount >= 2 && Array.from(acc).length >= 3) || Array.from(acc).length >= 6) {
+          // Include a single trailing space if present
+          if (i + 1 < segs.length && /^\s+$/u.test(segs[i + 1].segment)) acc += segs[i + 1].segment
+          break
+        }
+      }
+      if (acc !== '') return acc
+    }
     return chars.slice(0, Math.min(6, Math.ceil(chars.length / 2))).join('')
   }
   // Latin / code: take next word + trailing space
@@ -78,14 +104,48 @@ export function nmpNextPartialChunk(text) {
   return wordMatch ? wordMatch[0] : text
 }
 
+/** Fail-closed caret pixel measurement inside the composer for type-ahead prefix continuation. */
+export function nmpMeasureCaretPosition(anchor, input) {
+  if (!anchor || !input || !input.isConnected || typeof window === 'undefined' || typeof window.getSelection !== 'function') return null
+  const selection = window.getSelection()
+  if (!selection || selection.rangeCount === 0) return null
+  const range = selection.getRangeAt(0)
+  if (!range.collapsed || !input.contains(range.startContainer)) return null
+  let rect = range.getBoundingClientRect()
+  if ((!rect || (rect.height <= 0 && rect.width <= 0)) && range.startContainer.nodeType === 3 && range.startOffset > 0) {
+    try {
+      const probe = document.createRange()
+      probe.setStart(range.startContainer, range.startOffset - 1)
+      probe.setEnd(range.startContainer, range.startOffset)
+      const r = probe.getBoundingClientRect()
+      if (r && r.height > 0) rect = { left: r.right, right: r.right, top: r.top, bottom: r.bottom, height: r.height, width: 1 }
+    } catch {
+      return null
+    }
+  }
+  if (!rect || rect.height <= 0) return null
+  const inputRect = input.getBoundingClientRect()
+  const host = anchor.offsetParent ?? anchor.parentElement
+  if (!host) return null
+  const hostRect = host.getBoundingClientRect()
+  if (rect.top < inputRect.top - 4 || rect.bottom > inputRect.bottom + 4) return null
+  const cs = window.getComputedStyle(input)
+  const padLeft = Number.parseFloat(cs.paddingLeft) || 0
+  const contentLeft = inputRect.left + padLeft
+  const indentPx = Math.max(0, rect.left - contentLeft)
+  const topPx = rect.top - hostRect.top
+  return { topPx, indentPx }
+}
+
 function nmpReadAdoption(runtime, painted, card, input) {
   if (!painted || input === null || !input.isConnected || !editorHasFocus(input)) return null
   if (input.querySelector?.('[data-composer-quote], [data-composer-chip]')) return null
   const env = runtime.getLatestEnv()
   if (env === null || env.sessionId !== painted.sessionId) return null
+  const expectedDraft = typeof painted.matchedPrefix === 'string' ? painted.matchedPrefix : ''
   const offer = runtime.prepareAdoption({
     ...env,
-    canEdit: env.canEdit === true && readEditorWritable(input) && input.textContent === '' &&
+    canEdit: env.canEdit === true && readEditorWritable(input) && input.textContent === expectedDraft &&
       (input.getAttribute('data-phase') ?? 'plain') === 'plain',
     composing: runtime.signalsStore.getSnapshot().composing === true || readComposing(input),
     menuOpen: env.pendingInteraction === true || hasOpenMenuOrDialog(card),
@@ -103,8 +163,12 @@ export function nmpAdoptSuggestion({ runtime, painted, card, actions, send = fal
   const readOffer = () => nmpReadAdoption(runtime, painted, card, input)
   const offer = readOffer()
   if (offer === null) return false
+  const textToInsert = typeof offer.insertText === 'string' ? offer.insertText : offer.text
+  const expectedOffset = typeof offer.matchedPrefix === 'string' ? offer.matchedPrefix.length : 0
+  // Strict zero-send invariant: partial / continuation completion NEVER calls submit().
+  const allowSend = send && expectedOffset === 0
   let span = actions.captureInsertion()
-  if (span == null || span.start !== span.end) return false
+  if (span == null || span.start !== span.end || span.start !== expectedOffset) return false
   if (span.draftRev !== offer.draftRev) {
     runtime.markInsertRejected(offer)
     return false
@@ -117,11 +181,11 @@ export function nmpAdoptSuggestion({ runtime, painted, card, actions, send = fal
     span = currentSpan
     return true
   })) return false
-  if (actions.insertText(offer.text, span) !== true) {
+  if (actions.insertText(textToInsert, span) !== true) {
     runtime.markInsertRejected(offer)
     return false
   }
-  if (send) {
+  if (allowSend) {
     try {
       actions.submit()
     } catch {
@@ -132,17 +196,24 @@ export function nmpAdoptSuggestion({ runtime, painted, card, actions, send = fal
   return true
 }
 
-/** Commit a partial prefix (Ctrl+ArrowRight) into the draft without submitting. */
+/** Commit a partial prefix (Ctrl+ArrowRight) into the draft without submitting; keeps remaining suffix alive for multi-step adoption. */
 export function nmpAdoptPartialSuggestion({ runtime, painted, card, actions }) {
   const input = findInput(card)
   if (typeof actions?.captureInsertion !== 'function' || typeof actions?.insertText !== 'function') return false
   const offer = nmpReadAdoption(runtime, painted, card, input)
   if (offer === null) return false
-  const chunk = nmpNextPartialChunk(offer.text)
+  const remaining = typeof offer.insertText === 'string' ? offer.insertText : offer.text
+  const chunk = nmpNextPartialChunk(remaining)
   if (chunk === '') return false
-  if (chunk === offer.text) return nmpAdoptSuggestion({ runtime, painted, card, actions, send: false })
+  // Final chunk completes the suggestion -> delegate to full adoption & markAccepted.
+  if (chunk === remaining) return nmpAdoptSuggestion({ runtime, painted, card, actions, send: false })
+  const expectedOffset = typeof offer.matchedPrefix === 'string' ? offer.matchedPrefix.length : 0
   let span = actions.captureInsertion()
-  if (span == null || span.start !== span.end || span.draftRev !== offer.draftRev) return false
+  if (span == null || span.start !== span.end || span.start !== expectedOffset) return false
+  if (span.draftRev !== offer.draftRev) {
+    runtime.markInsertRejected(offer)
+    return false
+  }
   if (span.start === 0 && !nmpPrepareComposerUndo(input, () => {
     if (!input.isConnected || findInput(card) !== input || runtime.assistStore.getSnapshot() !== painted ||
       nmpReadAdoption(runtime, painted, card, input) === null) return false
@@ -151,8 +222,11 @@ export function nmpAdoptPartialSuggestion({ runtime, painted, card, actions }) {
     span = currentSpan
     return true
   })) return false
-  if (actions.insertText(chunk, span) !== true) return false
-  runtime.markAccepted(offer)
+  if (actions.insertText(chunk, span) !== true) {
+    runtime.markInsertRejected(offer)
+    return false
+  }
+  // Do NOT markAccepted yet: sync() observes the new prefix draft and keeps the remaining suffix ready for another Ctrl+ArrowRight or Tab!
   return true
 }
 
@@ -222,6 +296,7 @@ export function createOverlayComponent(react, runtime, t) {
     const sendingRef = useRef(null)
     const adoptRef = useRef(null)
     const [geometry, setGeometry] = useState(null)
+    const [caretPos, setCaretPos] = useState(null)
     const [fit, setFit] = useState(null)
     // Fail-closed until rendered layout actually measures textRef as unclipped (N20/R23/R46).
     const [fullPreview, setFullPreview] = useState(false)
@@ -433,12 +508,14 @@ export function createOverlayComponent(react, runtime, t) {
         noticeText = reasonText === '' ? t('ghost.none') : `${t('ghost.none')}${t('ghost.noneBecause')}${reasonText}`
       }
     }
-    // A "no suggestion" notice leaves by itself; typing or a new turn clears it sooner.
+    // A "no suggestion" notice leaves by itself (longer on retryable errors so user can click Retry); typing or a new turn clears it sooner.
+    const isRetryableNoticeReason = notice.kind === 'none' && ['timeout', 'transport', 'busy', 'stream-failed'].includes(notice.reason)
     useEffect(() => {
       if (notice.kind !== 'none' && notice.kind !== 'send-feedback') return undefined
-      const timer = setTimeout(() => runtime.clearNotice(), 3500)
+      const delayMs = isRetryableNoticeReason ? 6000 : 3500
+      const timer = setTimeout(() => runtime.clearNotice(), delayMs)
       return () => clearTimeout(timer)
-    }, [notice.kind, notice.at])
+    }, [notice.kind, notice.at, isRetryableNoticeReason])
     useEffect(() => {
       // A send note stays readable after its own draft fill (typing would otherwise
       // clear it the moment it appears); it still clears on a session switch or
@@ -469,7 +546,8 @@ export function createOverlayComponent(react, runtime, t) {
       signals.composing !== true &&
       assist.status !== 'requesting' &&
       assist.status !== 'conflict' &&
-      notice.kind !== 'predicting'
+      notice.kind !== 'predicting' &&
+      noticeText === ''
 
     // Consolidate geometry need so state transitions (wantButton -> predicting -> offered -> send-feedback)
     // do not tear down ResizeObserver or flash geometry to null.
@@ -501,7 +579,7 @@ export function createOverlayComponent(react, runtime, t) {
       }
       const onScroll = (event) => {
         const target = event?.target
-        if (target !== window && target !== document && !(typeof Node === 'function' && target instanceof Node && target.contains(card))) {
+        if (target !== window && target !== document && !(typeof Node === 'function' && target instanceof Node && (target.contains(card) || card.contains(target)))) {
           return
         }
         scheduleMeasure()
@@ -523,20 +601,38 @@ export function createOverlayComponent(react, runtime, t) {
       }
     }, [sessionId, needGeometry])
 
+    const isContinuation = visible && assist.matchedPrefix !== '' && draft === assist.matchedPrefix && assist.text.startsWith(draft) && draft.length < assist.text.length
+    // Measure exact caret pixel position for type-ahead prefix continuation (fail-closed: null hides continuation).
+    useLayoutEffect(() => {
+      if (!isContinuation || !env?.focused || geometry === null) {
+        setCaretPos(null)
+        return undefined
+      }
+      const updateCaret = () => {
+        const card = findCard(anchorRef.current)
+        const input = findInput(card)
+        const next = nmpMeasureCaretPosition(anchorRef.current, input)
+        setCaretPos((prev) => (prev && next && Math.abs(prev.topPx - next.topPx) < 0.5 && Math.abs(prev.indentPx - next.indentPx) < 0.5 ? prev : next))
+      }
+      updateCaret()
+      document.addEventListener('selectionchange', updateCaret)
+      return () => document.removeEventListener('selectionchange', updateCaret)
+    }, [isContinuation, env?.focused, geometry, draft, draftRev])
+
     // The suggestion owns Tab once it has been measured and painted (`showGhost`).
     // A long one is not hidden any more: it is clamped to two lines with an
     // ellipsis and Tab still fills in the complete text (B08).
     // Guard against ResizeObserver oscillation when sendOnTab toggles button width at a 2-line boundary:
-    // keep a stable minWidth on the adopt/send chip AND latch fullPreview per (suggestionId, candidateIndex, width).
+    // include focus & sendOnTab state in measureKey so focusing a previously-blurred composer can re-enable fullPreview!
     const fullPreviewLatchRef = useRef({ key: '', lockedFalse: false })
     useLayoutEffect(() => {
-      if (!visible || geometry === null) {
-        setFit(null)
+      if (!visible || geometry === null || isContinuation) {
+        setFit(isContinuation && visible && geometry !== null ? { suggestionId: assist.suggestionId } : null)
         setFullPreview(false)
         fullPreviewLatchRef.current = { key: '', lockedFalse: false }
         return undefined
       }
-      const measureKey = `${assist.suggestionId}:${assist.candidateIndex}:${Math.round(geometry.width)}`
+      const measureKey = `${assist.suggestionId}:${assist.candidateIndex}:${Math.round(geometry.width)}:${env?.focused ? 1 : 0}:${configState.config.sendOnTab ? 1 : 0}`
       if (fullPreviewLatchRef.current.key !== measureKey) {
         fullPreviewLatchRef.current = { key: measureKey, lockedFalse: false }
       }
@@ -556,9 +652,9 @@ export function createOverlayComponent(react, runtime, t) {
       const observer = new ResizeObserver(checkFull)
       observer.observe(textEl)
       return () => observer.disconnect()
-    }, [visible, geometry, assist.text, assist.suggestionId, assist.candidateIndex, assist.candidates.length, env?.focused, configState.config.sendOnTab])
+    }, [visible, isContinuation, geometry, assist.text, assist.suggestionId, assist.candidateIndex, assist.candidates.length, env?.focused, configState.config.sendOnTab])
 
-    const showGhost = visible && geometry !== null && fit !== null && fit.suggestionId === assist.suggestionId
+    const showGhost = visible && geometry !== null && fit !== null && fit.suggestionId === assist.suggestionId && (!isContinuation || caretPos !== null)
     useLayoutEffect(() => {
       visibleRef.current = showGhost ? assist : null
       // Revoke even if a later render restores the previous draft or candidate.
@@ -585,7 +681,7 @@ export function createOverlayComponent(react, runtime, t) {
     }, [showGhost, assist.suggestionId, assist.candidateIndex, runtime])
     const showNotice = !showGhost && noticeText !== '' && geometry !== null
     useLayoutEffect(() => {
-      if (!showGhost && !showNotice) return undefined
+      if ((!showGhost || isContinuation) && !showNotice) return undefined
       const placeholder = findPlaceholder(findCard(anchorRef.current))
       if (placeholder === null) return undefined
       const previousVisibility = placeholder.style.visibility
@@ -605,8 +701,8 @@ export function createOverlayComponent(react, runtime, t) {
       const config = runtime.configStore.getSnapshot()
       // N20 (R23 / R46): Never upgrade a draft-only preview to direct send in the same operation;
       // require BOTH rendered fullPreview at prompt time AND live full-preview check at gesture time.
-      const previewCompleteNow = fullPreview && nmpIsFullPreviewVisible(textRef.current)
-      const send = !draftOnly && config.config.sendOnTab === true && previewCompleteNow
+      const previewCompleteNow = !isContinuation && fullPreview && nmpIsFullPreviewVisible(textRef.current)
+      const send = !draftOnly && !isContinuation && config.config.sendOnTab === true && previewCompleteNow
       const stopKey = () => {
         event?.preventDefault()
         event?.stopPropagation()
@@ -697,7 +793,10 @@ export function createOverlayComponent(react, runtime, t) {
       const onKeyDown = (event) => {
         if (event.defaultPrevented === true) return
         if (event.repeat === true) {
-          if (event.key === 'Tab' && sendingRef.current !== null && !isComposingEvent(event)) event.preventDefault()
+          if (event.key === 'Tab' && sendingRef.current !== null && !isComposingEvent(event)) {
+            event.preventDefault()
+            event.stopPropagation()
+          }
           return
         }
         // The predict shortcut (Alt+\ unless changed in settings) asks for one
@@ -721,10 +820,10 @@ export function createOverlayComponent(react, runtime, t) {
         if (!editorHasFocus(input) || !input.contains(target)) return
         if (reverseChord && visibleRef.current) {
           if (readComposing(input) || hasOpenMenuOrDialog(ownCard)) return
-          if (runtime.stepPreviousCandidate()) {
-            event.preventDefault()
-            event.stopPropagation()
-          }
+          // Always consume reverseChord while a suggestion is visible so macOS Option+Shift+\ never types `»` into the composer.
+          event.preventDefault()
+          event.stopPropagation()
+          runtime.stepPreviousCandidate()
           return
         }
         if (manualChord) {
@@ -750,14 +849,16 @@ export function createOverlayComponent(react, runtime, t) {
           adoptRef.current?.(event)
           return
         }
-        // O06: 空草稿时右方向键填入；Ctrl+ArrowRight（macOS Alt+ArrowRight）支持按词/按子句部分采纳！
-        if (event.key === 'ArrowRight' && input.textContent === '') {
+        // O06: 空草稿或匹配前缀续写时右方向键填入；Ctrl+ArrowRight（macOS Alt+ArrowRight）支持按词/按子句多步部分采纳！
+        const expectedDraftNow = typeof visibleRef.current.matchedPrefix === 'string' ? visibleRef.current.matchedPrefix : ''
+        if (event.key === 'ArrowRight' && input.textContent === expectedDraftNow) {
           const selection = window.getSelection()
           if (selection !== null && selection.rangeCount > 0) {
             const range = selection.getRangeAt(0)
             if (range.collapsed && input.contains(range.startContainer)) {
               const isPartialModifier = (event.ctrlKey && !event.metaKey && !event.altKey) || (event.altKey && !event.ctrlKey && !event.metaKey)
               if (isPartialModifier) {
+                sendingRef.current?.abort()
                 if (nmpAdoptPartialSuggestion({ runtime, painted: visibleRef.current, card: ownCard, actions: inputActionsRef.current })) {
                   event.preventDefault()
                   event.stopPropagation()
@@ -784,7 +885,7 @@ export function createOverlayComponent(react, runtime, t) {
     }, [])
 
     const sendOnTab = configState.config.sendOnTab === true
-    const willSend = sendOnTab && fullPreview && configState.capabilities.sendClaim === true &&
+    const willSend = !isContinuation && sendOnTab && fullPreview && configState.capabilities.sendClaim === true &&
       typeof inputActions?.submit === 'function' && !assist.text.trimStart().startsWith('/')
     const announce = configState.config.announceSuggestions !== false
     // Nothing left to switch to and no manual predictions left on this reply.
@@ -813,7 +914,56 @@ export function createOverlayComponent(react, runtime, t) {
     const stableAdoptMinWidth = sendOnTab && !compactChips
       ? `${Math.max(t('ghost.adopt').length, t('ghost.send').length) + 2}ch`
       : undefined
-    const ghost = visible && geometry !== null
+    const continuationSuffix = isContinuation ? assist.text.slice(draft.length) : ''
+    const ghost = visible && geometry !== null && isContinuation
+      ? (caretPos !== null
+          ? h(
+              'div',
+              {
+                'data-nmp-ghost': showGhost ? '' : undefined,
+                'data-nmp-continuation': '',
+                'data-nmp-source': currentSource,
+                'data-composer-ghost': showGhost ? GHOST_MARKER : undefined,
+                style: {
+                  position: 'absolute',
+                  top: `${caretPos.topPx}px`,
+                  left: `${geometry.left}px`,
+                  width: `${geometry.width}px`,
+                  textIndent: `${caretPos.indentPx}px`,
+                  maxHeight: `${(geometry.lineHeightPx || 20) * 2 + 4}px`,
+                  fontFamily: geometry.fontFamily,
+                  fontSize: geometry.fontSize,
+                  fontWeight: geometry.fontWeight,
+                  lineHeight: geometry.lineHeight,
+                  letterSpacing: geometry.letterSpacing,
+                  color: 'var(--dsw-alias-label-caption)',
+                  whiteSpace: 'pre-wrap',
+                  overflowWrap: 'anywhere',
+                  overflow: 'hidden',
+                  pointerEvents: 'none',
+                  userSelect: 'none',
+                  zIndex: 2,
+                },
+              },
+              h('span', { ref: textRef }, continuationSuffix),
+              h('span', {
+                style: {
+                  display: 'inline-block',
+                  marginLeft: '6px',
+                  padding: '0 4px',
+                  borderRadius: '4px',
+                  border: '1px solid var(--dsw-alias-border-l2)',
+                  background: 'var(--dsw-alias-bg-layer-1)',
+                  color: 'var(--dsw-alias-label-tertiary)',
+                  fontSize: '10px',
+                  lineHeight: '15px',
+                  verticalAlign: 'middle',
+                  textIndent: 0,
+                },
+              }, 'Tab'),
+            )
+          : null)
+      : visible && geometry !== null
       ? h(
           'div',
           {
@@ -847,6 +997,12 @@ export function createOverlayComponent(react, runtime, t) {
           h('span', {
             ref: textRef,
             title: !fullPreview ? assist.text : undefined,
+            onMouseDown: !fullPreview
+              ? (event) => {
+                  event.preventDefault()
+                  findInput(findCard(anchorRef.current))?.focus?.()
+                }
+              : undefined,
             style: {
               flex: 1,
               minWidth: 0,
@@ -857,6 +1013,7 @@ export function createOverlayComponent(react, runtime, t) {
               WebkitBoxOrient: 'vertical',
               overflow: 'hidden',
               pointerEvents: !fullPreview ? 'auto' : 'none',
+              cursor: !fullPreview ? 'text' : undefined,
             },
           }, assist.text),
           env.focused ? h(
@@ -898,6 +1055,34 @@ export function createOverlayComponent(react, runtime, t) {
               lineHeight: '15px',
             },
           }, t(willSend ? 'ghost.focusToSend' : 'ghost.focusToAdopt')),
+          assist.candidates.length > 1
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  'data-nmp-prev': '',
+                  title: canReverseShortcut ? tk('ghost.prevHint') : t('ghost.another'),
+                  'aria-label': canReverseShortcut ? tk('ghost.prevHint') : t('ghost.another'),
+                  tabIndex: -1,
+                  onMouseDown: (event) => event.preventDefault(),
+                  onClick: () => runtime.stepPreviousCandidate(),
+                  style: {
+                    flex: 'none',
+                    pointerEvents: 'auto',
+                    border: '1px solid var(--dsw-alias-border-l2)',
+                    borderRadius: '6px',
+                    background: 'var(--dsw-alias-bg-layer-1)',
+                    color: 'var(--dsw-alias-label-tertiary)',
+                    font: 'inherit',
+                    fontSize: '11px',
+                    lineHeight: '18px',
+                    padding: '0 5px',
+                    cursor: 'pointer',
+                  },
+                },
+                '‹',
+              )
+            : null,
           // "Another one": same as pressing Alt+\ while the suggestion is showing.
           h(
             'button',
@@ -1069,7 +1254,7 @@ export function createOverlayComponent(react, runtime, t) {
               // Keep the caret in the input: the click must not move focus.
               onMouseDown: (event) => event.preventDefault(),
               onClick: () => {
-                if (configState.config.requireInputFocus === true && !env?.focused) {
+                if (!env?.focused) {
                   findInput(findCard(anchorRef.current))?.focus?.()
                 }
                 runtime.predictNow()
