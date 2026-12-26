@@ -706,7 +706,9 @@ export function createOverlayComponent(react, runtime, t) {
         const manualChord = eventMatchesShortcut(event, parsedShortcut)
         const reverseChord = !manualChord && parsedShortcut !== null && !parsedShortcut.shift &&
           eventMatchesShortcut(event, { ...parsedShortcut, shift: true })
-        if (!manualChord && !reverseChord && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return
+        const partialChord = event.key === 'ArrowRight' && !event.shiftKey && !event.metaKey &&
+          ((event.ctrlKey && !event.altKey) || (event.altKey && !event.ctrlKey))
+        if (!manualChord && !reverseChord && !partialChord && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return
         if (isComposingEvent(event)) return
         if (runtime.signalsStore.getSnapshot().composing === true) return
         const target = event.target

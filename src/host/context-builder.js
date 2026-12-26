@@ -511,27 +511,27 @@ export function extractTurnConstraints(messages, options = {}) {
         allowedScopes.add('doc')
         allowedScopes.delete('code')
       }
-      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:推送|\bpush\b)|\b(?:do\s+not|don['’]?t|never)\s+(?:git\s+)?push\b)/iu.test(clause)) {
+      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:推送|\bpush\b)|\b(?:do\s+not|don['’]?t|never)\b[^,.;\n]{0,24}\b(?:git\s+)?push\b)/iu.test(clause)) {
         restrictions.add('push')
         allowedScopes.delete('push')
       }
-      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:提交|\bcommit\b)|\b(?:do\s+not|don['’]?t|never)\s+(?:git\s+)?commit\b)/iu.test(clause)) {
+      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:提交|\bcommit\b)|\b(?:do\s+not|don['’]?t|never)\b[^,.;\n]{0,24}\b(?:git\s+)?commit\b)/iu.test(clause)) {
         restrictions.add('commit')
         allowedScopes.delete('commit')
       }
-      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:发布|发版|上线|\bpublish\b|\brelease\b)|\b(?:do\s+not|don['’]?t|never)\s+(?:npm\s+)?(?:publish|release)\b)/iu.test(clause)) {
+      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:发布|发版|上线|\bpublish\b|\brelease\b)|\b(?:do\s+not|don['’]?t|never)\b[^,.;\n]{0,24}\b(?:npm\s+)?(?:publish|release)\b)/iu.test(clause)) {
         restrictions.add('publish')
         allowedScopes.delete('publish')
       }
-      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:部署|\bdeploy\b)|\b(?:do\s+not|don['’]?t|never)\s+deploy\b)/iu.test(clause)) {
+      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:部署|\bdeploy\b)|\b(?:do\s+not|don['’]?t|never)\b[^,.;\n]{0,24}\bdeploy\b)/iu.test(clause)) {
         restrictions.add('deploy')
         allowedScopes.delete('deploy')
       }
-      if (/(?:(?:不要|先别|别|暂不|不能|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:合并|合入|\bmerge\b)|\b(?:do\s+not|don['’]?t|never)\s+(?:git\s+)?merge\b)/iu.test(clause)) {
+      if (/(?:(?:不要|先别|别|暂不|不能|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:合并|合入|\bmerge\b)|\b(?:do\s+not|don['’]?t|never)\b[^,.;\n]{0,24}\b(?:git\s+)?merge\b)/iu.test(clause)) {
         restrictions.add('merge')
         allowedScopes.delete('merge')
       }
-      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:删除|删掉|删|\bdelete\b|\bremove\b)|\b(?:do\s+not|don['’]?t|never)\s+(?:delete|remove)\b)/iu.test(clause)) {
+      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:删除|删掉|删|\bdelete\b|\bremove\b)|\b(?:do\s+not|don['’]?t|never)\b[^,.;\n]{0,24}\b(?:delete|remove)\b)/iu.test(clause)) {
         restrictions.add('delete')
         allowedScopes.delete('delete')
       }
@@ -542,23 +542,23 @@ export function extractTurnConstraints(messages, options = {}) {
           restrictions.delete('readonly')
           allowedScopes.add('code')
         }
-        if (/(?:可以|允许|批准|现在).{0,6}(?:提交|\bcommit\b)|\b(?:ok|approved|go\s+ahead)\s+to\s+commit\b/iu.test(clause)) {
+        if (/(?:可以|允许|批准|现在).{0,6}(?:提交|\bcommit\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\bcommit\b/iu.test(clause)) {
           restrictions.delete('commit')
           allowedScopes.add('commit')
         }
-        if (/(?:可以|允许|批准|现在).{0,8}(?:推送|\bpush\b)|\b(?:ok|approved|go\s+ahead)\s+to\s+push\b/iu.test(clause)) {
+        if (/(?:可以|允许|批准|现在).{0,8}(?:推送|\bpush\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\bpush\b/iu.test(clause)) {
           restrictions.delete('push')
           allowedScopes.add('push')
         }
-        if (/(?:可以|允许|批准|现在).{0,8}(?:发布|发版|上线|\bpublish\b|\brelease\b)|\b(?:ok|approved|go\s+ahead)\s+to\s+(?:publish|release)\b/iu.test(clause)) {
+        if (/(?:可以|允许|批准|现在).{0,8}(?:发布|发版|上线|\bpublish\b|\brelease\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\b(?:publish|release)\b/iu.test(clause)) {
           restrictions.delete('publish')
           allowedScopes.add('publish')
         }
-        if (/(?:可以|允许|批准|现在).{0,8}(?:部署|\bdeploy\b)|\b(?:ok|approved|go\s+ahead)\s+to\s+deploy\b/iu.test(clause)) {
+        if (/(?:可以|允许|批准|现在).{0,8}(?:部署|\bdeploy\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\bdeploy\b/iu.test(clause)) {
           restrictions.delete('deploy')
           allowedScopes.add('deploy')
         }
-        if (/(?:可以|允许|批准|现在).{0,8}(?:合并|合入|\bmerge\b)|\b(?:ok|approved|go\s+ahead)\s+to\s+merge\b/iu.test(clause)) {
+        if (/(?:可以|允许|批准|现在).{0,8}(?:合并|合入|\bmerge\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\bmerge\b/iu.test(clause)) {
           restrictions.delete('merge')
           allowedScopes.add('merge')
         }
