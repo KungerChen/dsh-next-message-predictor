@@ -29,6 +29,7 @@ export const MAX_MANUAL_PER_TURN = 3
 /** Create one registry instance for one plugin fiber. */
 export function createRequestRegistry(options = {}) {
   const onProductionError = typeof options?.onProductionError === 'function' ? options.onProductionError : null
+  const maxKeepAlive = Number.isInteger(options?.maxKeepAlive) && options.maxKeepAlive >= 0 ? options.maxKeepAlive : 2
   /** @type {Map<string, Production>} cacheKey -> active production */
   const productions = new Map()
   /** @type {Set<Production>} all live or unwinding productions (so dispose/cancelWhere never lose one) */
@@ -167,7 +168,13 @@ export function createRequestRegistry(options = {}) {
       detach()
       resolve({ kind: 'unavailable', reason: 'cancelled' })
       if (production.settled || production.waiters.size > 0) return false
-      if (production.keepAliveOnLastWaiter === true) return false
+      if (production.keepAliveOnLastWaiter === true) {
+        // Enforce the waiterless background keep-alive cap AT DETACH TIME (not dispatch time)
+        // so concurrent tasks can never saturate global slots when all waiters leave.
+        const currentKeepAlive = activeCount((_o, p) => p !== production && p.keepAliveOnLastWaiter === true && p.waiters.size === 0)
+        if (currentKeepAlive < maxKeepAlive) return false
+        production.keepAliveOnLastWaiter = false
+      }
       production.abort.abort()
       return true
     }
@@ -226,6 +233,19 @@ export function createRequestRegistry(options = {}) {
     return count
   }
 
+  /** Abort the oldest waiterless background keep-alive production to free a slot for an active user request. */
+  function evictOldestKeepAlive() {
+    for (const production of allProductions) {
+      if (production.settled || production.abort.signal.aborted === true) continue
+      if (production.keepAliveOnLastWaiter === true && production.waiters.size === 0) {
+        production.keepAliveOnLastWaiter = false
+        production.abort.abort()
+        return true
+      }
+    }
+    return false
+  }
+
   return {
     hasCredit,
     consumeCredit,
@@ -237,6 +257,7 @@ export function createRequestRegistry(options = {}) {
     attach,
     release,
     cancelWhere,
+    evictOldestKeepAlive,
     dispose,
     activeCount,
   }

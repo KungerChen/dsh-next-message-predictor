@@ -516,7 +516,7 @@ export function createResultsLog(options) {
         await appendFile(filePath, line, 'utf8')
         store.bytes = Math.max(0, store.bytes) + lineBytes
         store.writeCount += 1
-        void cleanupOldFiles()
+        if (store.activeReaders === 0) await cleanupOldFiles()
       })
       .catch(async (error) => {
         logger(`[next-message-predictor] results append failed: ${error instanceof Error ? error.message : String(error)}`)

@@ -680,6 +680,7 @@ export function createPersistentLedger(options) {
       shown,
       attempt,
       reserved: existingReserved + check.reservedTokens,
+      lastReservationId: reservationId,
     }
     if (turnKey !== '') {
       const record = state.turns[turnKey] !== undefined && state.turns[turnKey].at >= now() - TURN_TTL_MS
@@ -733,10 +734,11 @@ export function createPersistentLedger(options) {
     const backupKey = reservationId !== null && store.reserveBackups.has(reservationId) ? reservationId : key
     const reserved = count(input?.reservedTokens)
     if (input?.notDispatched === true) {
-      if (state.dispatches[key]?.day !== day) return false
-      const entry = dayEntry(day)
       const backup = store.reserveBackups.get(backupKey)
       store.reserveBackups.delete(backupKey)
+      const currentDispatch = typeof key === 'string' ? state.dispatches[key] : undefined
+      if (backup === undefined && currentDispatch?.day !== day) return false
+      const entry = dayEntry(day)
       // Check if another active reservation still exists for this exact dispatchKey.
       let siblingActive = false
       for (const other of store.reserveBackups.values()) {
@@ -745,12 +747,19 @@ export function createPersistentLedger(options) {
           break
         }
       }
-      if (!siblingActive) {
+      // Only delete/restore the dispatch record when this reservation is still the latest owner
+      // (a newer retry may have already reserved and settled cleanly while this aborted call unwound).
+      const ownsRecord = currentDispatch !== undefined && (
+        reservationId === null ||
+        currentDispatch.lastReservationId === undefined ||
+        currentDispatch.lastReservationId === reservationId
+      )
+      if (ownsRecord && !siblingActive) {
         if (backup?.dispatch === undefined) delete state.dispatches[key]
         else state.dispatches[key] = backup.dispatch
-      } else if (state.dispatches[key] !== undefined) {
-        state.dispatches[key].reserved = Math.max(0, count(state.dispatches[key].reserved) - reserved)
-        state.dispatches[key].attempt = Math.max(1, (Number(state.dispatches[key].attempt) || 1) - 1)
+      } else if (currentDispatch !== undefined) {
+        currentDispatch.reserved = Math.max(0, count(currentDispatch.reserved) - reserved)
+        currentDispatch.attempt = Math.max(1, (Number(currentDispatch.attempt) || 1) - 1)
       }
       if (backup !== undefined && backup.turnKey !== '' && state.turns[backup.turnKey] !== undefined) {
         const record = state.turns[backup.turnKey]

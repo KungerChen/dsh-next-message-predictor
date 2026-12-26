@@ -58,7 +58,7 @@ import { createRequestRegistry } from './request-registry.js'
 import { classifyDisplayDecision, semanticViolation } from './semantic-filter.js'
 import { createSessionState, upgradeSessionState } from './session-state.js'
 import { sanitizeReasonCode } from './usage-accounting.js'
-import { trimMessages } from './context-builder.js'
+import { findHabitPhrases, trimMessages } from './context-builder.js'
 import { buildMainPrefixRequest } from './main-prefix.js'
 
 const REQUEST_MEMORY_MS = 30 * 1000
@@ -136,6 +136,7 @@ function boundedMap(limit = MAX_TRACKED) {
       return map
     },
     get: (key) => map.get(key),
+    has: (key) => map.has(key),
     delete: (key) => map.delete(key),
     get size() {
       return map.size
@@ -381,7 +382,7 @@ export function createPredictorService(options) {
    * @param {object} [filterContext] - N02/N19 当前回合限制与询问语境（缺省按 evidenceStatus:'missing' 从严）。
    * @returns {Promise<{text: string, source: string}[]>}
    */
-  async function localPhrases(request, modelTexts, filterContext) {
+  async function localPhrases(request, modelTexts, filterContext, fullMessages) {
     const config = effective.config
     const taken = new Set(modelTexts.map((text) => normalizePhraseKey(text)))
     const ctx = filterContext !== undefined && filterContext !== null ? filterContext : { evidenceStatus: 'missing' }
@@ -398,16 +399,26 @@ export function createPredictorService(options) {
       taken.add(key)
       out.push({ text: validated.text, source })
     }
-    if (config.habitSuggestions === true && typeof contextReader.habitPhrases === 'function') {
+    if (config.habitSuggestions === true) {
       let habits = []
-      try {
-        habits = await contextReader.habitPhrases(request.anchor, {
+      if (Array.isArray(fullMessages)) {
+        // Reuse already-read session messages in memory to avoid a redundant second readSurface() I/O.
+        const userTexts = fullMessages.filter((m) => m?.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '').map((m) => m.text)
+        habits = findHabitPhrases(userTexts, {
           maxGraphemes: config.maxSuggestionGraphemes,
           minCount: config.habitMinCount,
           maxPhrases: LOCAL_PHRASES_MAX,
         })
-      } catch {
-        habits = []
+      } else if (typeof contextReader.habitPhrases === 'function') {
+        try {
+          habits = await contextReader.habitPhrases(request.anchor, {
+            maxGraphemes: config.maxSuggestionGraphemes,
+            minCount: config.habitMinCount,
+            maxPhrases: LOCAL_PHRASES_MAX,
+          })
+        } catch {
+          habits = []
+        }
       }
       for (const text of Array.isArray(habits) ? habits : []) add(text, SOURCE_HABIT)
     }
@@ -420,9 +431,9 @@ export function createPredictorService(options) {
    * `text` 是第一条短语）。没有合乎 N02/N19 限制的安全短语时返回 null。
    * 这里不调用模型、不碰账本，所以不占用次数也不计入每日额度。
    */
-  async function localFallback(request, result, staleReason, filterContext) {
+  async function localFallback(request, result, staleReason, filterContext, fullMessages) {
     if (request.trigger !== 'manual' || !fallbackEligible(result)) return null
-    const local = await localPhrases(request, [], filterContext)
+    const local = await localPhrases(request, [], filterContext, fullMessages)
     if (local.length === 0 || staleReason() !== '') return null
     diagnostics.count('localFallbacks')
     diagnostics.record('local-fallback', { phrases: local.length, modelResult: result.kind, reason: sanitizeReasonCode(result.reason ?? '') })
@@ -510,6 +521,30 @@ export function createPredictorService(options) {
       variant: strat.promptVariant,
       maxChars: strat.maxPromptChars,
     }
+    const longOutputFloor = (Number(config.maxSuggestionGraphemes) || 60) > 60
+      ? Math.min(512, Math.ceil((Number(config.maxSuggestionGraphemes) || 60) * 1.6))
+      : 0
+    const baseOutputCap = Math.max(Number(config.maxOutputTokens) || 0, longOutputFloor)
+    const callConfig = candidateCount > 1
+      ? { ...config, maxOutputTokens: Math.max(baseOutputCap, MULTI_CANDIDATE_OUTPUT_TOKENS, candidateCount * OUTPUT_TOKENS_PER_CANDIDATE) }
+      : baseOutputCap !== (Number(config.maxOutputTokens) || 0)
+        ? { ...config, maxOutputTokens: baseOutputCap }
+        : config
+    // Overlap fixed-route prepareOnly() with contextReader.read() to hide route-prep latency on the default fixed path.
+    let eagerFixedPrep = null
+    if (config.modelMode === 'fixed' && typeof modelProvider.prepareOnly === 'function') {
+      const fixedRoute = modelProvider.resolveRoute(config, undefined)
+      if (fixedRoute.ok === true) {
+        eagerFixedPrep = Promise.resolve(
+          modelProvider.prepareOnly({
+            route: fixedRoute,
+            config: callConfig,
+            signal: combinedSignal,
+            allowFallback: false,
+          }),
+        ).catch(() => null)
+      }
+    }
     // 1) 权威上下文（受统一 timeoutMs 保护，避免卡死并发槽）。
     const context = await contextReader.read(request.anchor, config, verification, combinedSignal, {
       trimStrategy: strat.trimStrategy,
@@ -545,27 +580,21 @@ export function createPredictorService(options) {
       diagnostics.count('unavailable')
       return { kind: 'unavailable', reason: resolvedRoute.reason }
     }
-    const longOutputFloor = (Number(config.maxSuggestionGraphemes) || 60) > 60
-      ? Math.min(512, Math.ceil((Number(config.maxSuggestionGraphemes) || 60) * 1.6))
-      : 0
-    const baseOutputCap = Math.max(Number(config.maxOutputTokens) || 0, longOutputFloor)
-    const callConfig = candidateCount > 1
-      ? { ...config, maxOutputTokens: Math.max(baseOutputCap, MULTI_CANDIDATE_OUTPUT_TOKENS, candidateCount * OUTPUT_TOKENS_PER_CANDIDATE) }
-      : baseOutputCap !== (Number(config.maxOutputTokens) || 0)
-        ? { ...config, maxOutputTokens: baseOutputCap }
-        : config
     // Pre-reservation route prepare (no generation / no side effects): locks final route, endpoint & contextWindow FIRST!
     let preparedHandle = null
     let route = resolvedRoute
     let modelWindow = 0
     if (typeof modelProvider.prepareOnly === 'function') {
-      const prep = await modelProvider.prepareOnly({
-        route: resolvedRoute,
-        sessionSelection: context.modelSelection,
-        config: callConfig,
-        signal: combinedSignal,
-        allowFallback: true,
-      })
+      let prep = eagerFixedPrep !== null ? await eagerFixedPrep : null
+      if (prep === null || prep.ok !== true) {
+        prep = await modelProvider.prepareOnly({
+          route: resolvedRoute,
+          sessionSelection: context.modelSelection,
+          config: callConfig,
+          signal: combinedSignal,
+          allowFallback: true,
+        })
+      }
       if (timeoutSignal?.aborted && !signal?.aborted) {
         diagnostics.count('unavailable')
         return { kind: 'unavailable', reason: 'timeout' }
@@ -717,9 +746,9 @@ export function createPredictorService(options) {
     diagnostics.count('providerCalls')
     lastRoute = route
     spend.called = true
-    // Once a model call is actually dispatched (auto OR manual), allow up to 2 background finishers
-    // to complete into sessionState + resultCache if the user briefly switches tabs (while turn stays unstale).
-    if (production != null && registry.activeCount((_o, p) => p.keepAliveOnLastWaiter === true && p.waiters.size === 0) < 2) {
+    // Once a model call is actually dispatched (auto OR manual), mark eligible for background keep-alive;
+    // the exact cap (maxKeepAlive=2) is enforced AT DETACH TIME inside request-registry.js.
+    if (production != null) {
       production.keepAliveOnLastWaiter = true
     }
     let outcome
@@ -843,7 +872,7 @@ export function createPredictorService(options) {
       }
       if (parsed.suggestions.length === 0) {
         diagnostics.record('model-abstained', { elapsedMs })
-        return { kind: 'abstain', reason: 'model-abstained', filterContext }
+        return { kind: 'abstain', reason: 'model-abstained', filterContext, fullMessages: context.fullMessages }
       }
       let firstViolation = null
       const passed = []
@@ -858,14 +887,14 @@ export function createPredictorService(options) {
       if (passed.length === 0) {
         diagnostics.count('outputRejects')
         diagnostics.record('output-reject', { reason: `semantic-${firstViolation}` })
-        return { kind: 'abstain', reason: `semantic-${firstViolation}`, filterContext }
+        return { kind: 'abstain', reason: `semantic-${firstViolation}`, filterContext, fullMessages: context.fullMessages }
       }
       // 明确的“换一条”（第 2、3 次手动）只保留没给过的；全都给过就当作没有新建议。
       // 第一次手动不这样处理：之前那条可能是自动预测出来、用户根本没看到的。
       const fresh = request.attempt > 0 ? passed.filter((candidate) => !earlier.includes(candidate)) : passed
       if (fresh.length === 0) {
         diagnostics.record('model-abstained', { elapsedMs, reason: 'repeated' })
-        return { kind: 'abstain', reason: 'repeated-suggestion', filterContext }
+        return { kind: 'abstain', reason: 'repeated-suggestion', filterContext, fullMessages: context.fullMessages }
       }
       diagnostics.count('offers')
       return {
@@ -873,6 +902,7 @@ export function createPredictorService(options) {
         text: fresh[0],
         alternatives: fresh.slice(1),
         filterContext,
+        fullMessages: context.fullMessages,
         meta: { provider: outcome.route?.provider ?? route.provider, model: outcome.route?.model ?? route.model, effort: outcome.effort, elapsedMs },
       }
     }
@@ -880,11 +910,11 @@ export function createPredictorService(options) {
     if (outcome.kind === 'abstain') {
       diagnostics.count('abstains')
       diagnostics.record('model-abstain', { reason: sanitizeReasonCode(outcome.reason), elapsedMs })
-      return { kind: 'abstain', reason: outcome.reason, filterContext: failFilterContext }
+      return { kind: 'abstain', reason: outcome.reason, filterContext: failFilterContext, fullMessages: context.fullMessages }
     }
     diagnostics.count('unavailable')
     diagnostics.record('model-unavailable', { reason: sanitizeReasonCode(outcome.reason), elapsedMs })
-    return { kind: 'unavailable', reason: outcome.reason, filterContext: failFilterContext }
+    return { kind: 'unavailable', reason: outcome.reason, filterContext: failFilterContext, fullMessages: context.fullMessages }
   }
 
   /** 把生产任务结果落成协议 result（offer 需要 suggestionId/expiresAt）。 */
@@ -918,7 +948,9 @@ export function createPredictorService(options) {
     const isOffer = result.kind === RESULT_OFFER
     const fallback = isOffer && result.fallback === true
     const suggestionId = isOffer && typeof result.suggestionId === 'string' ? result.suggestionId : ''
-    if (suggestionId !== '' && !fallback) suggestionDispatches.set(suggestionId, dispatchKey)
+    if (suggestionId !== '' && !fallback && !suggestionDispatches.has(suggestionId)) {
+      suggestionDispatches.set(suggestionId, dispatchKey)
+    }
     try {
       void results.recordRequest({
         requestId: request.requestId,
@@ -982,7 +1014,7 @@ export function createPredictorService(options) {
       }
     }
     const requestStartedAt = Date.now()
-    diagnostics.count('requestsReceived')
+    if (!cacheOnly) diagnostics.count('requestsReceived')
     const dispatchKey = dispatchKeyFor(request)
     /** 这条请求实际等到的那个生产任务的计量信息；没有经过生产任务时为空。 */
     let meta
@@ -996,19 +1028,21 @@ export function createPredictorService(options) {
       return { status: 200, body: response }
     }
     if (!effective.config.enabled) {
+      if (cacheOnly) return { status: 200, body: predictResponse(request, { kind: RESULT_UNAVAILABLE, reason: 'disabled' }) }
       diagnostics.count('unavailable')
       return respond({ kind: RESULT_UNAVAILABLE, reason: 'disabled' })
     }
     if (request.expectedConfigRevision !== undefined && request.expectedConfigRevision !== revision) {
+      if (cacheOnly) return { status: 200, body: predictResponse(request, { kind: RESULT_STALE, reason: 'config-changed' }) }
       diagnostics.count('stale')
       diagnostics.record('stale', { reason: 'config-changed' })
       return respond({ kind: RESULT_STALE, reason: 'config-changed' })
     }
-    const sessionStaleReason = () => {
+    const sessionStaleReason = (forManual = false) => {
       const state = sessionState.snapshot(sessionId, turn)
       if (state.paused) return 'session-paused'
       if (state.terminal === 'accepted') return 'turn-accepted'
-      if (state.terminal === 'dismissed' && request.trigger !== 'manual') return 'turn-dismissed'
+      if (state.terminal === 'dismissed' && request.trigger !== 'manual' && !forManual) return 'turn-dismissed'
       if (state.pauseRevision !== initialState.pauseRevision || state.turnRevision !== initialState.turnRevision) return 'session-state-changed'
       if (expected === undefined) return state.pauseRevision === 0 ? '' : 'session-state-changed'
       if (state.hostId !== expected.hostId || state.pauseRevision !== expected.pauseRevision || state.turnRevision !== expected.turnRevision) {
@@ -1016,31 +1050,85 @@ export function createPredictorService(options) {
       }
       return ''
     }
-    const initialBlock = sessionStaleReason()
-    if (initialBlock) return respond({ kind: RESULT_STALE, reason: initialBlock })
+    const initialBlock = sessionStaleReason(cacheOnly)
+    if (initialBlock) {
+      if (cacheOnly) return { status: 200, body: predictResponse(request, { kind: RESULT_STALE, reason: initialBlock }) }
+      return respond({ kind: RESULT_STALE, reason: initialBlock })
+    }
     const isReleased = () => signal?.aborted || releasedRequests.has(request.requestId)
-    if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
+    if (isReleased()) {
+      if (cacheOnly) return { status: 200, body: predictResponse(request, { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }) }
+      return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
+    }
     const requestRevision = revision
     const verification = await contextReader.verifyAnchor(request.anchor)
     if (!verification.ok) {
+      if (cacheOnly) return { status: 200, body: predictResponse(request, { kind: RESULT_STALE, reason: verification.reason }) }
       diagnostics.count('stale')
       diagnostics.record('stale', { reason: verification.reason })
       return respond({ kind: RESULT_STALE, reason: verification.reason })
     }
     const resumedAt = sessionState.resumedAt(sessionId)
-    if (request.trigger === 'auto' && resumedAt > 0 && (verification.completedAt ?? 0) <= resumedAt) {
+    if (!cacheOnly && request.trigger === 'auto' && resumedAt > 0 && (verification.completedAt ?? 0) <= resumedAt) {
       return respond({ kind: RESULT_STALE, reason: 'session-state-changed' })
     }
     const turnKey = turnKeyFor(request)
-    const staleReason = () => {
+    const staleReason = (forManual = false) => {
       if (disposed || !effective.config.enabled || requestRevision !== revision) return 'config-changed'
       if (!verification.isCurrent()) return 'stale-context'
-      return sessionStaleReason()
+      return sessionStaleReason(forManual)
     }
-    const before = staleReason()
-    if (before) return respond({ kind: RESULT_STALE, reason: before })
-    if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
+    const before = staleReason(cacheOnly)
+    if (before) {
+      if (cacheOnly) return { status: 200, body: predictResponse(request, { kind: RESULT_STALE, reason: before }) }
+      return respond({ kind: RESULT_STALE, reason: before })
+    }
+    if (isReleased()) {
+      if (cacheOnly) return { status: 200, body: predictResponse(request, { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }) }
+      return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
+    }
     const cacheKey = cacheKeyFor(request)
+    if (cacheOnly) {
+      // Clean zero-cost hydration path: probe manual attempts (newest first) BEFORE auto so a newer
+      // manual offer/in-flight is never shadowed by an older auto offer, and never pollute events.jsonl.
+      const respondHydrated = (offerResult) => {
+        if (offerResult.kind !== RESULT_OFFER) {
+          return { status: 200, body: predictResponse(request, offerResult) }
+        }
+        if (!sessionState.registerOffer(offerResult, sessionId, turn, initialState, request.anchor, revision)) {
+          return { status: 200, body: predictResponse(request, { kind: RESULT_UNAVAILABLE, reason: 'session-state-capacity' }) }
+        }
+        diagnostics.count('cacheHits')
+        return { status: 200, body: predictResponse(request, offerResult) }
+      }
+      const maxProbe = Math.min(9, Math.max(2, (Number(effective.config.manualLimit) || 3) - 1))
+      let activeProd = undefined
+      for (let attempt = maxProbe; attempt >= 0; attempt -= 1) {
+        const manualProbe = { ...request, trigger: 'manual', attempt }
+        const manualKey = cacheKeyFor(manualProbe)
+        const manualCached = cachedOffer(manualKey)
+        if (manualCached !== undefined) return respondHydrated(manualCached)
+        const manualActive = registry.findProduction(manualKey)
+        if (manualActive !== undefined) {
+          activeProd = manualActive
+          break
+        }
+      }
+      const autoAllowed = sessionStaleReason(false) === '' && !(resumedAt > 0 && (verification.completedAt ?? 0) <= resumedAt)
+      if (activeProd === undefined && autoAllowed) {
+        const autoCached = cachedOffer(cacheKey)
+        if (autoCached !== undefined) return respondHydrated(autoCached)
+        activeProd = registry.findProduction(cacheKey)
+      }
+      if (activeProd === undefined) {
+        return { status: 200, body: predictResponse(request, { kind: RESULT_ABSTAIN, reason: 'cache-miss' }) }
+      }
+      const joined = await registry.attach(activeProd, request.requestId, signal)
+      if (isReleased()) return { status: 200, body: predictResponse(request, { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }) }
+      const afterJoin = staleReason(activeProd.owner?.trigger === 'manual')
+      if (afterJoin) return { status: 200, body: predictResponse(request, { kind: RESULT_STALE, reason: afterJoin }) }
+      return respondHydrated(joined)
+    }
     const remembered = requestMemory.get(request.requestId)?.response
     if (remembered?.configRevision === revision) {
       const oldAnchor = remembered.anchor
@@ -1062,31 +1150,13 @@ export function createPredictorService(options) {
       return respond(cached, { cached: true })
     }
     let production = registry.findProduction(cacheKey)
-    if (cacheOnly) {
-      // Zero-cost cache/in-flight hydration for session switch-back or secondary windows:
-      // also check active or cached auto/manual offers for this exact turn before returning miss.
-      if (production === undefined && request.trigger === 'auto') {
-        const maxProbe = Math.min(9, Math.max(2, (Number(effective.config.manualLimit) || 3) - 1))
-        for (let attempt = maxProbe; attempt >= 0; attempt -= 1) {
-          const manualProbe = { ...request, trigger: 'manual', attempt }
-          const manualCached = cachedOffer(cacheKeyFor(manualProbe))
-          if (manualCached !== undefined) {
-            diagnostics.count('cacheHits')
-            diagnostics.record('offer', { trigger: request.trigger, source: 'cache' })
-            return respond(manualCached, { cached: true })
-          }
-          const manualActive = registry.findProduction(cacheKeyFor(manualProbe))
-          if (manualActive !== undefined) {
-            production = manualActive
-            break
-          }
-        }
-      }
-      if (production === undefined) {
-        return { status: 200, body: predictResponse(request, { kind: RESULT_ABSTAIN, reason: 'cache-miss' }) }
-      }
-    }
     if (production === undefined) {
+      // Always cancel any stale-turn production on the same session (even if keepAliveOnLastWaiter=true)
+      // so a slow superseded turn can never block a new turn with 'busy'.
+      const hadStaleTurn = registry.activeCount((owner) => owner?.sessionId === sessionId && owner?.turnKey !== turnKey) > 0
+      if (hadStaleTurn) {
+        registry.cancelWhere((owner) => owner?.sessionId === sessionId && owner?.turnKey !== turnKey)
+      }
       // Wait briefly ONLY if a just-aborted task on the same turn is unwinding its credit refund
       // (avoid yielding a microtask in the common case so concurrent waiters attach cleanly).
       if (registry.hasUnwindingForTurn(turnKey)) {
@@ -1100,12 +1170,15 @@ export function createPredictorService(options) {
         }
         production = registry.findProduction(cacheKey)
       }
-      // If a manual click arrives on the same session while an undispatched auto task is still preparing,
-      // cancel the undispatched auto task so the user's explicit click runs immediately.
+      // If a manual click arrives on the same session while an auto task is either undispatched
+      // OR running waiterless in background keep-alive, preempt it so the user's explicit click runs immediately.
       if (production === undefined && request.trigger === 'manual') {
-        const hadAuto = registry.activeCount((owner, prod) => owner?.sessionId === sessionId && owner?.trigger === 'auto' && prod.keepAliveOnLastWaiter !== true) > 0
-        if (hadAuto) {
-          registry.cancelWhere((owner, prod) => owner?.sessionId === sessionId && owner?.trigger === 'auto' && prod.keepAliveOnLastWaiter !== true)
+        const preemptableAuto = (owner, prod) =>
+          owner?.sessionId === sessionId &&
+          owner?.trigger === 'auto' &&
+          (prod.keepAliveOnLastWaiter !== true || prod.waiters.size === 0)
+        if (registry.activeCount(preemptableAuto) > 0) {
+          registry.cancelWhere(preemptableAuto)
           if (registry.hasUnwindingForTurn(turnKey)) await registry.awaitUnwindingForTurn(turnKey)
           if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
           production = registry.findProduction(cacheKey)
@@ -1130,6 +1203,11 @@ export function createPredictorService(options) {
         const after = staleReason()
         return respond(after ? { kind: RESULT_STALE, reason: after } : fallback ?? refused)
       }
+      // If an active manual click hits global capacity, evict the oldest waiterless background keep-alive first
+      // so background finishers can never starve an interactive user request.
+      if (request.trigger === 'manual' && registry.activeCount() >= MAX_GLOBAL_PRODUCTIONS) {
+        registry.evictOldestKeepAlive()
+      }
       // Concurrency: max 1 active task per session, max 3 globally, and auto capped at 2 so manual always has a reserved slot.
       const sessionBusy = registry.activeCount((owner) => owner?.sessionId === sessionId) >= 1
       const globalBusy = registry.activeCount() >= MAX_GLOBAL_PRODUCTIONS
@@ -1147,61 +1225,74 @@ export function createPredictorService(options) {
       })
       production = registry.startProduction(cacheKey, async (productionSignal, currentProd) => {
         const spend = { called: false }
-        let outcome
         try {
-          outcome = await runProduction(
-            request,
-            productionSignal,
-            verification,
-            staleReason,
-            (value) => { currentProd.meta = value },
-            spend,
-            currentProd,
-          )
-        } finally {
-          currentProd.keepAliveOnLastWaiter = false
-          // 没有调用模型就结束的任务不占用本回合的预测机会：上下文读取失败、路由
-          // 不可用、账本没写成、每日额度已满、回合在调用前过期或被取消、调用在流开始
-          // 前失败，以及意外抛错，都把内存里的次数退回。账本里的回合次数只在预留成功
-          // 时增加，调用没有发出时由 settle(notDispatched) 减回，两层保持一致。
-          if (!spend.called) registry.refundCredit(turnKey, request.trigger)
-        }
-        const reason = staleReason()
-        if (reason) return { kind: RESULT_STALE, reason }
-        if (productionSignal.aborted) return { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }
-        let result = materialize(outcome)
-        const filterContext = outcome?.filterContext ?? (isFixedTestMode(effective.config) ? { evidenceStatus: 'readable' } : { evidenceStatus: 'missing' })
-        if (result.kind === RESULT_OFFER) {
-          // The user's own phrases go behind the model's candidates (filtered by N02/N19).
-          const local = await localPhrases(request, [result.text, ...(result.alternatives ?? [])], filterContext)
-          const after = staleReason()
-          if (after) return { kind: RESULT_STALE, reason: after }
-          if (productionSignal.aborted) return { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }
-          if (local.length > 0) result = { ...result, local }
-          // Register offer in sessionState BEFORE writing offeredTexts / resultCache so concurrent
-          // waiters or subsequent cache hits never see an unregistered suggestionId as invalid.
-          if (!sessionState.registerOffer(result, sessionId, turn, initialState, request.anchor, revision)) {
-            return { kind: RESULT_UNAVAILABLE, reason: 'session-state-capacity' }
+          let outcome
+          try {
+            outcome = await runProduction(
+              request,
+              productionSignal,
+              verification,
+              staleReason,
+              (value) => { currentProd.meta = value },
+              spend,
+              currentProd,
+            )
+          } finally {
+            // 没有调用模型就结束的任务不占用本回合的预测机会：上下文读取失败、路由
+            // 不可用、账本没写成、每日额度已满、回合在调用前过期或被取消、调用在流开始
+            // 前失败，以及意外抛错，都把内存里的次数退回。账本里的回合次数只在预留成功
+            // 时增加，调用没有发出时由 settle(notDispatched) 减回，两层保持一致。
+            if (!spend.called) registry.refundCredit(turnKey, request.trigger)
           }
-          // Only model candidates are remembered for "another one", WITH original suggestionId & expiresAt (N04/N18/R44).
-          const existingEntries = (offeredTexts.get(turnKey) ?? []).filter((e) => e && e.expiresAt > now())
-          const existingTexts = new Set(existingEntries.map((e) => e.text))
-          const added = [result.text, ...(result.alternatives ?? [])]
-            .filter((text) => !existingTexts.has(text))
-            .map((text) => ({ text, suggestionId: result.suggestionId, expiresAt: result.expiresAt }))
-          if (added.length > 0) offeredTexts.set(turnKey, [...existingEntries, ...added].slice(-9))
-        } else {
-          const fallback = await localFallback(request, result, staleReason, filterContext)
+          const reason = staleReason()
+          if (reason) return { kind: RESULT_STALE, reason }
           if (productionSignal.aborted) return { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }
-          if (fallback !== null) {
-            if (!sessionState.registerOffer(fallback, sessionId, turn, initialState, request.anchor, revision)) {
+          let result = materialize(outcome)
+          const filterContext = outcome?.filterContext ?? (isFixedTestMode(effective.config) ? { evidenceStatus: 'readable' } : { evidenceStatus: 'missing' })
+          if (result.kind === RESULT_OFFER) {
+            // The user's own phrases go behind the model's candidates (filtered by N02/N19, reusing in-memory fullMessages).
+            const local = await localPhrases(request, [result.text, ...(result.alternatives ?? [])], filterContext, outcome?.fullMessages)
+            const after = staleReason()
+            if (after) return { kind: RESULT_STALE, reason: after }
+            if (productionSignal.aborted) return { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }
+            if (local.length > 0) result = { ...result, local }
+            // Register offer in sessionState & suggestionDispatches BEFORE writing offeredTexts / resultCache
+            // so concurrent waiters, cacheOnly hydrations, and B05 markShown always see the authoritative owner.
+            if (!sessionState.registerOffer(result, sessionId, turn, initialState, request.anchor, revision)) {
               return { kind: RESULT_UNAVAILABLE, reason: 'session-state-capacity' }
             }
-            result = fallback
+            if (typeof result.suggestionId === 'string' && result.suggestionId !== '' && result.fallback !== true) {
+              suggestionDispatches.set(result.suggestionId, dispatchKey)
+            }
+            // Only model candidates are remembered for "another one", WITH original suggestionId & expiresAt (N04/N18/R44).
+            const existingEntries = (offeredTexts.get(turnKey) ?? []).filter((e) => e && e.expiresAt > now())
+            const existingTexts = new Set(existingEntries.map((e) => e.text))
+            const added = [result.text, ...(result.alternatives ?? [])]
+              .filter((text) => !existingTexts.has(text))
+              .map((text) => ({ text, suggestionId: result.suggestionId, expiresAt: result.expiresAt }))
+            if (added.length > 0) offeredTexts.set(turnKey, [...existingEntries, ...added].slice(-9))
+          } else {
+            const fallback = await localFallback(request, result, staleReason, filterContext, outcome?.fullMessages)
+            if (productionSignal.aborted) return { kind: RESULT_UNAVAILABLE, reason: 'cancelled' }
+            if (fallback !== null) {
+              if (!sessionState.registerOffer(fallback, sessionId, turn, initialState, request.anchor, revision)) {
+                return { kind: RESULT_UNAVAILABLE, reason: 'session-state-capacity' }
+              }
+              result = fallback
+            }
           }
+          if (result.kind === RESULT_OFFER) {
+            cacheOffer(cacheKey, result)
+            // If all foreground waiters already left (keep-alive background finisher), record the finished
+            // offer in results-log once so shown/match correlation works when cacheOnly later hydrates it.
+            if (currentProd.waiters.size === 0) {
+              recordResult(result, request, dispatchKey, requestStartedAt, currentProd.meta, { cached: false })
+            }
+          }
+          return result
+        } finally {
+          currentProd.keepAliveOnLastWaiter = false
         }
-        if (result.kind === RESULT_OFFER) cacheOffer(cacheKey, result)
-        return result
       }, { sessionId, turn, turnKey, trigger: request.trigger })
     }
     const result = await registry.attach(production, request.requestId, signal)
@@ -1305,7 +1396,7 @@ export function createPredictorService(options) {
     const finished = sessionState.finishOffer(suggestionId, body.sessionId, 'dismissed')
     if (finished === null) return operationResult(OPERATION_DISMISS, { dismissed: false })
     dismissedIds.add(suggestionId)
-    if (results !== null) void results.recordOutcome(suggestionId, 'dismissed').catch(() => {})
+    if (results !== null) void Promise.resolve(results.recordOutcome(suggestionId, 'dismissed')).catch(() => {})
     diagnostics.count('dismisses')
     return operationResult(OPERATION_DISMISS, { dismissed: true, sessionState: finished.state, turn: finished.turn })
   }
@@ -1448,6 +1539,9 @@ export function createPredictorService(options) {
     if (body.schemaVersion !== SCHEMA_VERSION) {
       return operationError(operation, 'bad-request', 'schemaVersion must be 1', 400)
     }
+    if (body.sessionId !== undefined && (typeof body.sessionId !== 'string' || (body.sessionId !== '' && !isSessionId(body.sessionId)))) {
+      return operationError(operation, 'bad-request', 'sessionId must be a valid session id', 400)
+    }
     const rawDraft = {}
     for (const key of ['modelMode', 'provider', 'model', 'reasoningEffort']) {
       if (body[key] !== undefined) rawDraft[key] = body[key]
@@ -1460,8 +1554,17 @@ export function createPredictorService(options) {
       }
       candidateConfig = normalizeConfig({ ...effective.config, ...sanitized.patch }).config
     }
-    const sessionId = typeof body.sessionId === 'string' && isSessionId(body.sessionId) ? body.sessionId : ''
-    if (isFixedTestMode(candidateConfig)) {
+    const sessionId = typeof body.sessionId === 'string' && body.sessionId !== '' ? body.sessionId : ''
+    const explicitFixedTest = candidateConfig.modelMode === 'fixed' && candidateConfig.provider === FIXED_TEST_PROVIDER
+    if (explicitFixedTest) {
+      const fake = typeof candidateConfig.fakeSuggestion === 'string' ? candidateConfig.fakeSuggestion.trim() : ''
+      if (fake === '') {
+        return operationResult(operation, { valid: false, source: 'fixed-test', reason: 'no-test-suggestion-configured' })
+      }
+      const checked = validateSuggestionText(fake, { maxGraphemes: candidateConfig.maxSuggestionGraphemes })
+      if (!checked.ok) {
+        return operationResult(operation, { valid: false, source: 'fixed-test', reason: `fixed-suggestion-${checked.reason}` })
+      }
       return operationResult(operation, {
         valid: true,
         source: 'fixed-test',
@@ -1477,7 +1580,8 @@ export function createPredictorService(options) {
       return operationResult(operation, { valid: false, reason: 'llm-service-unavailable' })
     }
     let sessionSelection
-    if (sessionId !== '') {
+    const sessionAllowed = adapter.sessionManageable ?? adapter.sessionKnown
+    if (sessionId !== '' && (typeof sessionAllowed !== 'function' || sessionAllowed(sessionId) === true)) {
       try {
         const session = getSession(sessionId)
         const sel = session?.requestContext?.()
@@ -1510,14 +1614,23 @@ export function createPredictorService(options) {
     }
     const timeoutSignal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(8000) : undefined
     const testSignal = signal == null ? timeoutSignal : timeoutSignal == null ? signal : AbortSignal.any([signal, timeoutSignal])
+    let timeoutHandle
     try {
-      const prep = await modelProvider.prepareOnly({
-        route,
-        config: candidateConfig,
-        sessionSelection,
-        allowFallback: true,
-        signal: testSignal,
-      })
+      const prep = await Promise.race([
+        modelProvider.prepareOnly({
+          route,
+          config: candidateConfig,
+          sessionSelection,
+          allowFallback: true,
+          signal: testSignal,
+        }),
+        new Promise((resolve) => {
+          timeoutHandle = setTimeout(() => resolve({ ok: false, reason: 'timeout' }), 8000)
+        }),
+      ])
+      if (timeoutSignal?.aborted && !signal?.aborted) {
+        return operationResult(operation, { valid: false, reason: 'timeout', provider: route.provider, model: route.model })
+      }
       if (!prep?.ok) {
         return operationResult(operation, {
           valid: false,
@@ -1529,27 +1642,34 @@ export function createPredictorService(options) {
       const info = prep.modelInfo && typeof prep.modelInfo === 'object' ? prep.modelInfo : null
       const cwRaw = Number(info?.contextWindow ?? info?.context_window)
       const contextWindow = Number.isFinite(cwRaw) && cwRaw > 0 ? cwRaw : null
-      const rawEfforts = Array.isArray(info?.reasoningEfforts)
-        ? info.reasoningEfforts
-        : Array.isArray(info?.supportedReasoningEfforts)
-          ? info.supportedReasoningEfforts
-          : []
+      const rawEfforts = Array.isArray(info?.reasoning?.efforts)
+        ? info.reasoning.efforts
+        : Array.isArray(info?.reasoningEfforts)
+          ? info.reasoningEfforts
+          : Array.isArray(info?.supportedReasoningEfforts)
+            ? info.supportedReasoningEfforts
+            : []
       const supportedEfforts = rawEfforts
         .map((item) => (typeof item === 'string' ? item : typeof item?.id === 'string' ? item.id : ''))
         .filter((item) => item !== '')
         .slice(0, 12)
+      const resolvedEffort = typeof prep.config?.reasoningEffort === 'string' && prep.config.reasoningEffort !== ''
+        ? prep.config.reasoningEffort
+        : typeof prep.effort === 'string' ? prep.effort : ''
       return operationResult(operation, {
         valid: true,
         source: prep.route?.source ?? route.source ?? candidateConfig.modelMode,
         provider: prep.route?.provider ?? route.provider,
         model: prep.route?.model ?? route.model,
-        effort: typeof prep.effort === 'string' ? prep.effort : '',
+        effort: resolvedEffort,
         contextWindow,
         supportedEfforts,
         reason: '',
       })
     } catch {
-      return operationResult(operation, { valid: false, reason: 'route-unavailable' })
+      return operationResult(operation, { valid: false, reason: timeoutSignal?.aborted && !signal?.aborted ? 'timeout' : 'route-unavailable' })
+    } finally {
+      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle)
     }
   }
 
@@ -1621,8 +1741,8 @@ export function createPredictorService(options) {
       mainPrefixStatus: {
         enabled: effective.config.reuseMainPrefix === true,
         redactOff: effective.config.redactSecrets !== true,
-        hostSupported: Boolean(hostCaps?.supported),
-        sessionLogExcluded: logExcluded,
+        hostSupported: Boolean(hostCaps?.mainPrefixSupported ?? hostCaps?.supported),
+        sessionLogExcluded: hostCaps?.sessionLogService !== true || logExcluded,
       },
       budget: ledger !== null && typeof ledger.snapshot === 'function' ? ledger.snapshot() : null,
       diagnostics: diagnostics.snapshot(),
@@ -1633,6 +1753,12 @@ export function createPredictorService(options) {
     }
   }
 
+  /** Cancel any live/keep-alive productions for a session whose transcript just advanced (e.g. user/message, turn/start). */
+  function invalidateSession(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    registry.cancelWhere((owner) => owner?.sessionId === sessionId)
+  }
+
   function dispose() {
     disposed = true
     unsubscribeSessionState()
@@ -1640,7 +1766,7 @@ export function createPredictorService(options) {
     diagnostics.record('service-dispose')
   }
 
-  return { handle, statusValue, dispose, get revision() { return revision } }
+  return { handle, statusValue, invalidateSession, dispose, get revision() { return revision } }
 }
 
 /**

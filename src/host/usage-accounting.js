@@ -165,6 +165,9 @@ const ALLOWED_REASON_EXACT = new Set([
   'internal-error',
   'abstained',
   'unavailable',
+  'timeout',
+  'route-unavailable',
+  'no-route',
   'tool-call-in-prediction',
   'prefix-ineligible',
   'route-disallowed',
@@ -198,6 +201,7 @@ export function sanitizeReasonCode(raw) {
   const trimmed = raw.trim()
   if (trimmed === '') return ''
   if (ALLOWED_REASON_EXACT.has(trimmed)) return trimmed
+  if (trimmed.includes('unsupported-reasoning-effort')) return 'unsupported-reasoning-effort'
   for (const prefix of COLLAPSE_PREFIXES) {
     if (trimmed === prefix || trimmed.startsWith(`${prefix}:`)) return prefix
   }

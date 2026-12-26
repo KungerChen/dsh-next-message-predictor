@@ -124,7 +124,10 @@ export function createHostAdapter(ctx) {
         return next
       })
     } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      const code = error !== null && typeof error === 'object' && typeof error.code === 'string' && /^[A-Z0-9_-]{2,32}$/i.test(error.code)
+        ? error.code
+        : 'config-write-failed'
+      return { ok: false, error: code }
     }
     return { ok: true, config: next ?? {}, restarted: true }
   }

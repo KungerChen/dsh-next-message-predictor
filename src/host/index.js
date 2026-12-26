@@ -198,6 +198,18 @@ export function apply(ctx, rawConfig) {
     },
   })
 
+  // Immediately cancel stale/keep-alive productions when a session advances (user message, new turn, revert/compact).
+  ctx.on('session/event', (session, event) => {
+    try {
+      const type = event !== null && typeof event === 'object' ? event.type : ''
+      if (type !== 'user/message' && type !== 'turn/start' && type !== 'session/revert' && type !== 'session/compact' && type !== 'context/compact') return
+      const sessionId = typeof session?.id === 'string' ? session.id : typeof session?.sessionId === 'string' ? session.sessionId : ''
+      if (sessionId !== '') service.invalidateSession(sessionId)
+    } catch {
+      /* ignore */
+    }
+  })
+
   const route = adapter.registerRoute((body, request) => service.handle(body, request.signal), {
     bodyLimitBytes: normalized.config.requestBodyLimitBytes,
     // A whole pinned-phrase list must always be savable, even at the smallest body limit.

@@ -101,7 +101,6 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
   const pauses = new Map()
   const terminals = new Map()
   const projectedOffers = new Map()
-  const evictedOfferIds = new Set()
   const offerLimit = Number.isInteger(maxActiveOffers) && maxActiveOffers > 0 ? maxActiveOffers : MAX_ACTIVE_OFFER_GROUPS
   // A granted turn is never reopened by an expiring offer, a disconnect, or a plugin reload.
   const sendClaims = new Set()
@@ -181,18 +180,19 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
       if (oldestId === undefined) break
       const evicted = projectedOffers.get(oldestId)
       projectedOffers.delete(oldestId)
-      evictedOfferIds.add(oldestId)
-      if (evictedOfferIds.size > 4096) evictedOfferIds.delete(evictedOfferIds.values().next().value)
       if (evicted !== undefined) {
         const evictedKey = terminalKey(evicted.sessionId, evicted.turn)
         const evictedTerm = terminals.get(evictedKey)
-        // Only bump turnRevision if no other live sibling offer remains on the same (sessionId, turn),
-        // so evicting an older auto offer never breaks a newer manual offer on the same turn.
-        let hasLiveSibling = false
-        for (const other of projectedOffers.values()) {
-          if (other.sessionId === evicted.sessionId && other.turn === evicted.turn && other.expiresAt > timestamp) {
-            hasLiveSibling = true
-            break
+        // Treat the incoming offer on the same (sessionId, turn) as a live sibling so replacing
+        // an older offer on the current turn never bumps turnRevision or cancels our own registration.
+        const sameAsIncoming = evicted.sessionId === sessionId && evicted.turn === turn
+        let hasLiveSibling = sameAsIncoming
+        if (!hasLiveSibling) {
+          for (const other of projectedOffers.values()) {
+            if (other.sessionId === evicted.sessionId && other.turn === evicted.turn && other.expiresAt > timestamp) {
+              hasLiveSibling = true
+              break
+            }
           }
         }
         if (!hasLiveSibling && evictedTerm?.event !== 'accepted') {

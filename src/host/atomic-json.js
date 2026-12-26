@@ -65,6 +65,6 @@ export async function writeJsonAtomic(file, value) {
     created = false
   } finally {
     if (handle !== undefined) await handle.close().catch(() => {})
-    if (created) await unlink(temp).catch(() => {})
+    if (created) await unlinkWithRetry(temp).catch(() => {})
   }
 }
