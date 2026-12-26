@@ -53,7 +53,7 @@ export function isPlainRecord(value) {
 }
 
 export function isId(value) {
-  return typeof value === 'string' && value.length > 0 && value.length <= MAX_ID_LENGTH
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_ID_LENGTH && !/[\u0000-\u001f\u007f]/u.test(value)
 }
 
 export function isSessionId(value) {
@@ -112,12 +112,12 @@ export function validatePredictRequest(raw) {
   if (raw.schemaVersion !== 1) return { ok: false, error: 'schemaVersion must be 1' }
   if (raw.operation !== OPERATION_PREDICT) return { ok: false, error: 'operation must be "predict"' }
   if (!isId(raw.requestId)) return { ok: false, error: 'requestId is required' }
-  if (typeof raw.viewId !== 'string' || raw.viewId.length > MAX_ID_LENGTH) return { ok: false, error: 'viewId is required' }
+  if (!isId(raw.viewId)) return { ok: false, error: 'viewId is required' }
   const anchorError = validateTurnAnchor(raw.anchor)
   if (anchorError !== '') return { ok: false, error: anchorError }
   if (raw.expectedConfigRevision !== undefined) {
-    if (typeof raw.expectedConfigRevision !== 'number' || !Number.isFinite(raw.expectedConfigRevision)) {
-      return { ok: false, error: 'expectedConfigRevision must be a number' }
+    if (!isSessionRevision(raw.expectedConfigRevision)) {
+      return { ok: false, error: 'expectedConfigRevision must be a non-negative integer' }
     }
   }
   if (raw.sessionVersion !== undefined && !validSessionVersion(raw.sessionVersion)) {
@@ -181,6 +181,9 @@ export function validateResponseForClient(raw, expected) {
   if (raw.anchor.completedEventSeq !== expected.anchor.completedEventSeq) return { ok: false, error: 'completion mismatch' }
   if (raw.anchor.contextRevision !== expected.anchor.contextRevision) return { ok: false, error: 'context mismatch' }
   if (!Number.isFinite(raw.configRevision)) return { ok: false, error: 'configRevision missing' }
+  if (raw.sessionVersion !== undefined && !validSessionVersion(raw.sessionVersion)) {
+    return { ok: false, error: 'sessionVersion invalid' }
+  }
   const result = raw.result
   switch (result.kind) {
     case RESULT_OFFER:
@@ -219,7 +222,7 @@ export function validateResponseForClient(raw, expected) {
       return { ok: true, result }
     case RESULT_UNAVAILABLE:
       if (typeof result.reason !== 'string') return { ok: false, error: 'reason missing' }
-      if (result.retryAfterMs !== undefined && (typeof result.retryAfterMs !== 'number' || result.retryAfterMs < 0)) {
+      if (result.retryAfterMs !== undefined && (typeof result.retryAfterMs !== 'number' || !Number.isFinite(result.retryAfterMs) || result.retryAfterMs < 0)) {
         return { ok: false, error: 'retryAfterMs invalid' }
       }
       return { ok: true, result }

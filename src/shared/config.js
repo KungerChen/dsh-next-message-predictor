@@ -174,6 +174,7 @@ export const SETTING_LIMITS = {
   candidateCount: { min: 2, max: 5, step: 1 },
   habitMinCount: { min: 2, max: 5, step: 1 },
   contextMessages: { min: 2, max: 40, step: 1, warnAbove: 20 },
+  maxContextCodePoints: { min: 200, max: 60000, step: 500, warnAbove: 12000 },
   targetInputTokens: { min: 1000, max: 16000, step: 100, warnAbove: 4000 },
   maxSuggestionGraphemes: { min: 20, max: 400, step: 10 },
   maxOutputTokens: { min: 32, max: 2048, step: 16, warnAbove: 512 },
@@ -326,6 +327,7 @@ export function pinnedPhraseProblem(text, others) {
   const validated = validateSuggestionText(text, { maxGraphemes: PINNED_PHRASE_MAX_GRAPHEMES })
   if (!validated.ok) return validated.reason === 'too-long' ? 'too-long' : 'invalid'
   const key = normalizePhraseKey(text)
+  if (key === '') return 'invalid'
   if (Array.isArray(others) && others.some((other) => typeof other === 'string' && normalizePhraseKey(other) === key)) return 'duplicate'
   return ''
 }

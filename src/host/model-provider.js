@@ -118,7 +118,14 @@ export function createModelProvider(deps) {
       onEvent({ kind: 'llm-prepare-failed', reason: message.slice(0, 200) })
       const routeUnavailable = allowFallback && route.source === 'fixed' && isRouteUnavailableError(message)
       if (routeUnavailable) {
-        const fallback = deps.getDefaultModel?.()
+        // Prefer the active session's model before falling back to the global default model.
+        const sessionSel = call.sessionSelection
+        const fallback = (
+          sessionSel !== undefined && sessionSel !== null &&
+          typeof sessionSel.provider === 'string' && sessionSel.provider !== '' &&
+          typeof sessionSel.model === 'string' && sessionSel.model !== '' &&
+          (sessionSel.provider !== route.provider || sessionSel.model !== route.model)
+        ) ? sessionSel : deps.getDefaultModel?.()
         if (
           fallback !== undefined && fallback !== null &&
           typeof fallback.provider === 'string' && fallback.provider !== '' &&
@@ -151,10 +158,14 @@ export function createModelProvider(deps) {
       return { ok: false, reason: 'prepare-failed:no stream' }
     }
     const preparedConfig = prepared.config !== null && typeof prepared.config === 'object' ? prepared.config : {}
+    const endpoint = typeof preparedConfig.endpoint === 'string' && preparedConfig.endpoint !== ''
+      ? preparedConfig.endpoint
+      : typeof prepared.endpoint === 'string' && prepared.endpoint !== '' ? prepared.endpoint : undefined
+    const resolvedRoute = endpoint !== undefined ? { ...route, endpoint } : route
     return {
       ok: true,
       prepared,
-      route,
+      route: resolvedRoute,
       plannedRoute: { provider: call.route.provider, model: call.route.model, source: call.route.source },
       config: preparedConfig,
       modelInfo: resolvedModelInfo ?? prepared.model ?? null,
@@ -205,6 +216,11 @@ export function createModelProvider(deps) {
     let finishKind = 'missing'
     let failure
     let sawToolCall = false
+    let toolCallChunks = 0
+    const streamAbort = new AbortController()
+    const streamSignal = signal !== undefined && signal !== null
+      ? AbortSignal.any([signal, streamAbort.signal])
+      : streamAbort.signal
     const streamPayload = {
       ...preparedConfig,
       ...(call.system !== undefined ? { system: call.system } : {}),
@@ -214,13 +230,19 @@ export function createModelProvider(deps) {
       ...(Array.isArray(call.tools) ? { tools: call.tools } : {}),
       ...(typeof call.sessionId === 'string' && call.sessionId !== '' ? { sessionId: call.sessionId } : {}),
       ...(typeof call.purpose === 'string' && call.purpose !== '' ? { purpose: call.purpose } : {}),
-      signal,
+      signal: streamSignal,
     }
     try {
       for await (const chunk of prepared.stream(streamPayload)) {
         if (chunk === null || typeof chunk !== 'object') continue
         if (chunk.type === 'tool-call' || chunk.type === 'tool-call-delta' || (chunk.type === 'block-start' && chunk.blockType === 'tool-call')) {
           sawToolCall = true
+          toolCallChunks += 1
+          // Abort long streaming tool calls early while allowing trailing usage/finish on compact tool-call chunks.
+          if (toolCallChunks >= 4) {
+            streamAbort.abort()
+            break
+          }
         } else if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
         else if (chunk.type === 'usage' && chunk.usage) {
           const hasPositive = ['inputTokens', 'outputTokens', 'reasoningTokens', 'cacheReadTokens', 'cacheWriteTokens']
@@ -239,6 +261,24 @@ export function createModelProvider(deps) {
         }
       }
     } catch (error) {
+      if (sawToolCall) {
+        const elapsedMs = Date.now() - started
+        const normalizedUsage = usage !== undefined ? normalizeAdapterUsage(usage, { mode: call.usageMode }) : undefined
+        return {
+          kind: 'abstain',
+          reason: 'tool-call-in-prediction',
+          dispatched: true,
+          callId,
+          route: actualRoute,
+          plannedRoute,
+          effort,
+          usage,
+          normalizedUsage,
+          finishKind: 'aborted',
+          observedOutputTokens: estimateTokens(text),
+          elapsedMs,
+        }
+      }
       const message = error instanceof Error ? error.message : String(error)
       onEvent({ kind: 'llm-threw', callId, reason: message.slice(0, 200) })
       // 流中途断开：已经收到的用量（常见的是先报告的输入 token）和已收到的文字交给

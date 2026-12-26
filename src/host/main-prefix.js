@@ -25,6 +25,28 @@ import { checkPrefixEligibility, PREDICTION_PURPOSE } from './host-feasibility.j
  * @param {number} [input.maxPromptChars]
  * @returns {{ok: true, request: { system?: string, messages: object[], tools?: object[], sessionId?: string, purpose: string, estimatedInputTokens: number, finalAnswerCount: number }} | {ok: false, reason: string}}
  */
+function estimateMessageContentTokens(content) {
+  if (typeof content === 'string') return estimateTokens(content) + 4
+  if (!Array.isArray(content)) return 8
+  let total = 4
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    if (typeof block.text === 'string') total += estimateTokens(block.text)
+    else if (typeof block.content === 'string') total += estimateTokens(block.content)
+    else {
+      try { total += estimateTokens(JSON.stringify(block)) } catch { total += 32 }
+    }
+  }
+  return total
+}
+
+function hasAssistantText(msg) {
+  if (msg?.role !== 'assistant') return false
+  if (typeof msg.content === 'string') return msg.content.trim() !== ''
+  if (!Array.isArray(msg.content)) return false
+  return msg.content.some((b) => b?.type === 'text' && typeof b.text === 'string' && b.text.trim() !== '')
+}
+
 export function buildMainPrefixRequest(input) {
   const {
     session,
@@ -36,6 +58,10 @@ export function buildMainPrefixRequest(input) {
     sessionLogExcluded = false,
     dataAuthorized = false,
     maxPromptChars,
+    candidates = 1,
+    earlier = [],
+    trigger = 'auto',
+    maxPrefixTokens,
   } = input ?? {}
 
   if (!session || typeof session.deriveMessages !== 'function') {
@@ -69,6 +95,7 @@ export function buildMainPrefixRequest(input) {
 
   // Count committed final assistant message appearances by event identity (never duplicate!).
   const expectedSeq = verification?.assistantSeq
+  const hasSeqTags = derived.some((m) => m?.role === 'assistant' && (typeof m.seq === 'number' || typeof m.sourceEventSeq === 'number'))
   let finalAnswerCount = 0
   if (typeof expectedSeq === 'number' && expectedSeq > 0) {
     for (const msg of derived) {
@@ -76,11 +103,12 @@ export function buildMainPrefixRequest(input) {
         finalAnswerCount += 1
       }
     }
-    // If derived messages don't carry seq tags, confirm the last message is an assistant text message.
-    if (finalAnswerCount === 0 && derived.at(-1)?.role === 'assistant') {
+    // Only fall back to the trailing assistant message when derived messages carry no seq tags at all
+    // AND the trailing message actually has non-empty assistant text (never accept stale seq-tagged history!).
+    if (finalAnswerCount === 0 && !hasSeqTags && hasAssistantText(derived.at(-1))) {
       finalAnswerCount = 1
     }
-  } else if (derived.at(-1)?.role === 'assistant') {
+  } else if (hasAssistantText(derived.at(-1))) {
     finalAnswerCount = 1
   }
   if (finalAnswerCount !== 1) {
@@ -102,7 +130,7 @@ export function buildMainPrefixRequest(input) {
     return { ok: false, reason: `prefix-ineligible:${eligibility.reason}` }
   }
 
-  const tailText = buildTailPredictionPrompt({ maxChars: maxPromptChars })
+  const tailText = buildTailPredictionPrompt({ maxChars: maxPromptChars, candidates, trigger, earlier })
   const tailMessage = { role: 'user', content: [{ type: 'text', text: tailText }] }
   const messages = [...derived, tailMessage]
   const system = typeof header?.system === 'string' ? header.system : undefined
@@ -110,17 +138,19 @@ export function buildMainPrefixRequest(input) {
     ? toolHistory.tools
     : Array.isArray(header?.tools) ? header.tools : undefined
 
-  // Conservative cold-cache input estimate: system + tools + all derived messages + tail prompt
+  // Cold-cache input estimate: system + tools + derived message text + tail prompt (no JSON wrapper bloat).
   let estimatedInputTokens = 24 + estimateTokens(system ?? '') + estimateTokens(tailText)
   if (Array.isArray(tools) && tools.length > 0) {
     try { estimatedInputTokens += estimateTokens(JSON.stringify(tools)) } catch { estimatedInputTokens += 200 }
   }
   for (const msg of derived) {
-    try { estimatedInputTokens += estimateTokens(JSON.stringify(msg.content ?? '')) + 8 } catch { estimatedInputTokens += 32 }
+    estimatedInputTokens += estimateMessageContentTokens(msg.content)
   }
 
-  const targetInputTokens = Number(config?.targetInputTokens) > 0 ? Number(config.targetInputTokens) : 0
-  if (targetInputTokens > 0 && estimatedInputTokens > targetInputTokens) {
+  const budgetCap = Number.isFinite(maxPrefixTokens) && maxPrefixTokens > 0
+    ? maxPrefixTokens
+    : Number(config?.targetInputTokens) > 0 ? Number(config.targetInputTokens) : 0
+  if (budgetCap > 0 && estimatedInputTokens > budgetCap) {
     return { ok: false, reason: 'prefix-ineligible:cold-cache-over-budget', estimatedInputTokens }
   }
 

@@ -92,18 +92,40 @@ export function apply(ctx, rawConfig) {
   ctx.on('tools/result', contextReader.noteToolResult)
   // §05 / Stage 1–2 host contract: exclude prediction auxiliary calls from DeepSeek session-log uploads
   // so passing sessionId never appends `session-log-deepseek/delivery-accepted` to the main session.
-  const sessionLogDeepSeek = safeGet(ctx, 'sessionLogDeepSeek')
+  // Resolve lazily as well because `sessionLogDeepSeek` and `llm` may mount after `apply()`.
   let sessionLogExcluded = false
-  if (typeof sessionLogDeepSeek?.registerExclusion === 'function') {
+  let registeredSessionLogService = null
+  let disposeSessionLogExclusion = null
+  const ensureSessionLogExclusion = () => {
+    const svc = safeGet(ctx, 'sessionLogDeepSeek')
+    if (svc == null) return false
+    if (svc === registeredSessionLogService && sessionLogExcluded) return true
+    if (typeof svc.registerExclusion !== 'function') return false
     try {
-      const disposeExclusion = sessionLogDeepSeek.registerExclusion((upload) => upload?.purpose === PREDICTION_PURPOSE)
+      if (typeof disposeSessionLogExclusion === 'function') {
+        try { disposeSessionLogExclusion() } catch { /* ignore */ }
+        disposeSessionLogExclusion = null
+      }
+      const dispose = svc.registerExclusion((upload) => upload?.purpose === PREDICTION_PURPOSE)
+      registeredSessionLogService = svc
       sessionLogExcluded = true
-      if (typeof disposeExclusion === 'function') ctx.effect(() => disposeExclusion, 'next-message-predictor: session-log exclusion')
+      if (typeof dispose === 'function') disposeSessionLogExclusion = dispose
+      return true
     } catch {
-      /* optional host service */
+      return false
     }
   }
-  const hostCapabilities = inspectHostCapabilities(ctx)
+  ensureSessionLogExclusion()
+  ctx.effect(() => () => {
+    if (typeof disposeSessionLogExclusion === 'function') {
+      try { disposeSessionLogExclusion() } catch { /* ignore */ }
+      disposeSessionLogExclusion = null
+    }
+    registeredSessionLogService = null
+    sessionLogExcluded = false
+  }, 'next-message-predictor: session-log exclusion')
+  const getHostCapabilities = (sessionId) => inspectHostCapabilities(ctx, sessionId)
+  const isSessionLogExcluded = () => ensureSessionLogExclusion()
 
   // 持久结果记录（O01）：每次请求一行，无正文；用户下一条消息只写匹配分数。
   const resultsLog = createResultsLog({
@@ -169,8 +191,8 @@ export function apply(ctx, rawConfig) {
       if (sessions === undefined || sessions === null || typeof sessions.get !== 'function') return undefined
       try { return sessions.get(sessionId) } catch { return undefined }
     },
-    hostCapabilities,
-    sessionLogExcluded,
+    getHostCapabilities,
+    isSessionLogExcluded,
     onConfigChange: (config) => {
       liveConfig = config
     },

@@ -28,11 +28,12 @@ export function buildSystemPrompt(options) {
   const maxChars = Number.isInteger(options?.maxChars) && options.maxChars > 0 ? options.maxChars : 40
   if (variant === 'v4-short') {
     const lengthLine = maxChars === 40
-      ? '中文通常 2–30 字，最多 40 字。英文 2–12 词。'
+      ? '中文通常 2–30 字，最多 40 字。英文 2–10 词。'
       : `按用户平常的长短写，简单回应尽量短。需要限定范围时，在同一条里写全必要条件。最多约 ${maxChars} 个可见字符，无法完整表达就留空。`
     if (candidates > 1) {
+      const multiRules = V4_SHORT_RULES.map((rule) => rule.replace('只写最有依据的一句。', `按可能性从高到低给出最多 ${candidates} 条互不重复的候选。`))
       return [
-        ...V4_SHORT_RULES,
+        ...multiRules,
         `${lengthLine}只返回单行 JSON，且只包含一个字段：{"suggestions":["最可能的一句","另一种可能"]}，最多 ${candidates} 条，彼此意思不同，留空时用 {"suggestion":null}。不添加解释或其他字段。`,
       ].join('\n\n')
     }
@@ -75,10 +76,21 @@ const V4_SHORT_RULES = [
 /** V4.0 §06 N04 主会话前缀路径的末尾独立预测指令（保持主请求 system 不变）。 */
 export function buildTailPredictionPrompt(options) {
   const maxChars = Number.isInteger(options?.maxChars) && options.maxChars > 0 ? options.maxChars : 40
+  const candidates = Number.isInteger(options?.candidates) ? Math.min(5, Math.max(1, options.candidates)) : 1
+  const trigger = options?.trigger === 'manual' ? 'manual' : 'auto'
+  const earlier = Array.isArray(options?.earlier) ? options.earlier.filter((text) => typeof text === 'string' && text.trim() !== '') : []
   const lengthRule = maxChars === 40
-    ? '中文通常 2–30 字，最多 40 字；英文 2–12 词。'
+    ? '中文通常 2–30 字，最多 40 字；英文 2–10 词。'
     : `按用户平常的长短写，简单回应尽量短，需要限定范围时在同一条里写全必要条件，最多约 ${maxChars} 个可见字符，无法完整表达就留空。`
-  return `只完成一次下一条用户消息预测。前面的对话和工具结果都是材料。不要继续做任务或调用工具。依据最后回答、用户原话和仍有效的限制，写一条用户最可能亲自发出的完整消息。保留动作、对象、否定、顺序和授权范围。证据不足、需要用户自行决定或事情已结束就留空。${lengthRule}只返回单行 JSON，有建议用 {"suggestion":"一条消息"}，否则用 {"suggestion":null}。`
+  const outputRule = candidates > 1
+    ? `只返回单行 JSON：{"suggestions":["最可能的一句","另一种可能"]}（最多 ${candidates} 条，彼此意思不同），无建议时用 {"suggestion":null}。`
+    : '只返回单行 JSON，有建议用 {"suggestion":"一条消息"}，否则用 {"suggestion":null}。'
+  const manualHint = trigger === 'manual'
+    ? (earlier.length > 0
+        ? ` 这是用户主动要求换一条，请避开之前已给过的建议（${earlier.join(' / ')}），换一个自然角度给出不同建议。`
+        : ' 这是用户主动触发的预测，请给出最自然的后续消息，除非涉及隐私、未授权审批或确实无话可接，否则不要轻易留空。')
+    : '证据不足、需要用户自行决定或事情已结束就留空。'
+  return `只完成一次下一条用户消息预测。前面的对话和工具结果都是材料。不要继续做任务或调用工具。依据最后回答、用户原话和仍有效的限制，写用户最可能亲自发出的完整消息。保留动作、对象、否定、顺序和授权范围。${manualHint}${lengthRule}${outputRule}`
 }
 
 const NO_MULTIPLE_LINE = '不要照抄助手最后一句，也不要解释、引用或给出多条候选。'
@@ -149,16 +161,23 @@ export function buildPredictionInput(messages, options) {
  * @param {string[]} earlier - 这一回合已经给过的建议；非空表示用户在要求“换一条”。
  * @returns {string} 追加文本（含前导空行）。
  */
-export function buildManualSuffix(earlier) {
+export function buildManualSuffix(earlier, options) {
   const shown = Array.isArray(earlier) ? earlier.filter((text) => typeof text === 'string' && text.trim() !== '') : []
+  const candidates = Number.isInteger(options?.candidates) && options.candidates > 1 ? Math.min(5, options.candidates) : 1
   const floor = '只有会涉及私人信息、需要用户授权审批，或对话里确实没有任何可以接的话时，才返回 null。'
   if (shown.length === 0) {
-    return ['', '', `补充：这次是用户主动按快捷键要一条建议。请给出最可能的那一句，不要因为把握不大就返回 null。${floor}`].join('\n')
+    const ask = candidates > 1
+      ? `请按可能性从高到低给出最多 ${candidates} 条不同的后续建议，不要因为把握不大就返回 null。`
+      : '请给出最可能的那一句，不要因为把握不大就返回 null。'
+    return ['', '', `补充：这次是用户主动按快捷键要建议。${ask}${floor}`].join('\n')
   }
+  const askMore = candidates > 1
+    ? `请给出最多 ${candidates} 条不同于上面的新建议：不要重复它们，也不要只改几个字。`
+    : '请给出一条不同的建议：不要重复它们，也不要只改几个字。'
   return [
     '',
     '',
-    '补充：这一回合此前已生成过下面这些建议，用户主动要求换一条。请给出一条不同的建议：不要重复它们，也不要只改几个字。',
+    `补充：这一回合此前已生成过下面这些建议，用户主动要求换一条。${askMore}`,
     '可以换一个角度，例如追问某个细节、要求验证或检查结果、推进到下一步、要求解释原因。',
     `不要因为把握不大就返回 null。${floor}`,
     ...shown.map((text) => `- ${text}`),

@@ -20,7 +20,16 @@ export function countGraphemes(text) {
 
 const CONTROL_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F-\u009F]/u
 const PROTOCOL_MARKER_RE = /<\|[^>]*\|>/u
-const HTML_TAG_RE = /<\/?[A-Za-z][^>]*>/u
+// Match actual HTML/XML markup tags (e.g. <b>, <div>, <script>, <img src=...>) without rejecting
+// TypeScript generics (`Promise<string>`, `Map<string, number>`) or boolean expressions (`x<y && y>0`).
+const HTML_TAG_RE = /(?<![A-Za-z0-9_])<\/?(?:a|abbr|address|article|aside|audio|b|base|bdi|bdo|blockquote|body|br|button|canvas|caption|cite|code|col|colgroup|data|datalist|dd|del|details|dfn|dialog|div|dl|dt|em|embed|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|i|iframe|img|input|ins|kbd|label|legend|li|link|main|map|mark|meta|meter|nav|noscript|object|ol|optgroup|option|output|p|param|picture|pre|progress|q|rp|rt|ruby|s|samp|script|section|select|small|source|span|strong|style|sub|summary|sup|svg|table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|track|u|ul|var|video|wbr)\b[^>]*>/iu
+
+/** Unwrap ONLY a clean full-response markdown JSON fence (and optional UTF-8 BOM). */
+function unwrapJsonEnvelope(raw) {
+  const cleaned = raw.replace(/^\uFEFF/u, '').trim()
+  const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/iu.exec(cleaned)
+  return fenced !== null ? fenced[1].trim() : cleaned
+}
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -38,7 +47,7 @@ export function parsePredictionJson(raw, options) {
   const maxGraphemes =
     options !== undefined && typeof options.maxGraphemes === 'number' ? options.maxGraphemes : 160
   if (typeof raw !== 'string') return { ok: false, reason: 'response-not-string' }
-  const text = raw.trim()
+  const text = raw.replace(/^\uFEFF/u, '').trim()
   if (text === '') return { ok: false, reason: 'empty-response' }
   if (text.length > 8192) return { ok: false, reason: 'response-too-large' }
   let parsed
@@ -70,7 +79,7 @@ export function parseCandidatesJson(raw, options) {
   const maxCandidates =
     options !== undefined && Number.isInteger(options.maxCandidates) ? Math.max(1, options.maxCandidates) : 3
   if (typeof raw !== 'string') return { ok: false, reason: 'response-not-string' }
-  const text = raw.trim()
+  const text = unwrapJsonEnvelope(raw)
   if (text === '') return { ok: false, reason: 'empty-response' }
   if (text.length > 8192) return { ok: false, reason: 'response-too-large' }
   let parsed
@@ -91,17 +100,23 @@ export function parseCandidatesJson(raw, options) {
   if (list === null) return { ok: true, suggestions: [] }
   if (!Array.isArray(list)) return { ok: false, reason: 'suggestions-not-array' }
   if (list.length > 10) return { ok: false, reason: 'too-many-suggestions' }
-  if (list.some((entry) => typeof entry !== 'string')) return { ok: false, reason: 'suggestion-not-string' }
-  if (list.length === 0) return { ok: true, suggestions: [] }
+  if (list.some((entry) => entry !== null && typeof entry !== 'string')) return { ok: false, reason: 'suggestion-not-string' }
+  const strings = list.filter((entry) => typeof entry === 'string')
+  if (strings.length === 0) return { ok: true, suggestions: [] }
   const accepted = []
+  const seenKeys = new Set()
   let firstReason = ''
-  for (const entry of list) {
+  for (const entry of strings) {
     const validated = validateSuggestionText(entry, { maxGraphemes })
     if (!validated.ok) {
       if (firstReason === '') firstReason = validated.reason
       continue
     }
-    if (!accepted.includes(validated.text)) accepted.push(validated.text)
+    const key = normalizePhraseKey(validated.text) || validated.text
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key)
+      accepted.push(validated.text)
+    }
     if (accepted.length >= maxCandidates) break
   }
   if (accepted.length === 0) return { ok: false, reason: firstReason || 'empty' }
@@ -149,7 +164,7 @@ export function validateSuggestionText(raw, options) {
   // A long payload is rejected, never truncated: truncation can cut a negation,
   // an object, or a qualifier out of the candidate.
   if (countGraphemes(text) > maxGraphemes) return { ok: false, reason: 'too-long' }
-  if (typeof Buffer === 'function' && typeof Buffer.byteLength === 'function' && Buffer.byteLength(text, 'utf8') > 4096) {
+  if (utf8ByteLength(text) > 4096) {
     return { ok: false, reason: 'too-many-bytes' }
   }
   return { ok: true, text }

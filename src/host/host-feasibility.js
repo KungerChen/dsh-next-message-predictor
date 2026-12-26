@@ -89,7 +89,13 @@ export function validateToolPairs(messages) {
     const role = msg.role
     const blocks = Array.isArray(msg.content) ? msg.content : []
     if (role === 'tool' || role === 'tool-result') {
-      const id = typeof msg.toolCallId === 'string' ? msg.toolCallId : ''
+      const id = typeof msg.toolCallId === 'string' && msg.toolCallId !== ''
+        ? msg.toolCallId
+        : typeof blocks.find((b) => b?.type === 'tool-result')?.toolCallId === 'string'
+          ? blocks.find((b) => b?.type === 'tool-result').toolCallId
+          : typeof blocks.find((b) => b?.type === 'tool-result')?.callId === 'string'
+            ? blocks.find((b) => b?.type === 'tool-result').callId
+            : ''
       if (id === '' || !pendingCalls.has(id)) return { ok: false, reason: 'orphan-tool-result', index: i }
       pendingCalls.delete(id)
       continue
@@ -100,7 +106,9 @@ export function validateToolPairs(messages) {
     if (role === 'assistant') {
       for (const block of blocks) {
         if (block?.type === 'tool-call') {
-          const id = typeof block.id === 'string' ? block.id : ''
+          const id = typeof block.id === 'string' && block.id !== ''
+            ? block.id
+            : typeof block.callId === 'string' ? block.callId : ''
           if (id === '' || seenCalls.has(id)) return { ok: false, reason: 'invalid-tool-call-id', index: i }
           seenCalls.add(id)
           pendingCalls.add(id)
@@ -131,7 +139,7 @@ export function inspectPrefixContentSafety(messages) {
       if (block.type === 'reasoning' || block.type === 'thinking') {
         return { ok: false, reason: 'hidden-reasoning-block' }
       }
-      if (block.type !== 'text' && block.type !== 'tool-call') {
+      if (block.type !== 'text' && block.type !== 'tool-call' && block.type !== 'tool-result') {
         return { ok: false, reason: `unsupported-block:${String(block.type)}` }
       }
     }
@@ -170,11 +178,15 @@ export function checkPrefixEligibility(input) {
     return { eligible: false, reason: 'turn-facts-disabled' }
   }
   if (redactionNeeded === true) return { eligible: false, reason: 'redaction-required' }
+  const endpointMismatch =
+    typeof parentRoute?.endpoint === 'string' && parentRoute.endpoint !== '' &&
+    typeof route?.endpoint === 'string' && route.endpoint !== '' &&
+    route.endpoint !== parentRoute.endpoint
   if (
     !route || !parentRoute ||
     route.provider !== parentRoute.provider ||
     route.model !== parentRoute.model ||
-    (parentRoute.endpoint !== undefined && route.endpoint !== parentRoute.endpoint)
+    endpointMismatch
   ) {
     return { eligible: false, reason: 'route-mismatch' }
   }

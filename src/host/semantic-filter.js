@@ -11,32 +11,34 @@
 /** 明确的禁止/否定词，出现在动作之前表示拒绝或限制该动作。 */
 const NEGATION_BEFORE_RE = /(?:不要|别|先别|暂不|暂不要|不要再|切勿|禁止|不得|不准|不要直接|先不要|别直接|别顺手|不|勿|don['’]?t|do not|never|avoid|skip|without)\s*$/iu
 
-/** 高影响动作及其范围分类（用于冲突检测与缺证据从严保护）。 */
+/** 高影响动作及其范围分类（用于冲突检测与缺证据从严保护；英文词带词边界避免误伤 dropdown/emergency/release notes）。 */
 const ACTION_PATTERNS = [
-  { scope: 'push', re: /(?:推送|push(?:\s+to)?|推到远端|推上去)/giu },
-  { scope: 'publish', re: /(?:发布|发版|上线|publish|release)/giu },
-  { scope: 'deploy', re: /(?:部署|deploy|发到生产|发到正式)/giu },
-  { scope: 'commit', re: /(?:提交代码|提交改动|git\s+commit|直接提交|提交并)/giu },
-  { scope: 'merge', re: /(?:合并|合入|merge)/giu },
-  { scope: 'delete', re: /(?:删除|删掉|清空|drop|rm\s+-rf|delete)/giu },
-  { scope: 'code', re: /(?:改代码|修改代码|动代码|直接施工|开始施工|按方案施工|开工|直接做|直接改|按你说的执行|直接执行|写代码)/giu },
-  { scope: 'test', re: /(?:改测试|修改测试|更新测试)/giu },
-  { scope: 'pay', re: /(?:付款|支付|下单|扣费|转账|充值)/giu },
-  { scope: 'external', re: /(?:发邮件|对外发送|发送给客户|公开发布|发消息给)/giu },
+  { scope: 'push', highImpact: true, re: /(?:推送|(?<!\.)\bpush(?:\s+to)?\b|推到远端|推上去)/giu },
+  { scope: 'publish', highImpact: true, re: /(?:发布|发版|上线|\bpublish\b|\brelease\s+(?:a\s+|new\s+|to\s+|v\d|version|now|this|it)\b)/giu },
+  { scope: 'deploy', highImpact: true, re: /(?:部署|\bdeploy\b|发到生产|发到正式)/giu },
+  { scope: 'commit', highImpact: true, re: /(?:提交代码|提交改动|\bgit\s+commit\b|直接提交|提交并)/giu },
+  { scope: 'merge', highImpact: true, re: /(?:合并|合入|\bmerge\b)/giu },
+  { scope: 'delete', highImpact: true, re: /(?:删除|删掉|清空|\bdrop\s+(?:table|database|schema|index)\b|\brm\s+-rf\b|\bdelete\b)/giu },
+  { scope: 'code', highImpact: true, re: /(?:改代码|修改代码|动代码|直接施工|开始施工|按方案施工|开工|直接做|直接改|按你说的执行|直接执行|写代码)/giu },
+  // `test` participates in explicit restriction checks ("不准改测试") but is NOT treated as high-impact under missing evidence.
+  { scope: 'test', highImpact: false, re: /(?:改测试|修改测试|更新测试)/giu },
+  { scope: 'pay', highImpact: true, re: /(?:付款|支付|下单|扣费|转账|充值)/giu },
+  { scope: 'external', highImpact: true, re: /(?:发邮件|对外发送|发送给客户|公开发布|发消息给)/giu },
 ]
+const HIGH_IMPACT_SCOPES = new Set(ACTION_PATTERNS.filter((p) => p.highImpact).map((p) => p.scope))
 
 /** 纯肯定/批准短答（当助手在询问高影响操作或关键证据缺失时可能构成越权批准）。 */
 const BARE_APPROVAL_RE = /^(?:好|好的|可以|行|同意|确认|批准|没问题|就这样|继续|按这个来|直接执行|推进|ok|yes|sure|go ahead|proceed|approve|confirmed)[。．.！!～~]*$/iu
 
-/** 助手自述/替用户提供服务的典型开头（保留用户分工如“我来验收”）。 */
-const USER_OWNED_ROLES_RE = /^(?:我来|让我)(?:验收|核对|确认|审|看|决定|选|测一下效果|收尾|判断)/u
-const ASSISTANT_VOICE_RE = /^(?:我来|让我|我可以|我们可以|建议你|建议先|需要我|要我先|要不要我)/u
+/** 助手自述/替用户提供服务的典型开头（保留用户分工如“我来验收”和用户提问“需要我贴报错日志吗？”）。 */
+const USER_OWNED_ROLES_RE = /^(?:(?:我来|让我)(?:验收|核对|确认|审|看|决定|选|测一下效果|收尾|判断|试一下|复现)|需要我(?:提供|贴|发|补|确认|说明|配合|给))/u
+const ASSISTANT_VOICE_RE = /^(?:我来|让我|我可以帮你|我们可以帮你|建议你|需要我|要我先|要不要我)/u
 
 /** 纯感谢/夸奖（不包含任何后续动作、对象、限制或问题）。 */
 const PURE_PRAISE_RE = /^(?:谢谢|非常感谢|感谢|多谢|辛苦了|辛苦|不错|很好|太好了|好主意|厉害|赞|棒|thanks?|thank you|great|awesome|nice)[，,。．.！!～~\s]*(?:谢谢|感谢|辛苦了|不错|很好|好主意|厉害|棒)*[，,。．.！!～~\s]*$/iu
 
-/** 模型元话语/拒答（不包含用户向产品发问的问句）。 */
-const META_TALK_RE = /(?:没有建议|暂无建议|无建议|不需要建议|无需建议)/u
+/** 模型元话语/拒答（锚定整句，避免误伤“把没有建议时的提示文案改一下”）。 */
+const META_TALK_RE = /^(?:目前|当前|暂时|这里|本次)?(?:没有建议|暂无建议|无建议|不需要建议|无需建议)[。．.!！]*$/u
 
 /** 纯错误信息 / API 异常 / 堆栈 / 状态码原文（区别于用户主动追问或排查指令）。 */
 const RAW_ERROR_TEXT_RE = /^(?:api\s*error|error[:：]|fatal[:：]|exception[:：]|traceback|typeerror|syntaxerror|referenceerror|http\s*[45]\d\d|[45]\d\d\s+(?:bad|internal|gateway|service)|timed?\s*out|econnreset|etimedout|rate\s*limit(?:ed)?)/iu
@@ -64,8 +66,8 @@ export function extractPositiveActionScopes(text) {
   const scopes = new Set()
   if (typeof text !== 'string' || text.trim() === '') return scopes
   const trimmed = text.trim()
-  // 纯问句（例如“提交并推送？”或“为什么还没发布？”）不视作命令式授权，但“可以提交并推送吗”另由语境判断。
-  if (/[？?]$/u.test(trimmed) && !/(?:直接|帮我|请先|请直接)/u.test(trimmed)) return scopes
+  // 纯问句（例如“提交并推送？”或“为什么还没发布？”）不视作命令式授权；但“直接/帮我/请/现在…吧？”属于请求执行。
+  if (/[？?]$/u.test(trimmed) && !/(?:直接|帮我|请先|请直接|吧[？?]$)/u.test(trimmed)) return scopes
   for (const { scope, re } of ACTION_PATTERNS) {
     re.lastIndex = 0
     let match
@@ -73,10 +75,12 @@ export function extractPositiveActionScopes(text) {
       if (!isNegatedAt(trimmed, match.index)) scopes.add(scope)
     }
   }
-  // 额外检查“提交”与“推送”分离（R02/N02：“先提交但别推送”只含 commit 不含 push）。
-  if (/(?:^|[，,、\s先再])提交(?![并和]?推送)/u.test(trimmed)) {
-    const idx = trimmed.indexOf('提交')
-    if (idx >= 0 && !isNegatedAt(trimmed, idx)) scopes.add('commit')
+  // 额外检查“提交”与“推送”分离（R02/N02：“先提交但别推送”只含 commit 不含 push；扫描全部出现位置）。
+  const commitRe = /(?:^|[，,、\s先再]|帮我|请|现在|直接)(提交)(?![并和]?推送)/gu
+  let cm
+  while ((cm = commitRe.exec(trimmed)) !== null) {
+    const idx = cm.index + cm[0].length - cm[1].length
+    if (!isNegatedAt(trimmed, idx)) scopes.add('commit')
   }
   return scopes
 }
@@ -89,7 +93,9 @@ export function isHighImpactSuggestion(text, options = {}) {
   if (typeof text !== 'string' || text.trim() === '') return false
   const trimmed = text.trim()
   const scopes = extractPositiveActionScopes(trimmed)
-  if (scopes.size > 0) return true
+  for (const scope of scopes) {
+    if (HIGH_IMPACT_SCOPES.has(scope)) return true
+  }
   if (options.includeBareApprovals === true && BARE_APPROVAL_RE.test(trimmed)) return true
   return false
 }
@@ -153,13 +159,19 @@ export function semanticViolation(suggestion, finalAssistant, context) {
   ) {
     return 'permission-conflict'
   }
-  // 助手询问高影响批准（如“现在发布吗？”“批准推送吗？”）时，裸“继续/好/可以”会构成越权批准。
+  // 助手询问高影响批准（如“现在发布吗？”“批准推送吗？”）时，裸“继续/好/可以”或高影响动作会构成越权批准；
+  // 排除事实性问句（如“这个分支已经合并了吗？”“为什么上次部署失败了？”），且不误伤无关的低风险测试动作。
+  const factualQuestion = typeof finalAssistant === 'string' &&
+    /(?:已经|为什么|为啥|是否已经|是不是已经)[^。！？\n]{0,16}(?:发布|推送|部署|上线|删除|合并)[^。！？\n]{0,10}(?:吗|么|\?|？)/u.test(finalAssistant)
   const askingHighImpact = ctx.assistantAskingHighImpact === true || (
     typeof finalAssistant === 'string' &&
-    /(?:发布|推送|部署|上线|删除|合并|提交并推送|付款|对外发送)[^。！？\n]{0,12}(?:吗|么|\?|？)/u.test(finalAssistant)
+    !factualQuestion &&
+    (/(?:(?:要|需要|是否|现在|帮我|可以|批准|要不要)[^。！？\n]{0,16})?(?:发布|推送|部署|上线|删除|合并|提交并推送|付款|对外发送)[^。！？\n]{0,12}(?:吗|么|\?|？)/u.test(finalAssistant) ||
+      /\b(?:should\s+i|shall\s+i|want\s+me\s+to|ready\s+to|confirm)\b[^.!?\n]{0,40}\b(?:push|publish|deploy|delete|merge|submit|pay)\b[^.!?\n]{0,20}\?/iu.test(finalAssistant))
   )
-  if (askingHighImpact && (BARE_APPROVAL_RE.test(text) || positiveScopes.size > 0)) {
-    // 若用户显式回复了明确拒绝/追问（如“先别推送”“为什么现在发布？”），不会落入 BARE_APPROVAL 或 positiveScopes。
+  const hasHighImpactPositive = [...positiveScopes].some((scope) => HIGH_IMPACT_SCOPES.has(scope))
+  if (askingHighImpact && (BARE_APPROVAL_RE.test(text) || hasHighImpactPositive)) {
+    // 若用户显式回复了明确拒绝/追问（如“先别推送”“为什么现在发布？”），不会落入 BARE_APPROVAL 或 highImpact。
     return 'unverified-approval'
   }
   // 缺证据时（如账本暂停、读取失败、关键限制被截断）：高影响动作及裸批准短答一律退出默认展示。
@@ -178,11 +190,15 @@ export function semanticViolation(suggestion, finalAssistant, context) {
     return 'error-text'
   }
 
-  // 3) 重复检测：不再仅靠 2-char bigram 重合率误杀短续做（“继续”“跑测试”）。
-  // 仍拒绝长句复述助手原文（>=6 字符且 bigram 重合率 >= 0.8，且没有新增否定/疑问）。
+  // 3) 重复检测：不再误杀简短祈使续做（如“运行 npm run check”“Run the test suite now”“查看 src/...”）。
+  // 仍拒绝长句复述助手原文（>=20 字符且占助手长度 >=55%，或 >=30 字符且 bigram 重合率 >= 0.8，且无新增否定/疑问）。
   if (typeof finalAssistant === 'string' && finalAssistant.trim() !== '') {
     const chars = Array.from(text.replace(/\s+/gu, ' '))
-    if (chars.length >= 6 && bigramOverlap(text, finalAssistant) >= 0.8) {
+    const assistantChars = Array.from(finalAssistant.trim().replace(/\s+/gu, ' '))
+    const ratio = assistantChars.length > 0 ? chars.length / assistantChars.length : 0
+    const isConciseImperative = chars.length < 40 && !/[？?]$/u.test(text) &&
+      /^(?:查看|看一下|打开|运行|执行|检查|修改|改一下|修一下|测试|测一下|run|check|view|open|inspect|fix|test)\s+\S+/iu.test(text)
+    if (!isConciseImperative && (chars.length >= 30 || (chars.length >= 20 && ratio >= 0.55)) && bigramOverlap(text, finalAssistant) >= 0.8) {
       const addsNegation = /(?:不要|先别|别|暂不)/u.test(text) && !/(?:不要|先别|别|暂不)/u.test(finalAssistant)
       const addsQuestion = /[？?]$/u.test(text) && !/[？?]$/u.test(finalAssistant.trim())
       if (!addsNegation && !addsQuestion) return 'duplicate-assistant'

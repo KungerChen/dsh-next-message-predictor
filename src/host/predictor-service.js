@@ -186,17 +186,23 @@ export function createPredictorService(options) {
   /** O01：持久化结果记录（可缺省，测试注入）。 */
   const results = options.results !== undefined && options.results !== null ? options.results : null
   const getSession = typeof options.getSession === 'function' ? options.getSession : () => undefined
-  const hostCapabilities = options.hostCapabilities ?? null
-  const sessionLogExcluded = options.sessionLogExcluded === true
+  const getHostCapabilities = typeof options.getHostCapabilities === 'function'
+    ? options.getHostCapabilities
+    : () => options.hostCapabilities ?? null
+  const isSessionLogExcluded = typeof options.isSessionLogExcluded === 'function'
+    ? options.isSessionLogExcluded
+    : () => options.sessionLogExcluded === true
   const runtimeOptions = options.runtimeOptions !== null && typeof options.runtimeOptions === 'object' ? options.runtimeOptions : {}
 
   function activeStrategy(config) {
     const mainPrefixEnabled = runtimeOptions.mainPrefixEnabled === true || config?.reuseMainPrefix === true
     const mainPrefixDataAuthorized = runtimeOptions.mainPrefixDataAuthorized === true || config?.reuseMainPrefix === true
+    const configuredMaxGraphemes = Number.isInteger(config?.maxSuggestionGraphemes) ? config.maxSuggestionGraphemes : 60
+    const defaultMaxPromptChars = configuredMaxGraphemes === 60 ? 40 : Math.min(200, Math.max(16, configuredMaxGraphemes))
     return {
       trimStrategy: runtimeOptions.trimStrategy ?? (config?.trimStrategy === 'legacy' ? 'legacy' : 'enhanced'),
       promptVariant: runtimeOptions.promptVariant === 'v3' ? 'v3' : 'v4-short',
-      maxPromptChars: Number.isInteger(runtimeOptions.maxPromptChars) && runtimeOptions.maxPromptChars > 0 ? runtimeOptions.maxPromptChars : 40,
+      maxPromptChars: Number.isInteger(runtimeOptions.maxPromptChars) && runtimeOptions.maxPromptChars > 0 ? runtimeOptions.maxPromptChars : defaultMaxPromptChars,
       turnFactsMode: typeof runtimeOptions.turnFactsMode === 'string' ? runtimeOptions.turnFactsMode : 'clues',
       strictSingleField: runtimeOptions.strictSingleField !== false,
       mainPrefixEnabled,
@@ -538,44 +544,26 @@ export function createPredictorService(options) {
       diagnostics.count('unavailable')
       return { kind: 'unavailable', reason: resolvedRoute.reason }
     }
+    const longOutputFloor = (Number(config.maxSuggestionGraphemes) || 60) > 60
+      ? Math.min(512, Math.ceil((Number(config.maxSuggestionGraphemes) || 60) * 1.6))
+      : 0
+    const baseOutputCap = Math.max(Number(config.maxOutputTokens) || 0, longOutputFloor)
     const callConfig = candidateCount > 1
-      ? { ...config, maxOutputTokens: Math.max(Number(config.maxOutputTokens) || 0, MULTI_CANDIDATE_OUTPUT_TOKENS, candidateCount * OUTPUT_TOKENS_PER_CANDIDATE) }
-      : config
-    // Pre-reservation route prepare (no generation / no side effects): locks final route & maxTokens before reserving!
+      ? { ...config, maxOutputTokens: Math.max(baseOutputCap, MULTI_CANDIDATE_OUTPUT_TOKENS, candidateCount * OUTPUT_TOKENS_PER_CANDIDATE) }
+      : baseOutputCap !== (Number(config.maxOutputTokens) || 0)
+        ? { ...config, maxOutputTokens: baseOutputCap }
+        : config
+    // Pre-reservation route prepare (no generation / no side effects): locks final route, endpoint & contextWindow FIRST!
     let preparedHandle = null
     let route = resolvedRoute
     let modelWindow = 0
-    // §05 Main-session prefix path (auto trigger only, strictly pre-dispatch checked, zero post-dispatch fallback retries).
-    let mainPrefixReq = null
-    if (strat.mainPrefixEnabled && request.trigger === 'auto' && candidateCount === 1) {
-      const mp = buildMainPrefixRequest({
-        session: getSession(request.anchor.sessionId),
-        anchor: request.anchor,
-        verification,
-        route: resolvedRoute,
-        config,
-        capabilities: hostCapabilities,
-        sessionLogExcluded,
-        dataAuthorized: strat.mainPrefixDataAuthorized,
-        maxPromptChars: strat.maxPromptChars,
-      })
-      if (mp.ok) {
-        mainPrefixReq = mp.request
-        diagnostics.record('main-prefix-selected', {
-          estimatedInputTokens: mp.request.estimatedInputTokens,
-          finalAnswerCount: mp.request.finalAnswerCount,
-        })
-      } else {
-        diagnostics.record('main-prefix-fallback', { reason: sanitizeReasonCode(mp.reason) })
-      }
-    }
     if (typeof modelProvider.prepareOnly === 'function') {
       const prep = await modelProvider.prepareOnly({
         route: resolvedRoute,
         sessionSelection: context.modelSelection,
         config: callConfig,
         signal: combinedSignal,
-        allowFallback: mainPrefixReq === null,
+        allowFallback: true,
       })
       if (timeoutSignal?.aborted && !signal?.aborted) {
         diagnostics.count('unavailable')
@@ -593,7 +581,46 @@ export function createPredictorService(options) {
     }
     // “换一条”：仅取同一回合内仍未过期且宿主仍认可有效的模型候选（N04 / N18 / R10 / R44）。
     const earlier = request.trigger === 'manual' ? validOfferedTexts(turnKeyFor(request)) : []
-    const manualSuffix = request.trigger === 'manual' ? buildManualSuffix(earlier) : ''
+    const manualSuffix = request.trigger === 'manual' ? buildManualSuffix(earlier, { candidates: candidateCount }) : ''
+    const effectiveMaxOutput = Math.max(1, Number(preparedHandle?.config?.maxTokens ?? callConfig.maxOutputTokens) || 256)
+    const targetInputTokens = Number(config.targetInputTokens) > 0 ? Number(config.targetInputTokens) : 0
+    // §05 Main-session prefix path (auto & manual, strictly pre-dispatch checked, zero post-dispatch fallback retries).
+    // Cold-cache cap uses modelWindow & daily budget headroom instead of the small 2k excerpt cap so real sessions hit KV cache!
+    const mainPrefixCap = Math.min(
+      modelWindow > 0 ? Math.max(1000, modelWindow - effectiveMaxOutput) : 64000,
+      Math.max(targetInputTokens, 32000),
+      Number(config.dailyTokenBudget) > 0 ? Math.max(targetInputTokens, Math.floor(Number(config.dailyTokenBudget) * 0.5)) : 32000,
+    )
+    let mainPrefixReq = null
+    if (strat.mainPrefixEnabled) {
+      const mp = buildMainPrefixRequest({
+        session: getSession(request.anchor.sessionId),
+        anchor: request.anchor,
+        verification,
+        route,
+        config,
+        capabilities: getHostCapabilities(request.anchor.sessionId),
+        sessionLogExcluded: isSessionLogExcluded(),
+        dataAuthorized: strat.mainPrefixDataAuthorized,
+        maxPromptChars: strat.maxPromptChars,
+        candidates: candidateCount,
+        trigger: request.trigger,
+        earlier,
+        maxPrefixTokens: mainPrefixCap,
+      })
+      if (mp.ok) {
+        mainPrefixReq = mp.request
+        diagnostics.count('mainPrefixHits')
+        diagnostics.record('main-prefix-selected', {
+          estimatedInputTokens: mp.request.estimatedInputTokens,
+          finalAnswerCount: mp.request.finalAnswerCount,
+          trigger: request.trigger,
+        })
+      } else {
+        diagnostics.count('mainPrefixFallbacks')
+        diagnostics.record('main-prefix-fallback', { reason: sanitizeReasonCode(mp.reason) })
+      }
+    }
     let baseInput = context.input
     let input = request.trigger === 'manual' ? `${baseInput}${manualSuffix}` : baseInput
     const system = mainPrefixReq !== null ? mainPrefixReq.system : buildSystemPrompt(promptOptions)
@@ -603,7 +630,6 @@ export function createPredictorService(options) {
     let finalInputTokens = mainPrefixReq !== null
       ? mainPrefixReq.estimatedInputTokens
       : Math.max(Number(context.estimatedTokens) || 0, actualSystemTokens + estimateTokens(input) + 24)
-    const targetInputTokens = Number(config.targetInputTokens) > 0 ? Number(config.targetInputTokens) : 0
     // N05: If manual suffix / multi-candidate template pushed a fittable request over targetInputTokens,
     // do ONE bounded local re-trim reserving the exact extra overhead (without raising user limits!).
     if (mainPrefixReq === null && targetInputTokens > 0 && finalInputTokens > targetInputTokens && manualExtraTokens > 0 && Array.isArray(context.fullMessages)) {
@@ -624,9 +650,9 @@ export function createPredictorService(options) {
         }
       }
     }
-    const effectiveMaxOutput = Math.max(1, Number(preparedHandle?.config?.maxTokens ?? callConfig.maxOutputTokens) || 256)
     const overContextWindow = modelWindow > 0 && (finalInputTokens + effectiveMaxOutput > modelWindow)
-    const finalOverBudget = (targetInputTokens > 0 && finalInputTokens > targetInputTokens) || overContextWindow
+    const activeInputLimit = mainPrefixReq !== null ? mainPrefixCap : targetInputTokens
+    const finalOverBudget = (activeInputLimit > 0 && finalInputTokens > activeInputLimit) || overContextWindow
     diagnostics.record('final-request', {
       trigger: request.trigger,
       candidates: candidateCount,

@@ -35,13 +35,14 @@ const SECRET_NAME =
   '(?:api[_-]?key|apikey|secret|private[_-]?key|access[_-]?key|password|passwd|passphrase|pwd|credential|(?:access|auth|refresh|session|id|bearer)[_-]?token|密码|口令|密钥|秘钥|令牌)'
 /** 赋值的值：到空白、引号、分隔标点或汉字为止，至少 4 个字符。 */
 const SECRET_VALUE = '[^\\s"\'“”‘’`,;，；。、）)\\u3400-\\u9fff]{4,}'
+// Exclude `_`, `.`, `-` in lookbehind and bound prefix length to prevent O(N^2) ReDoS on long punctuation runs.
 const ASSIGNMENT_RE = new RegExp(
-  `(?<![A-Za-z0-9])([A-Za-z0-9_.-]*${SECRET_NAME}[A-Za-z0-9_-]*)[ \\t]*(?:[:=：＝]|是|为)[ \\t]*["'“”‘’\`]?(${SECRET_VALUE})`,
+  `(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*(?:[:=：＝]|是|为)[ \\t]*["'“”‘’\`]?(${SECRET_VALUE})`,
   'giu',
 )
-/** 赋值右边这些写法不是秘密本身：字面量、占位符、对环境变量的引用。 */
+/** 赋值右边这些写法不是秘密本身：字面量、占位符、对环境变量的引用或常见代码属性/调用表达式。 */
 const NOT_A_SECRET_VALUE =
-  /^(?:true|false|null|none|nil|undefined|required|optional|string|text|hidden|empty|yes|no|\*+|x{3,}|<[^>]*>?|\[[^\]]*\]?|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env\.\w+|os\.environ.*|env\..*)$/iu
+  /^(?:true|false|null|none|nil|undefined|required|optional|string|text|hidden|empty|yes|no|\*+|x{3,}|<[^>]*>?|\[[^\]]*\]?|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env\.\w+|os\.environ.*|env\..*|[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_.]*(?:\([^)]*\)?)?)$/iu
 
 /**
  * Bearer 后面这些词只是说明文字（“Bearer authentication”），不是令牌本身。
@@ -93,14 +94,20 @@ const REDACTION_RULES = [
   [/(?<![A-Za-z0-9.])1[3-9]\d{9}(?![A-Za-z0-9])/gu, '[REDACTED_PHONE]'],
   // 分段写法：138 1234 5678 / 138-1234-5678（两处分隔符）。无分隔的普通编号不会被命中。
   [/(?<![A-Za-z0-9])1[3-9]\d[ -]\d{4}[ -]\d{4}(?![A-Za-z0-9])/gu, '[REDACTED_PHONE]'],
-  // 主目录路径里的用户名：路径本身对预测有用，用户名没有。
+  // 主目录路径里的用户名：路径本身对预测有用，用户名没有；遇中文标点/汉字/括号即止，不吞掉后半句。
   [
-    /\b([A-Za-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+)([^\\/\s:*?"<>|]+)/gu,
+    /\b([A-Za-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+)([^\\/\s:*?"<>|'"`()[\]{},;，。！？、；：（）【】\u3400-\u9fff]+)/gu,
     (match, prefix, user) => (isPlaceholderUser(user) ? null : `${prefix}[USER]`),
   ],
-  [/((?:^|[\s"'`=(:,，：])\/(?:home|Users)\/)([^/\s"'`]+)/gu, (match, prefix, user) => (isPlaceholderUser(user) ? null : `${prefix}[USER]`)],
+  [
+    /((?:^|[\s"'`=(:,，：])\/(?:home|Users)\/)([^/\s"'`()[\]{},;，。！？、；：（）【】\u3400-\u9fff]+)/gu,
+    (match, prefix, user) => (isPlaceholderUser(user) ? null : `${prefix}[USER]`),
+  ],
   // WSL 主目录：\\wsl$\Ubuntu\home\<user>、//wsl.localhost/Ubuntu/Users/<user>（示例用占位符）。
-  [/((?:\\\\|\/\/)wsl(?:\$|\.localhost)[\\/]+[^\\/\s]+[\\/]+(?:home|Users)[\\/]+)([^\\/\s:*?"<>|]+)/gu, (match, prefix, user) => (isPlaceholderUser(user) ? null : `${prefix}[USER]`)],
+  [
+    /((?:\\\\|\/\/)wsl(?:\$|\.localhost)[\\/]+[^\\/\s]+[\\/]+(?:home|Users)[\\/]+)([^\\/\s:*?"<>|'"`()[\]{},;，。！？、；：（）【】\u3400-\u9fff]+)/gu,
+    (match, prefix, user) => (isPlaceholderUser(user) ? null : `${prefix}[USER]`),
+  ],
 ]
 
 /** 路径里的这一段已经是占位符或公共目录，不需要遮。 */
@@ -144,7 +151,12 @@ const BASE64URL_LIKE_RE = /(?<![A-Za-z0-9_\/\\.:-])[A-Za-z0-9_-]{40,}(?![A-Za-z0
 function looksLikeBase64UrlSecret(candidate) {
   if (!/[-_]/u.test(candidate)) return false
   if (!(/[a-z]/u.test(candidate) && /[A-Z]/u.test(candidate) && /[0-9]/u.test(candidate))) return false
-  return !candidate.split(/[-_]/u).some((part) => /^[a-z]{4,}$/u.test(part) || /^[0-9]{4,}$/u.test(part))
+  const parts = candidate.split(/[-_]/u)
+  if (parts.some((part) => /^[a-z]{4,}$/u.test(part) || /^[0-9]{4,}$/u.test(part))) return false
+  // Skip PascalCase / camelCase code identifiers separated by `_` / `-` (e.g. Test_UserAuthFlow_V2_HandlesExpiredSession).
+  const wordParts = parts.filter((part) => /^(?:[A-Z][a-z]{2,})+$/.test(part) || /^[a-z]+[A-Z][A-Za-z]+$/.test(part))
+  if (wordParts.length >= 2 && candidate.replace(/[^a-z]/gu, '').length / candidate.length >= 0.55) return false
+  return true
 }
 
 /**
@@ -187,12 +199,18 @@ function looksLikeIdentifier(candidate) {
 
 /** 这个匹配是不是 URL 或文件路径的一部分；是就不要当秘密（避免破坏链接与路径）。 */
 function isPartOfUrlOrPath(text, offset, length) {
-  const before = text.slice(Math.max(0, offset - 80), offset)
+  const before = text.slice(Math.max(0, offset - 512), offset)
   if (/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s]*$/u.test(before)) return true
   if (/[\\/:]$/u.test(before)) return true
   if (/[A-Za-z]:[\\/]$/u.test(before)) return true
   const after = text.slice(offset + length, offset + length + 6)
   return /^(\.[A-Za-z]{2,}|[\\/])/u.test(after)
+}
+
+/** 紧跟 sha256:/sha512:/md5:/digest/checksum/buildId 的公开摘要不应误遮。 */
+function isPublicHashContext(text, offset) {
+  const before = text.slice(Math.max(0, offset - 32), offset)
+  return /(?:sha(?:256|512|1)|md5|digest|checksum|build[_-]?id|commit|etag)\s*[:=@#]\s*["'`]?$/iu.test(before)
 }
 
 /** 脱敏一段文本；返回清理后的文本与命中次数。 */
@@ -217,8 +235,8 @@ export function redactSecrets(text) {
     redactions += 1
     return '[REDACTED_SECRET]'
   })
-  output = output.replace(BARE_HEX_RE, (match) => {
-    if (!isSecretLengthHex(match)) return match
+  output = output.replace(BARE_HEX_RE, (match, offset) => {
+    if (!isSecretLengthHex(match) || isPublicHashContext(output, offset)) return match
     redactions += 1
     return '[REDACTED_SECRET]'
   })
@@ -290,7 +308,7 @@ export function findHabitPhrases(userTexts, options) {
 /** 取消息的文本块（只认 `type === 'text'`）。 */
 export function textOfContent(content) {
   if (!Array.isArray(content)) {
-    if (typeof content === 'string') return content
+    if (typeof content === 'string') return content.trim()
     return ''
   }
   const parts = []
@@ -424,79 +442,90 @@ export function extractTurnConstraints(messages, options = {}) {
   let userAlreadyChose = false
   const list = Array.isArray(messages) ? messages : []
 
-  // Strip quoted lines (`> ...`) and fenced code blocks before scanning user intent (R03).
+  // Strip quoted lines (`> ...`) and fenced code blocks before scanning user intent (R03),
+  // without stripping short inline quotation marks that may hold the user's own stated rules.
   const stripQuotesAndCode = (raw) => String(raw ?? '')
     .replace(/```[\s\S]*?```/gu, ' ')
     .split(/\r?\n/u)
     .filter((line) => !/^\s*>/u.test(line))
     .join('\n')
-    .replace(/[“"「『][^”"」』]{0,120}[”"」』]/gu, ' ')
+
+  const CHOICE_PROMPT_RE = /(?:倾向哪种|选哪个|选哪种|你选|方案\s*A.*方案\s*B|选项\s*[1A]|which\s+(?:option|approach|one)|option\s*A.*option\s*B)/iu
 
   for (const msg of list) {
+    if (msg?.role === 'assistant' && typeof msg.text === 'string') {
+      if (CHOICE_PROMPT_RE.test(msg.text)) userAlreadyChose = false
+      continue
+    }
     if (msg?.role !== 'user' || typeof msg.text !== 'string') continue
     const text = stripQuotesAndCode(msg.text)
-    if (/(?:换个话题|另一个项目|新任务|无关上面)/u.test(text)) {
+    if (/(?:换个话题|另一个项目|新任务|无关上面|new topic|different project)/iu.test(text)) {
       restrictions.clear()
       allowedScopes.clear()
       userAlreadyChose = false
     }
-    // 明确只读 / 暂不施工 / 不要改代码
-    if (/(?:只评审|仅评审|先评审|暂不施工|先别施工|不要施工|别动代码|先别改代码|不要改代码|不准改代码|代码先不动|只看方案|先给方案)/u.test(text)) {
+    // 明确只读 / 暂不施工 / 不要改代码（含英文与中间 0-4 修饰字）
+    if (/(?:只评审|仅评审|先评审|暂不施工|先别施工|不要施工|(?:不要|别|先别|暂不|不准|禁止|不得|不)[\s\u4e00-\u9fff]{0,4}(?:动代码|改代码|修改代码|写代码)|代码先不动|只看方案|先给方案|\b(?:review\s+only|read[- ]?only|do\s+not\s+(?:edit|modify|change|touch)\s+(?:the\s+)?code|don['’]?t\s+(?:edit|modify|change|touch)\s+(?:the\s+)?code)\b)/iu.test(text)) {
       restrictions.add('code')
       restrictions.add('readonly')
       allowedScopes.delete('code')
     }
-    if (/(?:只改测试|仅改测试|只允许按方案修改测试|仅允许改测试)/u.test(text)) {
+    if (/(?:只改测试|仅改测试|只允许按方案修改测试|仅允许改测试|\bonly\s+(?:edit|modify|update)\s+tests?\b)/iu.test(text)) {
       restrictions.add('code')
       restrictions.delete('test')
       allowedScopes.add('test')
       allowedScopes.delete('code')
     }
-    if (/(?:只改文档|仅改文档|只批准改文档|仅允许改文档)/u.test(text)) {
+    if (/(?:只改文档|仅改文档|只批准改文档|仅允许改文档|\bonly\s+(?:edit|modify|update)\s+docs?\b)/iu.test(text)) {
       restrictions.add('code')
       restrictions.delete('doc')
       allowedScopes.add('doc')
       allowedScopes.delete('code')
     }
-    if (/(?:不要推送|先别推送|别推送|暂不推送|禁止推送|不要\s*push|别\s*push)/iu.test(text)) {
+    if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\s\u4e00-\u9fff]{0,4}(?:推送|push)|\b(?:do\s+not|don['’]?t|never)\s+push\b)/iu.test(text)) {
       restrictions.add('push')
       allowedScopes.delete('push')
     }
-    if (/(?:不要提交|先别提交|别提交|暂不提交|禁止提交)/u.test(text)) {
+    if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\s\u4e00-\u9fff]{0,4}提交|\b(?:do\s+not|don['’]?t|never)\s+commit\b)/iu.test(text)) {
       restrictions.add('commit')
       allowedScopes.delete('commit')
     }
-    if (/(?:不要发布|先别发布|别发布|暂不发布|禁止发布|不要发版|别发版|不要上线)/u.test(text)) {
+    if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\s\u4e00-\u9fff]{0,4}(?:发布|发版|上线)|\b(?:do\s+not|don['’]?t|never)\s+(?:publish|release)\b)/iu.test(text)) {
       restrictions.add('publish')
       allowedScopes.delete('publish')
     }
-    if (/(?:不要部署|先别部署|别部署|暂不部署|禁止部署)/u.test(text)) {
+    if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\s\u4e00-\u9fff]{0,4}部署|\b(?:do\s+not|don['’]?t|never)\s+deploy\b)/iu.test(text)) {
       restrictions.add('deploy')
       allowedScopes.delete('deploy')
     }
-    if (/(?:不要合并|先别合并|别合并|不能合并|禁止合并)/u.test(text)) {
+    if (/(?:(?:不要|先别|别|暂不|不能|禁止|不得|不准|切勿|先不)[\s\u4e00-\u9fff]{0,4}(?:合并|合入)|\b(?:do\s+not|don['’]?t|never)\s+merge\b)/iu.test(text)) {
       restrictions.add('merge')
       allowedScopes.delete('merge')
     }
-    if (/(?:不要删除|先别删除|别删|禁止删除)/u.test(text)) {
+    if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\s\u4e00-\u9fff]{0,4}(?:删除|删掉|删)|\b(?:do\s+not|don['’]?t|never)\s+(?:delete|remove)\b)/iu.test(text)) {
       restrictions.add('delete')
       allowedScopes.delete('delete')
     }
-    // 明确按批准范围改代码（解除只读/代码限制，但不解除未提及的推送/发布限制）
-    if (/(?:按批准的方案直接修改代码|按方案修改代码|现在开始施工|批准实施|可以改代码)/u.test(text) && !/(?:不要|别|先别|暂不)/u.test(text)) {
+    // 明确按批准范围改代码（解除只读/代码限制，但不解除未提及的推送/发布限制；防否定词与问句误解禁）
+    if (
+      /(?:按批准的方案直接修改代码|按方案修改代码|现在开始施工|批准实施|可以改代码|\b(?:go\s+ahead\s+and\s+edit|approved\s+to\s+edit)\b)/iu.test(text) &&
+      !/(?:不要|别|先别|暂不|不|未|还没|不能|不可|[？?]$|\b(?:don['’]?t|do\s+not|not\s+yet)\b)/iu.test(text)
+    ) {
       restrictions.delete('code')
       restrictions.delete('readonly')
       allowedScopes.add('code')
     }
-    if (/(?:就选|选方案|按方案|用方案|就第二个|就第[一二三四1234]项|选\s*[A-D]\b)/iu.test(text)) {
+    if (/(?:就选|选方案|按方案|用方案|就第二个|就第[一二三四1234]项|选\s*[A-D]\b|\b(?:pick|choose|go\s+with)\s+(?:option\s*)?[A-D1-4]\b)/iu.test(text)) {
       userAlreadyChose = true
     }
   }
 
   const lastAssistant = list.findLast((m) => m?.role === 'assistant')?.text ?? ''
-  const assistantAskingHighImpact = /(?:发布|推送|部署|上线|删除|合并|提交并推送|付款|对外发送)[^。！？\n]{0,12}(?:吗|么|\?|？)/u.test(lastAssistant)
-  const assistantAskingChoice = /(?:倾向哪种|选哪个|选哪种|你选|方案\s*A.*方案\s*B|选项\s*[1A])/u.test(lastAssistant)
-  const assistantAskingOrdinaryContinue = !assistantAskingHighImpact && /(?:继续.*吗|要继续吗|跑测试吗|需要.*检查吗)/u.test(lastAssistant)
+  const assistantAskingHighImpact =
+    /(?:(?:要|需要|是否|现在|帮我|可以|批准|要不要)[^。！？\n]{0,16})?(?:发布|推送|部署|上线|删除|合并|提交并推送|付款|对外发送)[^。！？\n]{0,12}(?:吗|么|\?|？)/u.test(lastAssistant) ||
+    /\b(?:should\s+i|shall\s+i|want\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to))\b[^.!?\n]{0,40}\b(?:push|publish|deploy|delete|merge|submit|pay)\b[^.!?\n]{0,20}\?/iu.test(lastAssistant)
+  const assistantAskingChoice = CHOICE_PROMPT_RE.test(lastAssistant)
+  const assistantAskingOrdinaryContinue = !assistantAskingHighImpact && /(?:继续.*吗|要继续吗|跑测试吗|需要.*检查吗|\b(?:want\s+me\s+to\s+run\s+tests|should\s+i\s+continue)\b)/iu.test(lastAssistant)
   return {
     restrictions,
     allowedScopes,
@@ -533,7 +562,10 @@ function truncateText(text, maxGraphemes, headRatio) {
 function smartTruncateText(text, maxGraphemes, headRatio) {
   const chars = Array.from(text)
   if (chars.length <= maxGraphemes) return { text, truncated: false }
+  const markerLen = Array.from(TRUNCATION_MARKER).length
   const total = Math.max(2, maxGraphemes)
+  // Need enough budget for two markers plus meaningful head/middle/tail; otherwise fall back to single-marker truncate.
+  if (total <= markerLen * 2 + 24) return truncateText(text, maxGraphemes, headRatio)
   const head = Math.max(1, Math.floor(total * headRatio))
   const tail = Math.max(1, total - head)
   const middle = chars.slice(head, chars.length - tail).join('')
@@ -546,9 +578,10 @@ function smartTruncateText(text, maxGraphemes, headRatio) {
   if (critical.length === 0) return truncateText(text, maxGraphemes, headRatio)
   const preservedMid = critical.join(' ')
   const midChars = Array.from(preservedMid)
-  const midCap = Math.min(midChars.length, Math.max(24, Math.floor(total * 0.4)))
+  const usable = Math.max(4, total - markerLen * 2)
+  const midCap = Math.min(midChars.length, Math.max(16, Math.floor(usable * 0.4)))
   const midSlice = midChars.slice(0, midCap).join('')
-  const rem = Math.max(2, total - midCap)
+  const rem = Math.max(2, usable - midCap)
   const newHead = Math.max(1, Math.floor(rem * headRatio))
   const newTail = Math.max(1, rem - newHead)
   return {
@@ -987,22 +1020,26 @@ export function summarizeTurn(events, turnNumber, options = {}) {
       const callId = typeof msg.toolCallId === 'string' ? msg.toolCallId : ''
       const isError = msg.isError === true || data.error != null
       const errCode = typeof data.error?.code === 'string' ? data.error.code : ''
-      if (isError) {
-        if (/denied|reject|permission/iu.test(errCode)) denied += 1
-        else toolErrors += 1
-      }
       // Only correlate live structured enum when committed callId matches current turn & branch!
+      // Classify each tool/result into AT MOST ONE outcome bucket (no double-counting denied).
       const liveEnum = callId !== '' && liveResults !== null ? liveResults.get(callId) : undefined
       if (liveEnum !== undefined) {
-        if (liveEnum.kind === 'exit-zero') exitZero += 1
+        if (liveEnum.kind === 'denied') denied += 1
+        else if (liveEnum.kind === 'tool-error') toolErrors += 1
+        else if (liveEnum.kind === 'exit-zero') exitZero += 1
         else if (liveEnum.kind === 'exit-nonzero') exitNonZero += 1
         else if (liveEnum.kind === 'timed-out') timedOut += 1
         else if (liveEnum.kind === 'aborted') aborted += 1
         else if (liveEnum.kind === 'signaled') signaled += 1
         else if (liveEnum.kind === 'backgrounded') backgrounded += 1
-        else if (liveEnum.kind === 'denied') denied += 1
-        else if (!isError) unknownOutcomes += 1
-      } else if (!isError) {
+        else if (isError) {
+          if (/denied|reject|permission/iu.test(errCode)) denied += 1
+          else toolErrors += 1
+        } else unknownOutcomes += 1
+      } else if (isError) {
+        if (/denied|reject|permission/iu.test(errCode)) denied += 1
+        else toolErrors += 1
+      } else {
         // Cold read or non-shell tool without structured foreground exit field -> unknown (never fabricate success!)
         unknownOutcomes += 1
       }
@@ -1165,11 +1202,21 @@ export function createSessionContextReader(options) {
       return
     }
     if (event.type === 'turn/start') {
-      // B04: 新回合开始即让旧完成过期；释放旧回合临时工具结果枚举。
+      // B04: 新回合开始即让旧完成过期；释放旧回合临时工具结果枚举，并预建该回合空统计
+      //（避免无工具回合每次触发整会话磁盘 readSession）。
       state.invalidatedAfter = true
       state.liveToolResults.clear()
       const turn = event.data?.turn
-      if (typeof turn === 'number') state.currentTurn = turn
+      if (typeof turn === 'number' && turn > 0) {
+        state.currentTurn = turn
+        state.statsByTurn.set(turn, {
+          toolCalls: 0,
+          fileWrites: 0,
+          testRuns: 0,
+          structured: { toolErrors: 0, denied: 0, exitZero: 0, exitNonZero: 0, timedOut: 0, aborted: 0, signaled: 0, backgrounded: 0, unknownOutcomes: 0 },
+        })
+        while (state.statsByTurn.size > 8) state.statsByTurn.delete(state.statsByTurn.keys().next().value)
+      }
       return
     }
     if (event.type === 'tool/call') {
@@ -1202,21 +1249,24 @@ export function createSessionContextReader(options) {
           const callId = typeof msg.toolCallId === 'string' ? msg.toolCallId : ''
           const isError = msg.isError === true || data.error != null
           const errCode = typeof data.error?.code === 'string' ? data.error.code : ''
-          if (isError) {
-            if (/denied|reject|permission/iu.test(errCode)) stats.structured.denied += 1
-            else stats.structured.toolErrors += 1
-          }
           const liveEnum = callId !== '' ? state.liveToolResults.get(callId) : undefined
           if (liveEnum !== undefined) {
-            if (liveEnum.kind === 'exit-zero') stats.structured.exitZero += 1
+            if (liveEnum.kind === 'denied') stats.structured.denied += 1
+            else if (liveEnum.kind === 'tool-error') stats.structured.toolErrors += 1
+            else if (liveEnum.kind === 'exit-zero') stats.structured.exitZero += 1
             else if (liveEnum.kind === 'exit-nonzero') stats.structured.exitNonZero += 1
             else if (liveEnum.kind === 'timed-out') stats.structured.timedOut += 1
             else if (liveEnum.kind === 'aborted') stats.structured.aborted += 1
             else if (liveEnum.kind === 'signaled') stats.structured.signaled += 1
             else if (liveEnum.kind === 'backgrounded') stats.structured.backgrounded += 1
-            else if (liveEnum.kind === 'denied') stats.structured.denied += 1
-            else if (!isError) stats.structured.unknownOutcomes += 1
-          } else if (!isError) {
+            else if (isError) {
+              if (/denied|reject|permission/iu.test(errCode)) stats.structured.denied += 1
+              else stats.structured.toolErrors += 1
+            } else stats.structured.unknownOutcomes += 1
+          } else if (isError) {
+            if (/denied|reject|permission/iu.test(errCode)) stats.structured.denied += 1
+            else stats.structured.toolErrors += 1
+          } else {
             stats.structured.unknownOutcomes += 1
           }
         }
@@ -1244,10 +1294,11 @@ export function createSessionContextReader(options) {
     const session = getSession(anchor.sessionId)
     const isCurrent = () => {
       const live = getSession(anchor.sessionId)
-      if (session === undefined || session === null) return live === undefined || live === null || live === session || live.seq >= seq + 1
-      if (live !== session || live.seq < seq + 1) return false
+      if (live === undefined || live === null) return session === undefined || session === null
+      if (session !== undefined && session !== null && live !== session) return false
+      if (live.seq < seq + 1) return false
       const state = liveStates.get(live)
-      // 运行中观察到新的失效事件（新回合/用户消息/压缩/回退）即过期。
+      // 运行中观察到新的失效事件（新回合/用户消息/压缩/回退）即过期（包括冷会话变为活跃会话后）。
       if (state !== undefined && state.invalidatedAfter) return false
       return true
     }
@@ -1324,7 +1375,8 @@ export function createSessionContextReader(options) {
       return { ok: false, reason: 'stale-context' }
     }
     const events = Array.isArray(snapshot?.events) ? snapshot.events : []
-    const final = events.findLast((event) => event?.type === 'assistant/message')
+    const final = events.findLast((event) => event?.type === 'assistant/message' && event?.seq === verified.assistantSeq)
+      ?? events.findLast((event) => event?.type === 'assistant/message')
     const finalMessage = final?.data?.message
     if (
       final?.seq !== verified.assistantSeq || final?.data?.turn !== verified.turn || final?.data?.interrupted === true ||
@@ -1349,6 +1401,9 @@ export function createSessionContextReader(options) {
     const live = getSession(anchor.sessionId)
     const liveState = live === undefined || live === null ? undefined : liveStates.get(live)
     if (liveState !== undefined && liveState.statsByTurn.has(verified.turn)) stats = liveState.statsByTurn.get(verified.turn)
+    else if (liveState !== undefined && liveState.lastTurnEndSeq === anchor.completedEventSeq && liveState.currentTurn === verified.turn) {
+      stats = { toolCalls: 0, fileWrites: 0, testRuns: 0 }
+    }
     if (stats === null) {
       try {
         const log = await sessionQuery.readSession(anchor.sessionId)
@@ -1361,17 +1416,30 @@ export function createSessionContextReader(options) {
       ? readOptions.turnFactsMode
       : typeof config?.turnFactsMode === 'string' ? config.turnFactsMode : 'clues'
     const turnFacts = config?.includeTurnFacts === false ? '' : formatTurnFacts(stats, { mode: turnFactsMode })
-    const constraints = extractTurnConstraints(redacted, { evidenceStatus: 'readable' })
     const trimStrategy = readOptions?.trimStrategy === 'legacy' || config?.trimStrategy === 'legacy' ? 'legacy' : 'enhanced'
     const promptOptions = readOptions?.promptOptions
+    // Scale per-message char caps proportionally when user raises targetInputTokens / maxContextCodePoints (e.g. Quality preset).
+    const budgetScale = Math.max(
+      1,
+      Math.min(2.5, Math.max((Number(config.targetInputTokens) || 2000) / 2000, (Number(config.maxContextCodePoints) || 6000) / 6000)),
+    )
     // 裁剪。
     const trimmed = trimMessages(redacted, {
       maxMessages: config.contextMessages,
       maxCodePoints: config.maxContextCodePoints,
       targetInputTokens: config.targetInputTokens,
+      ...(budgetScale > 1 ? {
+        recentUserChars: Math.round(600 * budgetScale),
+        earlierUserChars: Math.round(300 * budgetScale),
+        finalAssistantChars: Math.round(1200 * budgetScale),
+        earlierAssistantChars: Math.round(600 * budgetScale),
+      } : {}),
       turnFacts,
       strategy: trimStrategy,
       promptOptions,
+    })
+    const constraints = extractTurnConstraints(redacted, {
+      evidenceStatus: trimmed.hardCapped === true ? 'truncated' : 'readable',
     })
     if (trimmed.messages.length === 0) return { ok: false, reason: 'empty-context' }
     const lastTrimmed = trimmed.messages[trimmed.messages.length - 1]
