@@ -5,7 +5,7 @@
 | 字段 | 值 |
 |---|---|
 | 包名 | `dsh-next-message-predictor` |
-| 版本 | `0.9.0`，2026-12-26 已打标签并推送。[GitHub Release](https://github.com/KungerChen/dsh-next-message-predictor/releases/tag/v0.9.0) · [变更日志](../CHANGELOG.md)。上一版 `0.8.0` 已于 2026-12-14 发布。[GitHub Release](https://github.com/KungerChen/dsh-next-message-predictor/releases/tag/v0.8.0) |
+| 版本 | `0.9.1`，2026-12-26 已打标签并推送。[GitHub Release](https://github.com/KungerChen/dsh-next-message-predictor/releases/tag/v0.9.1) · [变更日志](../CHANGELOG.md)。上一版 `0.9.0` 已于 2026-12-26 发布。[GitHub Release](https://github.com/KungerChen/dsh-next-message-predictor/releases/tag/v0.9.0) |
 | 目标 DSH | `>=0.2.2-rc.1 <0.4.0`（实测范围见 [兼容性](COMPATIBILITY.md)；已在 `0.2.2-rc.3`、`0.3.0-rc.2` 与 `0.3.0-rc.5` 上验证） |
 | 提示词版本 | `nmp-v4-short`（结果缓存键的一部分） |
 | 构建 | `scripts/build-client.mjs` 生成 `lib/client.js`、`lib/build-manifest.json` 和 `src/shared/build-id.js`。Host 入口为 `lib/index.js`。 |

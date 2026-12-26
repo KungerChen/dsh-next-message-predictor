@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/%E3%83%90%E3%83%BC%E3%82%B8%E3%83%A7%E3%83%B3-0.9.0-4d6bfe" alt="バージョン 0.9.0">
+  <img src="https://img.shields.io/badge/%E3%83%90%E3%83%BC%E3%82%B8%E3%83%A7%E3%83%B3-0.9.1-4d6bfe" alt="バージョン 0.9.1">
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.4.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.4.0">
   <img src="https://img.shields.io/badge/%E8%A8%80%E8%AA%9E-9-8250df" alt="言語 9">
   <img src="https://img.shields.io/badge/%E5%A4%96%E9%83%A8%E4%BE%9D%E5%AD%98-0-2ea44f" alt="外部依存 0">
