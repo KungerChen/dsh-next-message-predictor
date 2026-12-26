@@ -100,7 +100,9 @@ function isPredictorRequest(body) {
     return (
       text.includes('下一条用户消息预测器') ||
       text.includes('最可能亲自输入的下一条消息') ||
-      text.includes('只完成一次下一条用户消息预测')
+      text.includes('只完成一次下一条用户消息预测') ||
+      text.includes('next_user_message_prediction') ||
+      text.includes('Predict the exact next message')
     )
   } catch {
     return false

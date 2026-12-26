@@ -12,8 +12,9 @@
 //
 // 上限：条数、码点、估算 token；敏感信息先脱敏。所有截断显式标记。
 
-import { estimateEnvelopeTokens, estimateTokens, buildPredictionInput } from '../shared/prompt.js'
+import { detectConversationLanguage, estimateEnvelopeTokens, estimateTokens, buildPredictionInput } from '../shared/prompt.js'
 import { normalizePhraseKey, validateSuggestionText } from '../shared/output-validation.js'
+import { isAskingHighImpactApproval } from './semantic-filter.js'
 
 /**
  * 发送前遮蔽（保守；基于规则，不保证识别所有敏感信息，见 docs/PRIVACY.md）。
@@ -35,14 +36,15 @@ const SECRET_NAME =
   '(?:api[_-]?key|apikey|secret|private[_-]?key|access[_-]?key|password|passwd|passphrase|pwd|credential|(?:access|auth|refresh|session|id|bearer)[_-]?token|密码|口令|密钥|秘钥|令牌)'
 /** 赋值的值：到空白、引号、分隔标点或汉字为止，至少 4 个字符。 */
 const SECRET_VALUE = '[^\\s"\'“”‘’`,;，；。、）)\\u3400-\\u9fff]{4,}'
-// Exclude `_`, `.`, `-` in lookbehind and bound prefix length to prevent O(N^2) ReDoS on long punctuation runs.
+// Exclude `_`, `.`, `-` in lookbehind, allow JSON/quoted keys (optional closing quote before `:`),
+// and bound prefix length to prevent O(N^2) ReDoS on long punctuation runs.
 const ASSIGNMENT_RE = new RegExp(
-  `(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*(?:[:=：＝]|是|为)[ \\t]*["'“”‘’\`]?(${SECRET_VALUE})`,
+  `(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*(?:[:=：＝]|是|为)[ \\t]*["'“”‘’\`]?(${SECRET_VALUE})`,
   'giu',
 )
-/** 赋值右边这些写法不是秘密本身：字面量、占位符、对环境变量的引用或常见代码属性/调用表达式。 */
+/** 赋值右边这些写法不是秘密本身：字面量、占位符、TS/JS 类型名、环境变量引用或常见代码属性/调用表达式。 */
 const NOT_A_SECRET_VALUE =
-  /^(?:true|false|null|none|nil|undefined|required|optional|string|text|hidden|empty|yes|no|\*+|x{3,}|<[^>]*>?|\[[^\]]*\]?|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env\.\w+|os\.environ.*|env\..*|[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_.]*(?:\([^)]*\)?)?)$/iu
+  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|<[^>]*>?|\[[^\]]*\]?|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env\.\w+|os\.environ.*|env\..*|[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_.]*(?:\([^)]*\)?)?)$/iu
 
 /**
  * Bearer 后面这些词只是说明文字（“Bearer authentication”），不是令牌本身。
@@ -69,25 +71,37 @@ const REDACTION_RULES = [
   [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/gu, '[REDACTED_TOKEN]'],
   [/\bglpat-[A-Za-z0-9_-]{16,}\b/gu, '[REDACTED_TOKEN]'],
   [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/gu, '[REDACTED_TOKEN]'],
-  [/\bAKIA[0-9A-Z]{16}\b/gu, '[REDACTED_KEY]'],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/gu, '[REDACTED_KEY]'],
   [/\bAIza[0-9A-Za-z_-]{30,}\b/gu, '[REDACTED_KEY]'],
   [/\bhf_[A-Za-z0-9]{24,}\b/gu, '[REDACTED_TOKEN]'],
   [/\bnpm_[A-Za-z0-9]{30,}\b/gu, '[REDACTED_TOKEN]'],
+  // URL / 数据库连接串中的 Basic Auth 凭据（负向后行 + 1-15 字符 scheme 上界防 ReDoS）。
+  [
+    /(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/[^/\s:@]{0,64}:)([^@\s/]{3,})(@)/gu,
+    (match, prefix, _secret, suffix) => `${prefix}[REDACTED]${suffix}`,
+  ],
   // Bearer 令牌：纯字母令牌也要遮，但“Bearer authentication”这类说明文字不是令牌。
   [/\bBearer\s+([A-Za-z0-9._~+/=-]{8,})/giu, (match, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : 'Bearer [REDACTED]')],
-  // 名字 = 值。保留名字，只遮值。
-  [ASSIGNMENT_RE, (match, name, value) => (NOT_A_SECRET_VALUE.test(value) ? null : `${name}=[REDACTED]`)],
-  // token / cookie：值要么 ≥8 位且同时含字母和数字，要么是 ≥16 位的不透明串。
+  // 名字 = 值（支持 JSON 引号键；保留名字，只遮值；pwd 后接路径如 `/workspace/app` 不是密码）。
+  [
+    ASSIGNMENT_RE,
+    (match, name, value) => {
+      if (NOT_A_SECRET_VALUE.test(value)) return null
+      if (/^pwd$/iu.test(name) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(value)) return null
+      return `${name}=[REDACTED]`
+    },
+  ],
+  // token / cookie（含 JSON 引号键）：值要么 ≥8 位且同时含字母和数字，要么是 ≥16 位的不透明串。
   // 因此“输入 token: 1406”这类用量数字和“token=deepseek”这类短词不会被替换。
   [
-    /\b(token|cookie)\b[ \t]*[:=：＝][ \t]*["']?(?:(?=[^\s"',;]*[A-Za-z])(?=[^\s"',;]*[0-9])[^\s"',;]{8,}|[A-Za-z0-9_+/=.-]{16,})/giu,
+    /\b(token|cookie)\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*["']?(?:(?=[^\s"',;]*[A-Za-z])(?=[^\s"',;]*[0-9])[^\s"',;]{8,}|[A-Za-z0-9_+/=.-]{16,})/giu,
     (match, name) => `${name}=[REDACTED]`,
   ],
-  // key: 后面跟一长串不透明字符。
-  [/(?<![A-Za-z0-9_])(key)[ \t]*[:=：＝][ \t]*["']?[A-Za-z0-9_+/=.-]{24,}/giu, (match, name) => `${name}=[REDACTED]`],
-  // 邮箱，以及把 @ 写成 [at] / (at) / ＠ 的写法。
-  [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu, '[REDACTED_EMAIL]'],
-  [/\b[A-Za-z0-9._%+-]+[ \t]*(?:\[at\]|\(at\)|\{at\}|＠)[ \t]*[A-Za-z0-9-]+(?:[ \t]*(?:\.|\[dot\]|\(dot\))[ \t]*[A-Za-z0-9-]+)+/giu, '[REDACTED_EMAIL]'],
+  // key（含 JSON 引号键）: 后面跟一长串不透明字符。
+  [/(?<![A-Za-z0-9_])(key)["'“”‘’`]?[ \t]*[:=：＝][ \t]*["']?[A-Za-z0-9_+/=.-]{24,}/giu, (match, name) => `${name}=[REDACTED]`],
+  // 邮箱，以及把 @ 写成 [at] / (at) / ＠ 的写法（负向后行 + RFC 长度上界避免 O(N²) ReDoS）。
+  [/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}\b/gu, '[REDACTED_EMAIL]'],
+  [/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}[ \t]*(?:\[at\]|\(at\)|\{at\}|＠)[ \t]*[A-Za-z0-9-]{1,63}(?:[ \t]*(?:\.|\[dot\]|\(dot\))[ \t]*[A-Za-z0-9-]{1,63}){1,8}/giu, '[REDACTED_EMAIL]'],
   // 中国大陆居民身份证号（18 位，含合法的出生日期）与手机号。前后不能紧挨字母数字，
   // 这样时间戳、哈希和编号里的数字段不会命中。
   [/(?<![A-Za-z0-9])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![A-Za-z0-9])/gu, '[REDACTED_ID]'],
@@ -201,16 +215,16 @@ function looksLikeIdentifier(candidate) {
 function isPartOfUrlOrPath(text, offset, length) {
   const before = text.slice(Math.max(0, offset - 512), offset)
   if (/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s]*$/u.test(before)) return true
-  if (/[\\/:]$/u.test(before)) return true
+  if (/[\\/]$/u.test(before)) return true
   if (/[A-Za-z]:[\\/]$/u.test(before)) return true
   const after = text.slice(offset + length, offset + length + 6)
   return /^(\.[A-Za-z]{2,}|[\\/])/u.test(after)
 }
 
-/** 紧跟 sha256:/sha512:/md5:/digest/checksum/buildId 的公开摘要不应误遮。 */
+/** 紧跟 sha256:/sha256-/sha512-/md5:/digest/checksum/buildId 的公开摘要不应误遮。 */
 function isPublicHashContext(text, offset) {
   const before = text.slice(Math.max(0, offset - 32), offset)
-  return /(?:sha(?:256|512|1)|md5|digest|checksum|build[_-]?id|commit|etag)\s*[:=@#]\s*["'`]?$/iu.test(before)
+  return /(?:sha(?:256|512|384|1)|md5|digest|checksum|build[_-]?id|commit|etag|integrity)\s*[:=@#-]\s*["'`]?$/iu.test(before)
 }
 
 /** 脱敏一段文本；返回清理后的文本与命中次数。 */
@@ -230,8 +244,8 @@ export function redactSecrets(text) {
   }
   output = output.replace(BASE64_LIKE_RE, (match, offset) => {
     if (!looksLikeHighEntropySecret(match)) return match
-    // 普通驼峰标识符与 URL/路径段不是秘密。
-    if (looksLikeIdentifier(match) || isPartOfUrlOrPath(output, offset, match.length)) return match
+    // 普通驼峰标识符、公开 SRI/sha256 哈希与 URL/路径段不是秘密。
+    if (looksLikeIdentifier(match) || isPublicHashContext(output, offset) || isPartOfUrlOrPath(output, offset, match.length)) return match
     redactions += 1
     return '[REDACTED_SECRET]'
   })
@@ -240,13 +254,13 @@ export function redactSecrets(text) {
     redactions += 1
     return '[REDACTED_SECRET]'
   })
-  output = output.replace(BASE64URL_LIKE_RE, (match) => {
-    if (!looksLikeBase64UrlSecret(match)) return match
+  output = output.replace(BASE64URL_LIKE_RE, (match, offset) => {
+    if (!looksLikeBase64UrlSecret(match) || isPublicHashContext(output, offset) || /^sha(?:256|384|512|1)-/iu.test(match)) return match
     redactions += 1
     return '[REDACTED_SECRET]'
   })
   output = output.replace(SLASH_KEY_RE, (match, offset) => {
-    if (!looksLikeSlashKey(match) || isPartOfUrlOrPath(output, offset, match.length)) return match
+    if (!looksLikeSlashKey(match) || isPublicHashContext(output, offset) || isPartOfUrlOrPath(output, offset, match.length)) return match
     redactions += 1
     return '[REDACTED_SECRET]'
   })
@@ -464,66 +478,99 @@ export function extractTurnConstraints(messages, options = {}) {
       allowedScopes.clear()
       userAlreadyChose = false
     }
-    // 明确只读 / 暂不施工 / 不要改代码（含英文与中间 0-4 修饰字）
-    if (/(?:只评审|仅评审|先评审|暂不施工|先别施工|不要施工|(?:不要|别|先别|暂不|不准|禁止|不得|不)[\s\u4e00-\u9fff]{0,4}(?:动代码|改代码|修改代码|写代码)|代码先不动|只看方案|先给方案|\b(?:review\s+only|read[- ]?only|do\s+not\s+(?:edit|modify|change|touch)\s+(?:the\s+)?code|don['’]?t\s+(?:edit|modify|change|touch)\s+(?:the\s+)?code)\b)/iu.test(text)) {
-      restrictions.add('code')
-      restrictions.add('readonly')
-      allowedScopes.delete('code')
+    // Split by clause so conditional/hypothetical questions ("如果不改代码怎么修？") don't trigger false
+    // restrictions, and a negation in clause 2 ("可以改代码了，不过先别推送") does not veto unlocking clause 1!
+    const clauses = text.split(/[，,。；;！？!?\n]+/u).map((c) => c.trim()).filter(Boolean)
+    const isHypotheticalOrQuestion = (clause) => /^(?:如果|要是|假如|为什么|为啥|怎么|\b(?:if|why|what\s+if)\b)/iu.test(clause)
+    const hasClauseNegation = (clause) => /(?:不要|别|先别|暂不|不|未|还没|不能|不可|\b(?:don['’]?t|do\s+not|not\s+yet|never)\b)/iu.test(clause)
+    for (const clause of clauses) {
+      if (isHypotheticalOrQuestion(clause)) continue
+      // 明确只读 / 暂不施工 / 不要改代码（含中英混写）
+      if (/(?:只评审|仅评审|先评审|暂不施工|先别施工|不要施工|(?:不要|别|先别|暂不|不准|禁止|不得|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:动代码|改代码|修改代码|写代码)|代码先不动|只看方案|先给方案|\b(?:review\s+only|read[- ]?only|do\s+not\s+(?:edit|modify|change|touch)\s+(?:the\s+)?code|don['’]?t\s+(?:edit|modify|change|touch)\s+(?:the\s+)?code)\b)/iu.test(clause)) {
+        restrictions.add('code')
+        restrictions.add('readonly')
+        allowedScopes.delete('code')
+      }
+      if (/(?:(?:不要|别|先别|暂不|不准|禁止|不得)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,8}(?:改测试|修改测试|动测试)|\b(?:do\s+not|don['’]?t|never)\s+(?:edit|modify|touch|change)\s+(?:the\s+)?tests?\b)/iu.test(clause)) {
+        restrictions.add('test')
+        allowedScopes.delete('test')
+      }
+      if (/(?:(?:不要|别|先别|暂不|不准|禁止|不得)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,8}(?:改文档|修改文档|动文档)|\b(?:do\s+not|don['’]?t|never)\s+(?:edit|modify|touch|change)\s+(?:the\s+)?docs?\b)/iu.test(clause)) {
+        restrictions.add('doc')
+        allowedScopes.delete('doc')
+      }
+      if (/(?:只改测试|仅改测试|只允许按方案修改测试|仅允许改测试|\bonly\s+(?:edit|modify|update)\s+tests?\b)/iu.test(clause)) {
+        restrictions.add('code')
+        restrictions.delete('test')
+        allowedScopes.add('test')
+        allowedScopes.delete('code')
+      }
+      if (/(?:只改文档|仅改文档|只批准改文档|仅允许改文档|\bonly\s+(?:edit|modify|update)\s+docs?\b)/iu.test(clause)) {
+        restrictions.add('code')
+        restrictions.delete('doc')
+        allowedScopes.add('doc')
+        allowedScopes.delete('code')
+      }
+      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:推送|\bpush\b)|\b(?:do\s+not|don['’]?t|never)\s+(?:git\s+)?push\b)/iu.test(clause)) {
+        restrictions.add('push')
+        allowedScopes.delete('push')
+      }
+      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:提交|\bcommit\b)|\b(?:do\s+not|don['’]?t|never)\s+(?:git\s+)?commit\b)/iu.test(clause)) {
+        restrictions.add('commit')
+        allowedScopes.delete('commit')
+      }
+      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:发布|发版|上线|\bpublish\b|\brelease\b)|\b(?:do\s+not|don['’]?t|never)\s+(?:npm\s+)?(?:publish|release)\b)/iu.test(clause)) {
+        restrictions.add('publish')
+        allowedScopes.delete('publish')
+      }
+      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:部署|\bdeploy\b)|\b(?:do\s+not|don['’]?t|never)\s+deploy\b)/iu.test(clause)) {
+        restrictions.add('deploy')
+        allowedScopes.delete('deploy')
+      }
+      if (/(?:(?:不要|先别|别|暂不|不能|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:合并|合入|\bmerge\b)|\b(?:do\s+not|don['’]?t|never)\s+(?:git\s+)?merge\b)/iu.test(clause)) {
+        restrictions.add('merge')
+        allowedScopes.delete('merge')
+      }
+      if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}(?:删除|删掉|删|\bdelete\b|\bremove\b)|\b(?:do\s+not|don['’]?t|never)\s+(?:delete|remove)\b)/iu.test(clause)) {
+        restrictions.add('delete')
+        allowedScopes.delete('delete')
+      }
+      // 按子句明确解禁（代码 / 提交 / 推送 / 发布 / 部署 / 合并），仅对该子句自身校验无否定词且整句非问句。
+      if (!/[？?]$/u.test(text) && !hasClauseNegation(clause)) {
+        if (/(?:按批准的方案直接修改代码|按方案修改代码|现在开始施工|批准实施|可以改代码|可以修改代码|\b(?:go\s+ahead\s+and\s+edit|approved\s+to\s+edit|you\s+can\s+edit\s+(?:the\s+)?code)\b)/iu.test(clause)) {
+          restrictions.delete('code')
+          restrictions.delete('readonly')
+          allowedScopes.add('code')
+        }
+        if (/(?:可以|允许|批准|现在).{0,6}(?:提交|\bcommit\b)|\b(?:ok|approved|go\s+ahead)\s+to\s+commit\b/iu.test(clause)) {
+          restrictions.delete('commit')
+          allowedScopes.add('commit')
+        }
+        if (/(?:可以|允许|批准|现在).{0,8}(?:推送|\bpush\b)|\b(?:ok|approved|go\s+ahead)\s+to\s+push\b/iu.test(clause)) {
+          restrictions.delete('push')
+          allowedScopes.add('push')
+        }
+        if (/(?:可以|允许|批准|现在).{0,8}(?:发布|发版|上线|\bpublish\b|\brelease\b)|\b(?:ok|approved|go\s+ahead)\s+to\s+(?:publish|release)\b/iu.test(clause)) {
+          restrictions.delete('publish')
+          allowedScopes.add('publish')
+        }
+        if (/(?:可以|允许|批准|现在).{0,8}(?:部署|\bdeploy\b)|\b(?:ok|approved|go\s+ahead)\s+to\s+deploy\b/iu.test(clause)) {
+          restrictions.delete('deploy')
+          allowedScopes.add('deploy')
+        }
+        if (/(?:可以|允许|批准|现在).{0,8}(?:合并|合入|\bmerge\b)|\b(?:ok|approved|go\s+ahead)\s+to\s+merge\b/iu.test(clause)) {
+          restrictions.delete('merge')
+          allowedScopes.add('merge')
+        }
+      }
     }
-    if (/(?:只改测试|仅改测试|只允许按方案修改测试|仅允许改测试|\bonly\s+(?:edit|modify|update)\s+tests?\b)/iu.test(text)) {
-      restrictions.add('code')
-      restrictions.delete('test')
-      allowedScopes.add('test')
-      allowedScopes.delete('code')
-    }
-    if (/(?:只改文档|仅改文档|只批准改文档|仅允许改文档|\bonly\s+(?:edit|modify|update)\s+docs?\b)/iu.test(text)) {
-      restrictions.add('code')
-      restrictions.delete('doc')
-      allowedScopes.add('doc')
-      allowedScopes.delete('code')
-    }
-    if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\s\u4e00-\u9fff]{0,4}(?:推送|push)|\b(?:do\s+not|don['’]?t|never)\s+push\b)/iu.test(text)) {
-      restrictions.add('push')
-      allowedScopes.delete('push')
-    }
-    if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\s\u4e00-\u9fff]{0,4}提交|\b(?:do\s+not|don['’]?t|never)\s+commit\b)/iu.test(text)) {
-      restrictions.add('commit')
-      allowedScopes.delete('commit')
-    }
-    if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\s\u4e00-\u9fff]{0,4}(?:发布|发版|上线)|\b(?:do\s+not|don['’]?t|never)\s+(?:publish|release)\b)/iu.test(text)) {
-      restrictions.add('publish')
-      allowedScopes.delete('publish')
-    }
-    if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\s\u4e00-\u9fff]{0,4}部署|\b(?:do\s+not|don['’]?t|never)\s+deploy\b)/iu.test(text)) {
-      restrictions.add('deploy')
-      allowedScopes.delete('deploy')
-    }
-    if (/(?:(?:不要|先别|别|暂不|不能|禁止|不得|不准|切勿|先不)[\s\u4e00-\u9fff]{0,4}(?:合并|合入)|\b(?:do\s+not|don['’]?t|never)\s+merge\b)/iu.test(text)) {
-      restrictions.add('merge')
-      allowedScopes.delete('merge')
-    }
-    if (/(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\s\u4e00-\u9fff]{0,4}(?:删除|删掉|删)|\b(?:do\s+not|don['’]?t|never)\s+(?:delete|remove)\b)/iu.test(text)) {
-      restrictions.add('delete')
-      allowedScopes.delete('delete')
-    }
-    // 明确按批准范围改代码（解除只读/代码限制，但不解除未提及的推送/发布限制；防否定词与问句误解禁）
-    if (
-      /(?:按批准的方案直接修改代码|按方案修改代码|现在开始施工|批准实施|可以改代码|\b(?:go\s+ahead\s+and\s+edit|approved\s+to\s+edit)\b)/iu.test(text) &&
-      !/(?:不要|别|先别|暂不|不|未|还没|不能|不可|[？?]$|\b(?:don['’]?t|do\s+not|not\s+yet)\b)/iu.test(text)
-    ) {
-      restrictions.delete('code')
-      restrictions.delete('readonly')
-      allowedScopes.add('code')
-    }
-    if (/(?:就选|选方案|按方案|用方案|就第二个|就第[一二三四1234]项|选\s*[A-D]\b|\b(?:pick|choose|go\s+with)\s+(?:option\s*)?[A-D1-4]\b)/iu.test(text)) {
+    if (/(?:就选|选方案|按方案|用方案|就第二个|就第[一二三四1234]项|选\s*(?:第)?\s*[A-D1-4一二三四]\b|\b(?:pick|choose|go\s+with)\s+(?:option|approach|plan)?\s*[A-D1-4]\b)/iu.test(text)) {
       userAlreadyChose = true
     }
   }
 
   const lastAssistant = list.findLast((m) => m?.role === 'assistant')?.text ?? ''
-  const assistantAskingHighImpact =
-    /(?:(?:要|需要|是否|现在|帮我|可以|批准|要不要)[^。！？\n]{0,16})?(?:发布|推送|部署|上线|删除|合并|提交并推送|付款|对外发送)[^。！？\n]{0,12}(?:吗|么|\?|？)/u.test(lastAssistant) ||
-    /\b(?:should\s+i|shall\s+i|want\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to))\b[^.!?\n]{0,40}\b(?:push|publish|deploy|delete|merge|submit|pay)\b[^.!?\n]{0,20}\?/iu.test(lastAssistant)
+  const assistantAskingHighImpact = isAskingHighImpactApproval(lastAssistant)
   const assistantAskingChoice = CHOICE_PROMPT_RE.test(lastAssistant)
   const assistantAskingOrdinaryContinue = !assistantAskingHighImpact && /(?:继续.*吗|要继续吗|跑测试吗|需要.*检查吗|\b(?:want\s+me\s+to\s+run\s+tests|should\s+i\s+continue)\b)/iu.test(lastAssistant)
   return {
@@ -537,10 +584,48 @@ export function extractTurnConstraints(messages, options = {}) {
   }
 }
 
+const RESTRICTION_LABELS_ZH = {
+  code: '不改代码',
+  readonly: '只读评审',
+  push: '不推送',
+  commit: '不提交',
+  publish: '不发布',
+  deploy: '不部署',
+  merge: '不合并',
+  delete: '不删除',
+  test: '不改测试',
+  doc: '不改文档',
+}
+const RESTRICTION_LABELS_EN = {
+  code: 'no code edits',
+  readonly: 'read-only review',
+  push: 'no push',
+  commit: 'no commit',
+  publish: 'no publish',
+  deploy: 'no deploy',
+  merge: 'no merge',
+  delete: 'no delete',
+  test: 'no test edits',
+  doc: 'no doc edits',
+}
+
+/** 将当前有效限制格式化为精简的 1 行事实提示，前置喂给预测模型减少事后误触发与空建议。 */
+export function formatActiveRestrictions(restrictions, lang = 'zh') {
+  if (!(restrictions instanceof Set) || restrictions.size === 0) return ''
+  const map = lang === 'en' ? RESTRICTION_LABELS_EN : RESTRICTION_LABELS_ZH
+  const items = []
+  for (const key of restrictions) {
+    if (key === 'readonly' && restrictions.has('code')) continue
+    if (map[key]) items.push(map[key])
+  }
+  if (items.length === 0) return ''
+  return lang === 'en' ? items.join(', ') : items.join('、')
+}
+
 const TRUNCATION_MARKER = '\n[…内容因长度限制被截断…]\n'
 
-/** 识别单条长消息中不可丢弃的限制、否定、失败结论或编号选项片段（N03 / F02 / R14 / R34）。 */
-const CRITICAL_CLAUSE_RE = /(?:不要|先别|别|暂不|暂不要|禁止|不得|不准|不能合并|只评审|只改|仅改|测试失败|失败|报错|方案\s*[A-D1-4]|选项\s*[A-D1-4]|(?:^|[。；;\n])\s*[1-4][.、)])/u
+/** 识别单条长消息中不可丢弃的限制、否定、失败结论、报错行或编号选项片段（中英文，N03 / F02 / R14 / R34）。 */
+const CRITICAL_CLAUSE_RE = /(?:不要|先别|别|暂不|暂不要|禁止|不得|不准|不能合并|只评审|只改|仅改|测试失败|失败|报错|方案\s*[A-D1-4]|选项\s*[A-D1-4]|(?:^|[。；;\n])\s*[1-4][.、)]|\b(?:do\s+not|don['’]?t|never|review\s+only|read[- ]?only|failed|failing|error:|assertionerror|typeerror|exit\s+code\s+[1-9]|option\s+[A-D1-4]|step\s+[1-4])\b|FAIL\s+\S)/iu
 
 /** 按 grapheme 截断；保留开头与结尾，中间放显式标记。 */
 function truncateText(text, maxGraphemes, headRatio) {
@@ -556,8 +641,8 @@ function truncateText(text, maxGraphemes, headRatio) {
 }
 
 /**
- * N03 关键证据保底截断：当长消息中段包含用户限制、失败结论或被引用列表时，
- * 优先保住中段关键短句再分配头尾，避免中段“暂时不要发布”“两项测试失败，不能合并”被切掉（R14/R34）。
+ * N03 关键证据保底截断：当长消息中段包含用户限制、失败结论、报错行或被引用列表时，
+ * 优先保住中段最新关键短句再分配头尾，避免中段“暂时不要发布”“两项测试失败，不能合并”“FAIL auth.test.js”被切掉（R14/R34）。
  */
 function smartTruncateText(text, maxGraphemes, headRatio) {
   const chars = Array.from(text)
@@ -572,7 +657,7 @@ function smartTruncateText(text, maxGraphemes, headRatio) {
   if (!CRITICAL_CLAUSE_RE.test(middle)) {
     return truncateText(text, maxGraphemes, headRatio)
   }
-  // Extract compact critical clauses from middle (split by sentence boundary)
+  // Extract compact critical clauses from middle (split by sentence/line boundary)
   const sentences = middle.split(/(?<=[。！？.!?\n；;])/u).map((s) => s.trim()).filter(Boolean)
   const critical = sentences.filter((s) => CRITICAL_CLAUSE_RE.test(s))
   if (critical.length === 0) return truncateText(text, maxGraphemes, headRatio)
@@ -580,7 +665,8 @@ function smartTruncateText(text, maxGraphemes, headRatio) {
   const midChars = Array.from(preservedMid)
   const usable = Math.max(4, total - markerLen * 2)
   const midCap = Math.min(midChars.length, Math.max(16, Math.floor(usable * 0.4)))
-  const midSlice = midChars.slice(0, midCap).join('')
+  // Keep the TAIL of critical clauses so the latest constraint/error revision wins when middle has multiple matches.
+  const midSlice = midChars.length > midCap ? midChars.slice(midChars.length - midCap).join('') : preservedMid
   const rem = Math.max(2, usable - midCap)
   const newHead = Math.max(1, Math.floor(rem * headRatio))
   const newTail = Math.max(1, rem - newHead)
@@ -590,19 +676,19 @@ function smartTruncateText(text, maxGraphemes, headRatio) {
   }
 }
 
-/** 用户消息是否带有需要跨轮保留的约束/限制/决策。 */
+/** 用户消息是否带有需要跨轮保留的约束/限制/决策（中英文）。 */
 function hasRestrictionOrDecision(text) {
-  return typeof text === 'string' && /(?:不要|先别|别|暂不|暂不要|禁止|不得|不准|只评审|仅评审|只改|仅改|只看|只允许|先给方案|先跑.*再|选方案|就第|按方案)/u.test(text)
+  return typeof text === 'string' && /(?:不要|先别|别|暂不|暂不要|禁止|不得|不准|只评审|仅评审|只改|仅改|只看|只允许|先给方案|先跑.*再|选方案|就第|按方案|\b(?:do\s+not|don['’]?t|never|review\s+only|read[- ]?only|only\s+(?:edit|update)|go\s+with\s+option)\b)/iu.test(text)
 }
 
-/** 最近用户消息是否在回指前文助手给出的选项/列表/方案（R34 镜像测试）。 */
+/** 最近用户消息是否在回指前文助手给出的选项/列表/方案（R34 镜像测试，中英文）。 */
 function referencesEarlierAssistantList(text) {
-  return typeof text === 'string' && /(?:第[一二三四1234]项|第[一二三四1234]个|方案\s*[A-D1-4]|选项\s*[A-D1-4]|按这个来|继续|就这个|上述|上面|前面)/iu.test(text)
+  return typeof text === 'string' && /(?:第[一二三四1234]项|第[一二三四1234]个|方案\s*[A-D1-4]|选项\s*[A-D1-4]|按这个来|继续|就这个|上述|上面|前面|\b(?:option\s*[A-D1-4]|approach\s*[A-D1-4]|step\s*[1-4]|item\s*[1-4]|first\s+one|second\s+one|above|previous)\b)/iu.test(text)
 }
 
-/** 助手回复是否包含结构化选项列表或关键失败/验收结论。 */
+/** 助手回复是否包含结构化选项列表或关键失败/验收结论（中英文）。 */
 function hasReferencedListOrConclusion(text) {
-  return typeof text === 'string' && /(?:(?:^|\n)\s*[1-4A-D][.、):：]|方案\s*[A-D1-4]|选项\s*[A-D1-4]|测试失败|不能合并|待确认|未通过)/u.test(text)
+  return typeof text === 'string' && /(?:(?:^|\n)\s*[1-4A-D][.、):：]|方案\s*[A-D1-4]|选项\s*[A-D1-4]|测试失败|不能合并|待确认|未通过|\b(?:option\s*[A-D1-4]|approach\s*[A-D1-4]|failed|error:|assertionerror|do\s+not\s+merge)\b)/iu.test(text)
 }
 
 /** 按回合切分消息：assistant 结束一个回合；同回合多条用户消息合并保留。 */
@@ -676,7 +762,7 @@ export function trimMessages(messages, limits) {
       tail.unshift({ role: turns[i].user === null ? 'assistant' : 'user', text: clipped.text })
       codePoints += Array.from(clipped.text).length
     }
-    const input = buildPredictionInput(tail, { turnFacts: limits?.turnFacts })
+    const input = buildPredictionInput(tail, { turnFacts: limits?.turnFacts, conversationLanguage: limits?.conversationLanguage })
     return {
       messages: tail,
       input,
@@ -701,7 +787,7 @@ export function trimMessages(messages, limits) {
   }
 
   function measure(candidates) {
-    const input = buildPredictionInput(candidates, { turnFacts: limits?.turnFacts })
+    const input = buildPredictionInput(candidates, { turnFacts: limits?.turnFacts, conversationLanguage: limits?.conversationLanguage })
     return {
       input,
       estimatedTokens: estimateEnvelopeTokens(input, promptOptions),
@@ -937,10 +1023,10 @@ export function isInvalidatingEvent(event) {
   return /compact|rewind|rollback|branch\/fork|branch\/switch/u.test(event.type)
 }
 
-const FILE_WRITE_TOOLS = /^(?:edit|write|write_file|apply_patch|patch|str_replace|str_replace_editor|multi_edit|create_file|delete_file)$/iu
+const FILE_WRITE_TOOLS = /^(?:edit|edit_file|write|write_file|write_to_file|apply_patch|patch|str_replace|str_replace_editor|replace_file_content|multi_replace_file_content|multi_edit|create_file|delete_file|notebook_edit)$/iu
 const SHELL_TOOLS = /^(?:shell|bash|pwsh|powershell|run_command|exec|terminal|cmd|run_shell)$/iu
 const READ_ONLY_TOOLS = /^(?:read|read_file|view_file|cat|grep|search|find|ls|list_dir|glob)$/iu
-const TEST_RUNNER_CMD_RE = /(?:^|[;&|(\s])(?:npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|bun\s+test|npx\s+(?:jest|vitest|mocha)|jest|vitest|pytest|python3?\s+-m\s+(?:unittest|pytest)|go\s+test|cargo\s+test|dotnet\s+test|mvn\s+test|gradle\s+test|node\s+--test)\b/iu
+const TEST_RUNNER_CMD_RE = /(?:^|[;&|(\s])(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)|npx\s+(?:jest|vitest|mocha|tsc|eslint|playwright)|jest|vitest|pytest|python3?\s+-m\s+(?:unittest|pytest)|go\s+test|cargo\s+(?:test|check)|dotnet\s+test|mvn\s+test|gradle\s+test|node\s+--test|tsc\b|eslint\b|ruff\b|mypy\b|playwright\b|make\s+(?:test|check))\b/iu
 const PURE_PRINT_CMD_RE = /^\s*(?:echo|printf|write-output|write-host|print)\b/iu
 
 /** 提取 shell 工具里的实际命令字符串（不解析非 shell 工具的文件路径/正文）。 */
@@ -1407,17 +1493,26 @@ export function createSessionContextReader(options) {
     if (stats === null) {
       try {
         const log = await sessionQuery.readSession(anchor.sessionId)
-        if (Array.isArray(log?.events)) stats = summarizeTurn(log.events, verified.turn)
+        if (Array.isArray(log?.events)) stats = summarizeTurn(log.events, verified.turn, { liveToolResults: liveState?.liveToolResults })
       } catch {
         stats = null
       }
     }
+    const conversationLanguage = detectConversationLanguage(redacted)
+    const preConstraints = extractTurnConstraints(redacted, { evidenceStatus: 'readable' })
+    const activeRestrictionsText = formatActiveRestrictions(preConstraints.restrictions, conversationLanguage)
     const turnFactsMode = typeof readOptions?.turnFactsMode === 'string'
       ? readOptions.turnFactsMode
       : typeof config?.turnFactsMode === 'string' ? config.turnFactsMode : 'clues'
-    const turnFacts = config?.includeTurnFacts === false ? '' : formatTurnFacts(stats, { mode: turnFactsMode })
+    const baseTurnFacts = config?.includeTurnFacts === false ? '' : formatTurnFacts(stats, { mode: turnFactsMode })
+    const constraintNote = activeRestrictionsText !== ''
+      ? (conversationLanguage === 'en' ? `Active restrictions: ${activeRestrictionsText}.` : `当前仍有效的限制：${activeRestrictionsText}。`)
+      : ''
+    const turnFacts = [baseTurnFacts, constraintNote].filter(Boolean).join(' ')
     const trimStrategy = readOptions?.trimStrategy === 'legacy' || config?.trimStrategy === 'legacy' ? 'legacy' : 'enhanced'
     const promptOptions = readOptions?.promptOptions
+      ? { ...readOptions.promptOptions, conversationLanguage }
+      : { conversationLanguage }
     // Scale per-message char caps proportionally when user raises targetInputTokens / maxContextCodePoints (e.g. Quality preset).
     const budgetScale = Math.max(
       1,
@@ -1435,12 +1530,14 @@ export function createSessionContextReader(options) {
         earlierAssistantChars: Math.round(600 * budgetScale),
       } : {}),
       turnFacts,
+      conversationLanguage,
       strategy: trimStrategy,
       promptOptions,
     })
-    const constraints = extractTurnConstraints(redacted, {
+    const constraints = {
+      ...preConstraints,
       evidenceStatus: trimmed.hardCapped === true ? 'truncated' : 'readable',
-    })
+    }
     if (trimmed.messages.length === 0) return { ok: false, reason: 'empty-context' }
     const lastTrimmed = trimmed.messages[trimmed.messages.length - 1]
     if (lastTrimmed.role !== 'assistant') return { ok: false, reason: 'no-final-assistant-text' }
@@ -1455,6 +1552,8 @@ export function createSessionContextReader(options) {
       messages: trimmed.messages,
       fullMessages: redacted,
       constraints,
+      activeRestrictionsText,
+      conversationLanguage,
       input: trimmed.input,
       modelSelection,
       truncated: trimmed.truncated,

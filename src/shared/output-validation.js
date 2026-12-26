@@ -20,9 +20,14 @@ export function countGraphemes(text) {
 
 const CONTROL_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F-\u009F]/u
 const PROTOCOL_MARKER_RE = /<\|[^>]*\|>/u
-// Match actual HTML/XML markup tags (e.g. <b>, <div>, <script>, <img src=...>) without rejecting
-// TypeScript generics (`Promise<string>`, `Map<string, number>`) or boolean expressions (`x<y && y>0`).
-const HTML_TAG_RE = /(?<![A-Za-z0-9_])<\/?(?:a|abbr|address|article|aside|audio|b|base|bdi|bdo|blockquote|body|br|button|canvas|caption|cite|code|col|colgroup|data|datalist|dd|del|details|dfn|dialog|div|dl|dt|em|embed|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|i|iframe|img|input|ins|kbd|label|legend|li|link|main|map|mark|meta|meter|nav|noscript|object|ol|optgroup|option|output|p|param|picture|pre|progress|q|rp|rt|ruby|s|samp|script|section|select|small|source|span|strong|style|sub|summary|sup|svg|table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|track|u|ul|var|video|wbr)\b[^>]*>/iu
+// Match actual HTML/XML markup tags (e.g. <b>, <div>, <script>, <img src=...>, <input type="text">)
+// without rejecting TypeScript generics (`Promise<string>`), boolean comparisons (`len() <i && j > 0`),
+// or CLI placeholders (`--input <input>`).
+const HTML_TAG_NAMES = 'a|abbr|address|article|aside|audio|b|base|bdi|bdo|blockquote|body|br|button|canvas|caption|cite|code|col|colgroup|data|datalist|dd|del|details|dfn|dialog|div|dl|dt|em|embed|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|i|iframe|img|input|ins|kbd|label|legend|li|link|main|map|mark|meta|meter|nav|noscript|object|ol|optgroup|option|output|p|param|picture|pre|progress|q|rp|rt|ruby|s|samp|script|section|select|small|source|span|strong|style|sub|summary|sup|svg|table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|track|u|ul|var|video|wbr'
+const HTML_TAG_RE = new RegExp(
+  `(?<![A-Za-z0-9_])(?:<\\/(?:${HTML_TAG_NAMES})\\s*>|<(?:${HTML_TAG_NAMES})(?:\\s+[A-Za-z_:][\\w:.-]*(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s"'=<>\`&|]+))?)+\\s*\\/?>|(?<!(?:--[A-Za-z0-9_-]{1,32}\\s))<(?:${HTML_TAG_NAMES})\\s*\\/?>)`,
+  'iu',
+)
 
 /** Unwrap ONLY a clean full-response markdown JSON fence (and optional UTF-8 BOM). */
 function unwrapJsonEnvelope(raw) {
@@ -47,7 +52,7 @@ export function parsePredictionJson(raw, options) {
   const maxGraphemes =
     options !== undefined && typeof options.maxGraphemes === 'number' ? options.maxGraphemes : 160
   if (typeof raw !== 'string') return { ok: false, reason: 'response-not-string' }
-  const text = raw.replace(/^\uFEFF/u, '').trim()
+  const text = options?.allowFence === true ? unwrapJsonEnvelope(raw) : raw.replace(/^\uFEFF/u, '').trim()
   if (text === '') return { ok: false, reason: 'empty-response' }
   if (text.length > 8192) return { ok: false, reason: 'response-too-large' }
   let parsed

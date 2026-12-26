@@ -62,7 +62,14 @@ export function buildMainPrefixRequest(input) {
     earlier = [],
     trigger = 'auto',
     maxPrefixTokens,
+    expectedFinalText = '',
+    conversationLanguage = 'zh',
+    activeConstraints = '',
   } = input ?? {}
+
+  if (route?.source === 'fallback-session') {
+    return { ok: false, reason: 'prefix-ineligible:fallback-route' }
+  }
 
   if (!session || typeof session.deriveMessages !== 'function') {
     return { ok: false, reason: 'prefix-ineligible:no-live-session' }
@@ -93,7 +100,14 @@ export function buildMainPrefixRequest(input) {
       ? { provider: lastAssistant.source.provider, model: lastAssistant.source.model }
       : null
 
-  // Count committed final assistant message appearances by event identity (never duplicate!).
+  // Require the trailing derived message itself to be the committed final assistant answer (never accept
+  // stale history where a newer user message already follows the expectedSeq assistant message!).
+  const trailing = derived.at(-1)
+  const trailingText = typeof trailing?.content === 'string'
+    ? trailing.content.trim()
+    : Array.isArray(trailing?.content)
+      ? trailing.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('').trim()
+      : ''
   const expectedSeq = verification?.assistantSeq
   const hasSeqTags = derived.some((m) => m?.role === 'assistant' && (typeof m.seq === 'number' || typeof m.sourceEventSeq === 'number'))
   let finalAnswerCount = 0
@@ -103,12 +117,23 @@ export function buildMainPrefixRequest(input) {
         finalAnswerCount += 1
       }
     }
-    // Only fall back to the trailing assistant message when derived messages carry no seq tags at all
-    // AND the trailing message actually has non-empty assistant text (never accept stale seq-tagged history!).
-    if (finalAnswerCount === 0 && !hasSeqTags && hasAssistantText(derived.at(-1))) {
+    if (finalAnswerCount > 0) {
+      // Matched message MUST be the trailing message with non-empty text.
+      const trailingMatchesSeq = trailing?.role === 'assistant' && (trailing.seq === expectedSeq || trailing.sourceEventSeq === expectedSeq)
+      if (!trailingMatchesSeq || trailingText === '') {
+        return { ok: false, reason: 'prefix-ineligible:stale-derived-tail' }
+      }
+    } else if (!hasSeqTags && trailing?.role === 'assistant' && trailingText !== '') {
+      // Plain {role, content} derived history without seq tags: verify trailing text matches verified answer if provided.
+      if (typeof expectedFinalText === 'string' && expectedFinalText.trim() !== '' && trailingText !== expectedFinalText.trim()) {
+        return { ok: false, reason: 'prefix-ineligible:stale-derived-tail' }
+      }
       finalAnswerCount = 1
     }
-  } else if (hasAssistantText(derived.at(-1))) {
+  } else if (trailing?.role === 'assistant' && trailingText !== '') {
+    if (typeof expectedFinalText === 'string' && expectedFinalText.trim() !== '' && trailingText !== expectedFinalText.trim()) {
+      return { ok: false, reason: 'prefix-ineligible:stale-derived-tail' }
+    }
     finalAnswerCount = 1
   }
   if (finalAnswerCount !== 1) {
@@ -130,7 +155,7 @@ export function buildMainPrefixRequest(input) {
     return { ok: false, reason: `prefix-ineligible:${eligibility.reason}` }
   }
 
-  const tailText = buildTailPredictionPrompt({ maxChars: maxPromptChars, candidates, trigger, earlier })
+  const tailText = buildTailPredictionPrompt({ maxChars: maxPromptChars, candidates, trigger, earlier, conversationLanguage, activeConstraints })
   const tailMessage = { role: 'user', content: [{ type: 'text', text: tailText }] }
   const messages = [...derived, tailMessage]
   const system = typeof header?.system === 'string' ? header.system : undefined

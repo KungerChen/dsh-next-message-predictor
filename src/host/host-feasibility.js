@@ -88,16 +88,38 @@ export function validateToolPairs(messages) {
     if (msg === null || typeof msg !== 'object') return { ok: false, reason: 'invalid-message' }
     const role = msg.role
     const blocks = Array.isArray(msg.content) ? msg.content : []
-    if (role === 'tool' || role === 'tool-result') {
-      const id = typeof msg.toolCallId === 'string' && msg.toolCallId !== ''
-        ? msg.toolCallId
-        : typeof blocks.find((b) => b?.type === 'tool-result')?.toolCallId === 'string'
-          ? blocks.find((b) => b?.type === 'tool-result').toolCallId
-          : typeof blocks.find((b) => b?.type === 'tool-result')?.callId === 'string'
-            ? blocks.find((b) => b?.type === 'tool-result').callId
-            : ''
-      if (id === '' || !pendingCalls.has(id)) return { ok: false, reason: 'orphan-tool-result', index: i }
-      pendingCalls.delete(id)
+    const toolResultBlocks = blocks.filter((b) => b?.type === 'tool-result')
+    if (role === 'tool' || role === 'tool-result' || toolResultBlocks.length > 0) {
+      const ids = []
+      if (toolResultBlocks.length > 0) {
+        for (const tr of toolResultBlocks) {
+          const tid = typeof tr.toolCallId === 'string' && tr.toolCallId !== ''
+            ? tr.toolCallId
+            : typeof tr.callId === 'string' && tr.callId !== ''
+              ? tr.callId
+              : typeof tr.tool_call_id === 'string' && tr.tool_call_id !== ''
+                ? tr.tool_call_id
+                : typeof tr.tool_use_id === 'string' && tr.tool_use_id !== ''
+                  ? tr.tool_use_id
+                  : ''
+          if (tid === '') return { ok: false, reason: 'orphan-tool-result', index: i }
+          ids.push(tid)
+        }
+      } else {
+        const fallbackId = typeof msg.toolCallId === 'string' && msg.toolCallId !== ''
+          ? msg.toolCallId
+          : typeof msg.callId === 'string' && msg.callId !== ''
+            ? msg.callId
+            : typeof msg.tool_call_id === 'string' && msg.tool_call_id !== ''
+              ? msg.tool_call_id
+              : ''
+        if (fallbackId !== '') ids.push(fallbackId)
+      }
+      if (ids.length === 0) return { ok: false, reason: 'orphan-tool-result', index: i }
+      for (const id of ids) {
+        if (!pendingCalls.has(id)) return { ok: false, reason: 'orphan-tool-result', index: i }
+        pendingCalls.delete(id)
+      }
       continue
     }
     if (pendingCalls.size > 0) {
@@ -124,24 +146,40 @@ export function validateToolPairs(messages) {
  * Check whether a message array contains unsupported blocks for Stage 1–3 main-prefix reuse
  * (§05 condition 4: rejects images, attachments, file references, opaque replay/reasoning blocks).
  */
+function inspectBlockArraySafety(blocks, depth = 0) {
+  if (depth > 4) return { ok: false, reason: 'nested-block-too-deep' }
+  for (const block of blocks) {
+    if (block === null || typeof block !== 'object') return { ok: false, reason: 'invalid-block' }
+    if (block.type === 'image' || block.type === 'file' || block.type === 'attachment') {
+      return { ok: false, reason: `unsupported-block:${block.type}` }
+    }
+    if (block.type === 'reasoning' || block.type === 'thinking') {
+      return { ok: false, reason: 'hidden-reasoning-block' }
+    }
+    if (block.type !== 'text' && block.type !== 'tool-call' && block.type !== 'tool-result') {
+      return { ok: false, reason: `unsupported-block:${String(block.type)}` }
+    }
+    // Recursively inspect nested content inside tool-result blocks so screenshots/files/PDFs cannot leak into text-only prefix.
+    if (block.type === 'tool-result' && Array.isArray(block.content)) {
+      const nested = inspectBlockArraySafety(block.content, depth + 1)
+      if (!nested.ok) return nested
+    }
+  }
+  return { ok: true }
+}
+
 export function inspectPrefixContentSafety(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return { ok: false, reason: 'empty-history' }
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i]
     if (msg === null || typeof msg !== 'object') return { ok: false, reason: 'invalid-message' }
     if (msg.replay !== undefined && msg.replay !== null) return { ok: false, reason: 'opaque-replay-metadata' }
-    const blocks = Array.isArray(msg.content) ? msg.content : []
-    for (const block of blocks) {
-      if (block === null || typeof block !== 'object') return { ok: false, reason: 'invalid-block' }
-      if (block.type === 'image' || block.type === 'file' || block.type === 'attachment') {
-        return { ok: false, reason: `unsupported-block:${block.type}` }
-      }
-      if (block.type === 'reasoning' || block.type === 'thinking') {
-        return { ok: false, reason: 'hidden-reasoning-block' }
-      }
-      if (block.type !== 'text' && block.type !== 'tool-call' && block.type !== 'tool-result') {
-        return { ok: false, reason: `unsupported-block:${String(block.type)}` }
-      }
+    if (typeof msg.content !== 'string' && !Array.isArray(msg.content)) {
+      return { ok: false, reason: 'invalid-content' }
+    }
+    if (Array.isArray(msg.content)) {
+      const safe = inspectBlockArraySafety(msg.content, 0)
+      if (!safe.ok) return safe
     }
   }
   const pairCheck = validateToolPairs(messages)

@@ -205,7 +205,7 @@ export function createPredictorService(options) {
       trimStrategy: runtimeOptions.trimStrategy ?? (config?.trimStrategy === 'legacy' ? 'legacy' : 'enhanced'),
       promptVariant: runtimeOptions.promptVariant === 'v3' ? 'v3' : 'v4-short',
       maxPromptChars: Number.isInteger(runtimeOptions.maxPromptChars) && runtimeOptions.maxPromptChars > 0 ? runtimeOptions.maxPromptChars : defaultMaxPromptChars,
-      turnFactsMode: typeof runtimeOptions.turnFactsMode === 'string' ? runtimeOptions.turnFactsMode : 'clues',
+      turnFactsMode: typeof runtimeOptions.turnFactsMode === 'string' ? runtimeOptions.turnFactsMode : 'structured',
       strictSingleField: runtimeOptions.strictSingleField !== false,
       mainPrefixEnabled,
       mainPrefixDataAuthorized,
@@ -610,8 +610,11 @@ export function createPredictorService(options) {
       }
     }
     // “换一条”：仅取同一回合内仍未过期且宿主仍认可有效的模型候选（N04 / N18 / R10 / R44）。
+    const conversationLanguage = context.conversationLanguage === 'en' ? 'en' : 'zh'
+    const langPromptOptions = { ...promptOptions, conversationLanguage }
+    const langBasePromptOptions = { ...basePromptOptions, conversationLanguage }
     const earlier = request.trigger === 'manual' ? validOfferedTexts(turnKeyFor(request)) : []
-    const manualSuffix = request.trigger === 'manual' ? buildManualSuffix(earlier, { candidates: candidateCount }) : ''
+    const manualSuffix = request.trigger === 'manual' ? buildManualSuffix(earlier, { candidates: candidateCount, conversationLanguage }) : ''
     const effectiveMaxOutput = Math.max(1, Number(preparedHandle?.config?.maxTokens ?? callConfig.maxOutputTokens) || 256)
     const targetInputTokens = Number(config.targetInputTokens) > 0 ? Number(config.targetInputTokens) : 0
     // §05 Main-session prefix path (auto & manual, strictly pre-dispatch checked, zero post-dispatch fallback retries).
@@ -623,6 +626,7 @@ export function createPredictorService(options) {
     )
     let mainPrefixReq = null
     if (strat.mainPrefixEnabled) {
+      const expectedFinalText = Array.isArray(context.fullMessages) ? (context.fullMessages.at(-1)?.text ?? '') : (context.messages.at(-1)?.text ?? '')
       const mp = buildMainPrefixRequest({
         session: getSession(request.anchor.sessionId),
         anchor: request.anchor,
@@ -637,6 +641,9 @@ export function createPredictorService(options) {
         trigger: request.trigger,
         earlier,
         maxPrefixTokens: mainPrefixCap,
+        expectedFinalText,
+        conversationLanguage,
+        activeConstraints: context.activeRestrictionsText ?? '',
       })
       if (mp.ok) {
         mainPrefixReq = mp.request
@@ -653,9 +660,9 @@ export function createPredictorService(options) {
     }
     let baseInput = context.input
     let input = request.trigger === 'manual' ? `${baseInput}${manualSuffix}` : baseInput
-    const system = mainPrefixReq !== null ? mainPrefixReq.system : buildSystemPrompt(promptOptions)
-    const defaultSystemTokens = estimateTokens(buildSystemPrompt(basePromptOptions))
-    const actualSystemTokens = estimateTokens(buildSystemPrompt(promptOptions))
+    const system = mainPrefixReq !== null ? mainPrefixReq.system : buildSystemPrompt(langPromptOptions)
+    const defaultSystemTokens = estimateTokens(buildSystemPrompt(langBasePromptOptions))
+    const actualSystemTokens = estimateTokens(buildSystemPrompt(langPromptOptions))
     const manualExtraTokens = Math.max(0, actualSystemTokens - defaultSystemTokens) + estimateTokens(manualSuffix)
     let finalInputTokens = mainPrefixReq !== null
       ? mainPrefixReq.estimatedInputTokens
@@ -665,13 +672,24 @@ export function createPredictorService(options) {
     if (mainPrefixReq === null && targetInputTokens > 0 && finalInputTokens > targetInputTokens && manualExtraTokens > 0 && Array.isArray(context.fullMessages)) {
       const adjustedTarget = targetInputTokens - manualExtraTokens
       if (adjustedTarget >= 200) {
+        const budgetScale = Math.max(
+          1,
+          Math.min(2.5, Math.max((Number(config.targetInputTokens) || 2000) / 2000, (Number(config.maxContextCodePoints) || 6000) / 6000)),
+        )
         const retrimmed = trimMessages(context.fullMessages, {
           maxMessages: config.contextMessages,
           maxCodePoints: config.maxContextCodePoints,
           targetInputTokens: adjustedTarget,
+          ...(budgetScale > 1 ? {
+            recentUserChars: Math.round(600 * budgetScale),
+            earlierUserChars: Math.round(300 * budgetScale),
+            finalAssistantChars: Math.round(1200 * budgetScale),
+            earlierAssistantChars: Math.round(600 * budgetScale),
+          } : {}),
           turnFacts: context.turnFacts,
+          conversationLanguage,
           strategy: strat.trimStrategy,
-          promptOptions: basePromptOptions,
+          promptOptions: langBasePromptOptions,
         })
         if (retrimmed.messages.length > 0 && retrimmed.messages.at(-1)?.role === 'assistant') {
           baseInput = retrimmed.input
@@ -850,7 +868,7 @@ export function createPredictorService(options) {
       // 单条自动在 strictSingleField 下严格要求 {"suggestion": ...}（N04/R37）；手动路径与多条候选走 parseCandidatesJson。
       let parsed
       if (strat.strictSingleField && request.trigger === 'auto' && candidateCount === 1) {
-        const single = parsePredictionJson(outcome.text, { maxGraphemes: config.maxSuggestionGraphemes })
+        const single = parsePredictionJson(outcome.text, { maxGraphemes: config.maxSuggestionGraphemes, allowFence: mainPrefixReq !== null })
         parsed = single.ok
           ? { ok: true, suggestions: single.suggestion === null ? [] : [single.suggestion] }
           : single
