@@ -82,7 +82,7 @@ const PAGE_DIALOG_SELECTORS = [
 
 function hasVisiblePopup(root, selector) {
   return Array.from(root.querySelectorAll(selector)).some((node) =>
-    node.closest('[hidden], [inert], [aria-hidden="true"]') === null &&
+    node.closest('[hidden], [inert], [aria-hidden="true"], [data-nmp-deck], [data-nmp-deck-toggle]') === null &&
     node.getClientRects().length > 0 &&
     window.getComputedStyle(node).visibility === 'visible',
   )
@@ -100,7 +100,9 @@ export function hasOpenMenuOrDialog(card) {
 /** Detect transient popup changes while a send gesture is waiting on the Host. */
 export function popupChangedDuringSend(records, card) {
   const pageSelector = PAGE_DIALOG_SELECTORS.join(', ')
+  const isOwnDeck = (node) => typeof node?.closest === 'function' && node.closest('[data-nmp-deck], [data-nmp-deck-toggle]') !== null
   return records.some((record) => {
+    if (isOwnDeck(record.target)) return false
     if (record.type === 'attributes') {
       if (record.attributeName === 'aria-expanded') {
         return card.contains(record.target) && record.target.hasAttribute('aria-haspopup') &&
@@ -110,7 +112,7 @@ export function popupChangedDuringSend(records, card) {
       return record.target.matches?.(pageSelector)
     }
     return [...record.addedNodes, ...record.removedNodes].some((node) =>
-      node.matches?.(pageSelector) || node.querySelector?.(pageSelector),
+      !isOwnDeck(node) && (node.matches?.(pageSelector) || node.querySelector?.(pageSelector)),
     )
   })
 }

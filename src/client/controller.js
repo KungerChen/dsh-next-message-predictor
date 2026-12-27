@@ -890,6 +890,9 @@ export function createClientRuntime(options) {
         localBuild: clientBuildId ? nmpLocalBuildStatus(value.localBuild, clientBuildId) : null,
       }
       const prev = configStore.getSnapshot()
+      if (nextState.config.habitMinCount !== prev.config.habitMinCount || nextState.config.habitSuggestions !== true) {
+        sessionHabitsBySession.clear()
+      }
       if (!prev.ready || JSON.stringify(prev) !== JSON.stringify(nextState)) {
         configStore.set(nextState)
       }
@@ -953,6 +956,9 @@ export function createClientRuntime(options) {
       const value = body.value ?? {}
       const nextConfig = coerceConfig(value.config)
       const prev = configStore.getSnapshot()
+      if (nextConfig.habitMinCount !== prev.config.habitMinCount || nextConfig.habitSuggestions !== true) {
+        sessionHabitsBySession.clear()
+      }
       const nextMainPrefixStatus = prev.mainPrefixStatus != null
         ? { ...prev.mainPrefixStatus, enabled: nextConfig.reuseMainPrefix === true, redactOff: nextConfig.redactSecrets !== true }
         : prev.mainPrefixStatus

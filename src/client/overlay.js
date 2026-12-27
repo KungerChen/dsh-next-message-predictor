@@ -29,7 +29,7 @@ import {
   readEditorWritable,
   selectChatTurnKey,
 } from './dom.js'
-import { DEFAULT_PREDICT_SHORTCUT, eventMatchesShortcut, formatPartialShortcut, formatShortcut, nmpPrefixMatches, parseShortcut } from '../shared/config.js'
+import { DEFAULT_PREDICT_SHORTCUT, eventMatchesShortcut, formatPartialShortcut, formatShortcut, isAltGraphEvent, nmpPrefixMatches, parseShortcut } from '../shared/config.js'
 import { nmpLookupCode } from './labels.js'
 import { SEND_CLAIM_TIMEOUT_MS } from '../shared/protocol.js'
 import { nmpPrepareComposerUndo } from './editor-history.js'
@@ -65,7 +65,7 @@ const NMP_WORD_SEGMENTER =
     ? new Intl.Segmenter('zh', { granularity: 'word' })
     : null
 
-/** Extract the next meaningful word or clause chunk for Ctrl/Alt+ArrowRight partial adoption without splitting identifiers, line:col, or URLs. */
+/** Extract the next meaningful word or clause chunk for Ctrl/Alt+ArrowRight partial adoption without splitting identifiers, line:col, URLs, or paired delimiters. */
 export function nmpNextPartialChunk(text) {
   if (typeof text !== 'string' || text === '') return ''
   // Short clause boundary first (CJK fullwidth punct or ASCII punct followed by whitespace/EOL so `1,000` & `a.co?x=1` & `https://` & `line:42` stay intact).
@@ -76,25 +76,44 @@ export function nmpNextPartialChunk(text) {
     }
     const chars = Array.from(text)
     if (chars.length <= 5) return text
-    // Use Intl.Segmenter word boundaries so mixed "检查 config.js" / "访问 https://example.com" / "line:42 的报错" stay intact!
+    // Use Intl.Segmenter word boundaries so mixed "检查 config.js" / "运行 `git status`" / "访问 https://example.com" / "(config.js)" stay intact!
     if (NMP_WORD_SEGMENTER !== null) {
       let acc = ''
       let wordCount = 0
+      const pairStack = []
+      const OPEN_TO_CLOSE = { '`': '`', '(': ')', '[': ']', '"': '"', "'": "'", '（': '）', '“': '”', '‘': '’' }
       const segs = [...NMP_WORD_SEGMENTER.segment(text)]
       for (let i = 0; i < segs.length; i += 1) {
         const seg = segs[i].segment
         const nextSeg = segs[i + 1]?.segment ?? ''
         const nextNextSeg = segs[i + 2]?.segment ?? ''
-        const prevEndsConnector = /[./_:\\\-?=&%#@`(["']$/u.test(acc)
+        const prevEndsConnector = /[./_:\\\-?=&%#@`(["'（“‘]$/u.test(acc)
         const isUrlPunctGlue = /^[:?=&%#]+$/u.test(seg) && nextSeg !== '' && !/^\s+$/u.test(nextSeg)
         const nextIsUrlPunctGlue = /^[:?=&%#]+$/u.test(nextSeg) && nextNextSeg !== '' && !/^\s+$/u.test(nextNextSeg)
-        const isPrefixGlue = /^[@`(["']+$/u.test(seg) && nextSeg !== '' && !/^\s+$/u.test(nextSeg)
+        const isPrefixGlue = /^[@`(["'（“‘]+$/u.test(seg) && nextSeg !== '' && !/^\s+$/u.test(nextSeg)
         const isConnector = /^[./_\\-]+$/u.test(seg) || isUrlPunctGlue || isPrefixGlue
+        // Update bounded paired-delimiter stack character-by-character.
+        for (const ch of seg) {
+          if (pairStack.length > 0 && pairStack[pairStack.length - 1] === ch) {
+            pairStack.pop()
+          } else if (Object.prototype.hasOwnProperty.call(OPEN_TO_CLOSE, ch) && pairStack.length < 4) {
+            pairStack.push(OPEN_TO_CLOSE[ch])
+          }
+        }
         acc += seg
         if (!isConnector && !prevEndsConnector && seg.trim() !== '') wordCount += 1
+        const accLen = Array.from(acc).length
+        // Stay inside open paired delimiter up to bounded 24-char span so `` `git status` `` / `(config.js)` / `"error"` are never torn apart.
+        if (pairStack.length > 0 && accLen < 24) continue
         if (isConnector || /^[./_\\-]+$/u.test(nextSeg) || nextIsUrlPunctGlue) continue
-        if ((wordCount >= 2 && Array.from(acc).length >= 3) || Array.from(acc).length >= 6) {
-          if (i + 1 < segs.length && /^[ \t]+$/u.test(segs[i + 1].segment)) acc += segs[i + 1].segment
+        if ((wordCount >= 2 && accLen >= 3) || accLen >= 6) {
+          let k = i + 1
+          // Absorb trailing closing delimiters before optional horizontal whitespace.
+          while (k < segs.length && /^[`)\]"'”’）]+$/u.test(segs[k].segment)) {
+            acc += segs[k].segment
+            k += 1
+          }
+          if (k < segs.length && /^[ \t]+$/u.test(segs[k].segment)) acc += segs[k].segment
           break
         }
       }
@@ -102,9 +121,25 @@ export function nmpNextPartialChunk(text) {
     }
     return chars.slice(0, Math.min(6, Math.ceil(chars.length / 2))).join('')
   }
-  // Latin / code: include any leading space (e.g. " the unit tests") + next word + trailing horizontal space.
-  const wordMatch = /^[ \t]*\S+[ \t]*/u.exec(text)
+  // Latin / code: include any leading whitespace (including newline) + next token + trailing horizontal space.
+  const wordMatch = /^\s*\S+[ \t]*/u.exec(text)
   return wordMatch ? wordMatch[0] : text
+}
+
+/** Partition remaining ghost text into bounded clickable partial-adoption chunks (max 12). */
+export function nmpSplitPartialChunks(text, maxChunks = 12) {
+  if (typeof text !== 'string' || text === '') return []
+  const limit = Number.isInteger(maxChunks) && maxChunks >= 1 ? maxChunks : 12
+  const chunks = []
+  let rest = text
+  while (rest !== '' && chunks.length < limit - 1) {
+    const chunk = nmpNextPartialChunk(rest)
+    if (chunk === '' || chunk.length >= rest.length) break
+    chunks.push(chunk)
+    rest = rest.slice(chunk.length)
+  }
+  if (rest !== '') chunks.push(rest)
+  return chunks
 }
 
 /** Normalize Lexical's NBSP (`\u00A0`) trailing space to ASCII space without stripping newlines. */
@@ -276,17 +311,16 @@ export function nmpAdoptSuggestion({ runtime, painted, card, actions, send = fal
   return true
 }
 
-/** Commit a partial prefix (Ctrl+ArrowRight) into the draft without submitting; keeps remaining suffix alive for multi-step adoption. */
-export function nmpAdoptPartialSuggestion({ runtime, painted, card, actions }) {
+/** Commit an arbitrary strict prefix of the remaining suggestion into the draft without ever submitting. */
+export function nmpAdoptPrefixChunk({ runtime, painted, card, actions, prefixText }) {
   const input = findInput(card)
   if (typeof actions?.captureInsertion !== 'function' || typeof actions?.insertText !== 'function') return false
   const offer = nmpReadAdoption(runtime, painted, card, input)
   if (offer === null) return false
   const remaining = typeof offer.insertText === 'string' ? offer.insertText : offer.text
-  const chunk = nmpNextPartialChunk(remaining)
-  if (chunk === '') return false
-  // Final chunk completes the suggestion -> delegate to full adoption & markAccepted.
-  if (chunk === remaining) return nmpAdoptSuggestion({ runtime, painted, card, actions, send: false })
+  if (typeof prefixText !== 'string' || prefixText === '' || !remaining.startsWith(prefixText)) return false
+  // Final chunk completes the suggestion -> delegate to full draft-only adoption & markAccepted.
+  if (prefixText === remaining) return nmpAdoptSuggestion({ runtime, painted, card, actions, send: false })
   const expectedOffset = typeof offer.matchedPrefix === 'string' ? offer.matchedPrefix.length : 0
   let span = actions.captureInsertion()
   if (span == null || span.start !== span.end || span.start !== expectedOffset) return false
@@ -302,16 +336,27 @@ export function nmpAdoptPartialSuggestion({ runtime, painted, card, actions }) {
     span = currentSpan
     return true
   })) return false
-  if (actions.insertText(chunk, span) !== true) {
+  if (actions.insertText(prefixText, span) !== true) {
     runtime.markInsertRejected(offer)
     return false
   }
-  // Synchronously advance continuation state so rapid Ctrl+→ -> Tab never races post-paint useEffect.
+  // Synchronously advance continuation state so rapid Ctrl+→ / chunk click / Tab never races post-paint effects.
   const postSpan = actions.captureInsertion()
   if (typeof runtime.notePartialInserted === 'function') {
-    runtime.notePartialInserted(offer, chunk, postSpan?.draftRev)
+    runtime.notePartialInserted(offer, prefixText, postSpan?.draftRev)
   }
   return true
+}
+
+/** Commit a partial prefix (Ctrl+ArrowRight) into the draft without submitting; keeps remaining suffix alive for multi-step adoption. */
+export function nmpAdoptPartialSuggestion({ runtime, painted, card, actions }) {
+  const input = findInput(card)
+  const offer = nmpReadAdoption(runtime, painted, card, input)
+  if (offer === null) return false
+  const remaining = typeof offer.insertText === 'string' ? offer.insertText : offer.text
+  const chunk = nmpNextPartialChunk(remaining)
+  if (chunk === '') return false
+  return nmpAdoptPrefixChunk({ runtime, painted, card, actions, prefixText: chunk })
 }
 
 /**
@@ -449,17 +494,18 @@ export function createOverlayComponent(react, runtime, t) {
         }, 80)
       }
       const onPortalMutation = (records) => {
-        // Ignore streaming chat token mutations that cannot open/close a popup or dialog.
+        // Ignore streaming chat token mutations and our own overlay anchor DOM updates.
         const relevant = Array.isArray(records) && records.some((record) => {
+          if (anchorRef.current !== null && record?.target != null && anchorRef.current.contains(record.target)) return false
           if (record.type === 'attributes') return true
           for (const node of record.addedNodes) {
-            if (node && node.nodeType === 1) {
+            if (node && node.nodeType === 1 && !(anchorRef.current !== null && anchorRef.current.contains(node))) {
               if (node.matches?.('[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]') ||
                 node.querySelector?.('[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]')) return true
             }
           }
           for (const node of record.removedNodes) {
-            if (node && node.nodeType === 1) {
+            if (node && node.nodeType === 1 && !(anchorRef.current !== null && anchorRef.current.contains(node))) {
               if (node.matches?.('[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]') ||
                 node.querySelector?.('[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]')) return true
             }
@@ -530,8 +576,8 @@ export function createOverlayComponent(react, runtime, t) {
     useEffect(() => runtime.noteLegacy(chatParsed), [chatParsed])
 
     // Compute the current view snapshot from React-owned state plus DOM facts;
-    // run after every render so the controller always sees the latest truth.
-    useEffect(() => {
+    // run in useLayoutEffect before browser paint so type-ahead / partial-adopt / backspace never flicker 1 frame.
+    useLayoutEffect(() => {
       const anchor = anchorRef.current
       const card = findCard(anchor)
       const input = findInput(card)
@@ -585,7 +631,7 @@ export function createOverlayComponent(react, runtime, t) {
       env !== null &&
       env.sessionId === sessionId &&
       !running &&
-      candidate?.completedEventSeq === assist.completedEventSeq &&
+      (candidate?.completedEventSeq ?? 0) === assist.completedEventSeq &&
       (draft === '' || isPrefixMatched) &&
       draftRev === assist.offerDraftRev &&
       signals.composing !== true &&
@@ -605,7 +651,13 @@ export function createOverlayComponent(react, runtime, t) {
     // A "no suggestion" notice leaves by itself (longer on retryable errors so user can click Retry); typing or a new turn clears it sooner.
     const isRetryableNoticeReason = notice.kind === 'none' && ['timeout', 'transport', 'busy', 'stream-failed'].includes(notice.reason)
     const [partialModHeld, setPartialModHeld] = useState(false)
-    const [clampedHover, setClampedHover] = useState(false)
+    const [hoverChunkIdx, setHoverChunkIdx] = useState(-1)
+    const [deckOpen, setDeckOpen] = useState(false)
+    const [deckRect, setDeckRect] = useState(null)
+    const deckOpenRef = useRef(false)
+    deckOpenRef.current = deckOpen
+    const fullPreviewRef = useRef(false)
+    fullPreviewRef.current = fullPreview
     useEffect(() => {
       if (notice.kind !== 'none' && notice.kind !== 'send-feedback') return undefined
       const delayMs = isRetryableNoticeReason ? 6000 : 3500
@@ -850,7 +902,7 @@ export function createOverlayComponent(react, runtime, t) {
         config.capabilities.sendClaim !== true) {
         if (nmpAdoptSuggestion({ runtime, painted, card, actions })) {
           stopKey()
-          if (!draftOnly && config.config.sendOnTab === true) runtime.noteSendFeedback(painted.sessionId, 'send-draft-only')
+          if (!draftOnly && !paintedContinuation && !paintedLocalPin && config.config.sendOnTab === true) runtime.noteSendFeedback(painted.sessionId, 'send-draft-only')
         }
         return
       }
@@ -936,25 +988,51 @@ export function createOverlayComponent(react, runtime, t) {
         }
         return { parsedShortcut: cachedShortcutParsed, reverseShortcut: cachedReverseParsed }
       }
-      const isMacPlatform = typeof navigator === 'object' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
+      const platformStr = typeof navigator === 'object' ? (navigator.platform || navigator.userAgent || '') : ''
+      const isMacPlatform = /Mac|iPhone|iPad|iPod/i.test(platformStr)
+      const isLinuxPlatform = !isMacPlatform && /Linux|X11/i.test(platformStr)
       const previewModKey = isMacPlatform ? 'Alt' : 'Control'
       let lastPartialRepeatAt = 0
       const onKeyUp = (event) => {
-        if (event.key === 'Control' || event.key === 'Alt') setPartialModHeld(false)
+        if (event.key === 'Control' || event.key === 'Alt') {
+          setPartialModHeld(false)
+          setHoverChunkIdx(-1)
+        }
       }
-      const onWindowBlur = () => setPartialModHeld(false)
+      const onWindowBlur = () => {
+        setPartialModHeld(false)
+        setHoverChunkIdx(-1)
+        setDeckOpen(false)
+      }
       const onVisibilityChange = () => {
-        if (typeof document !== 'undefined' && document.hidden) setPartialModHeld(false)
+        if (typeof document !== 'undefined' && document.hidden) {
+          setPartialModHeld(false)
+          setHoverChunkIdx(-1)
+          setDeckOpen(false)
+        }
       }
-      const onFocusOutMod = () => setPartialModHeld(false)
+      const onFocusOutMod = () => {
+        setPartialModHeld(false)
+        setHoverChunkIdx(-1)
+      }
+      const onPointerDownOutside = (event) => {
+        if (!deckOpenRef.current) return
+        const target = event?.target
+        if (target && typeof target.closest === 'function' && (target.closest('[data-nmp-deck]') || target.closest('[data-nmp-deck-toggle]'))) return
+        setDeckOpen(false)
+      }
       const onKeyDown = (event) => {
         if (event.key === previewModKey && !event.repeat && visibleRef.current && !event.shiftKey && !event.metaKey) {
-          const isAltGr = (event.ctrlKey && event.altKey) || (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph'))
+          const isAltGr = isAltGraphEvent(event)
           const modInput = findInput(findCard(anchorRef.current))
           if (!isAltGr && editorHasFocus(modInput)) setPartialModHeld(true)
-          else setPartialModHeld(false)
+          else {
+            setPartialModHeld(false)
+            setHoverChunkIdx(-1)
+          }
         } else if (event.key !== 'ArrowRight' && event.key !== 'Control' && event.key !== 'Alt') {
           setPartialModHeld(false)
+          setHoverChunkIdx(-1)
         }
         if (event.defaultPrevented === true) return
         const partialChord = event.key === 'ArrowRight' && !event.shiftKey && !event.metaKey &&
@@ -974,7 +1052,8 @@ export function createOverlayComponent(react, runtime, t) {
             if (
               target && input && editorHasFocus(input) && input.contains(target) &&
               !readComposing(input) && !hasOpenMenuOrDialog(ownCard) &&
-              nmpReadPlainInputText(input) === expectedDraftNow
+              nmpReadPlainInputText(input) === expectedDraftNow &&
+              nmpReadAdoption(runtime, visibleRef.current, ownCard, input) !== null
             ) {
               const sel = window.getSelection()
               const range = sel !== null && sel.rangeCount > 0 ? sel.getRangeAt(0) : null
@@ -996,13 +1075,22 @@ export function createOverlayComponent(react, runtime, t) {
           return
         }
         // The predict shortcut (Alt+\ unless changed in settings) asks for one
-        // prediction now; Shift+shortcut steps backward; Alt+1..5 jumps directly to candidate 1..5.
+        // prediction now; Shift+shortcut steps backward; platform-safe digit chord jumps directly to candidate 1..5; Alt+ArrowDown toggles Candidate Deck.
         const { parsedShortcut, reverseShortcut } = readParsedShortcut()
         const manualChord = eventMatchesShortcut(event, parsedShortcut)
         const reverseChord = !manualChord && reverseShortcut !== null && eventMatchesShortcut(event, reverseShortcut)
-        const directDigitMatch = !manualChord && !reverseChord && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+        const deckToggleChord = !manualChord && !reverseChord && !isAltGraphEvent(event) &&
+          event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === 'ArrowDown'
+        const directDigitMod = !isAltGraphEvent(event) && (
+          isMacPlatform
+            ? (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey)
+            : isLinuxPlatform
+              ? (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey)
+              : (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey)
+        )
+        const directDigitMatch = !manualChord && !reverseChord && directDigitMod &&
           typeof event.code === 'string' && /^Digit([1-5])$/.exec(event.code)
-        if (!manualChord && !reverseChord && !partialChord && !directDigitMatch && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return
+        if (!manualChord && !reverseChord && !partialChord && !directDigitMatch && !deckToggleChord && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return
         if (isComposingEvent(event)) return
         if (runtime.signalsStore.getSnapshot().composing === true) return
         const target = event.target
@@ -1013,6 +1101,46 @@ export function createOverlayComponent(react, runtime, t) {
         if (!eventInsideCard(event, ownCard)) return
         const input = findInput(ownCard)
         if (!editorHasFocus(input) || !input.contains(target)) return
+        // Candidate Deck Popover keyboard navigation (always draft-only adoption on Enter/Tab; Esc closes deck only).
+        if (deckOpenRef.current && visibleRef.current && !deckToggleChord && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            setDeckOpen(false)
+            return
+          }
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault()
+            event.stopPropagation()
+            if (event.key === 'ArrowDown') {
+              const cur = visibleRef.current
+              if (cur.candidates.length > 1) {
+                const nextIdx = (cur.candidateIndex + 1) % cur.candidates.length
+                runtime.selectCandidateIndex?.(nextIdx)
+              }
+            } else {
+              runtime.stepPreviousCandidate()
+            }
+            return
+          }
+          if (event.key === 'Enter' || event.key === 'Tab') {
+            event.preventDefault()
+            event.stopPropagation()
+            setDeckOpen(false)
+            adoptRef.current?.(event, visibleRef.current, true)
+            return
+          }
+        }
+        if (deckToggleChord && visibleRef.current) {
+          const cur = visibleRef.current
+          const canOpenDeck = cur.candidates.length > 1 || (cur.matchedPrefix === '' && !fullPreviewRef.current)
+          if (canOpenDeck && !readComposing(input) && !hasOpenMenuOrDialog(ownCard)) {
+            event.preventDefault()
+            event.stopPropagation()
+            setDeckOpen((open) => !open)
+            return
+          }
+        }
         if (reverseChord && visibleRef.current) {
           if (readComposing(input) || hasOpenMenuOrDialog(ownCard)) return
           // Always consume reverseChord while a suggestion is visible so macOS Option+Shift+\ never types `»` into the composer.
@@ -1022,9 +1150,18 @@ export function createOverlayComponent(react, runtime, t) {
           return
         }
         if (directDigitMatch && visibleRef.current && Array.isArray(visibleRef.current.candidates) && visibleRef.current.candidates.length > 1) {
-          const idx = Number(directDigitMatch[1]) - 1
-          if (idx < visibleRef.current.candidates.length && !readComposing(input) && !hasOpenMenuOrDialog(ownCard)) {
-            if (runtime.selectCandidateIndex?.(idx)) {
+          const cur = visibleRef.current
+          const slot = Number(directDigitMatch[1]) - 1
+          let targetIdx = slot
+          if (typeof cur.matchedPrefix === 'string' && cur.matchedPrefix !== '') {
+            const matchingIndices = []
+            for (let i = 0; i < cur.candidates.length; i += 1) {
+              if (nmpPrefixMatches(cur.candidates[i], cur.matchedPrefix)) matchingIndices.push(i)
+            }
+            targetIdx = slot < matchingIndices.length ? matchingIndices[slot] : -1
+          }
+          if (targetIdx >= 0 && targetIdx < cur.candidates.length && !readComposing(input) && !hasOpenMenuOrDialog(ownCard)) {
+            if (runtime.selectCandidateIndex?.(targetIdx)) {
               event.preventDefault()
               event.stopPropagation()
               return
@@ -1095,20 +1232,54 @@ export function createOverlayComponent(react, runtime, t) {
       document.addEventListener('keyup', onKeyUp, true)
       document.addEventListener('visibilitychange', onVisibilityChange)
       document.addEventListener('focusout', onFocusOutMod, true)
+      document.addEventListener('pointerdown', onPointerDownOutside, true)
       window.addEventListener('blur', onWindowBlur)
       return () => {
         document.removeEventListener('keydown', onKeyDown, true)
         document.removeEventListener('keyup', onKeyUp, true)
         document.removeEventListener('visibilitychange', onVisibilityChange)
         document.removeEventListener('focusout', onFocusOutMod, true)
+        document.removeEventListener('pointerdown', onPointerDownOutside, true)
         window.removeEventListener('blur', onWindowBlur)
       }
     }, [])
 
     useEffect(() => {
-      if (!showGhost || !env?.focused) setPartialModHeld(false)
-      if (!showGhost || fullPreview) setClampedHover(false)
-    }, [showGhost, env?.focused, fullPreview])
+      if (!showGhost || !env?.focused) {
+        setPartialModHeld(false)
+        setHoverChunkIdx(-1)
+      }
+      if (!showGhost || isContinuation) setDeckOpen(false)
+    }, [showGhost, env?.focused, isContinuation, assist.suggestionId])
+
+    // Viewport-safe fixed coordinates for Candidate Deck Popover (clamped within viewport, flips below if near top).
+    useLayoutEffect(() => {
+      if (!deckOpen || !showGhost || geometry === null || anchorRef.current === null) {
+        setDeckRect(null)
+        return undefined
+      }
+      const updateDeckRect = () => {
+        const anchor = anchorRef.current
+        if (!anchor || typeof anchor.getBoundingClientRect !== 'function') return
+        const rect = anchor.getBoundingClientRect()
+        const vw = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1024
+        const vh = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 768
+        const width = Math.min(Math.max(240, geometry.width), Math.max(240, vw - 16))
+        const rawLeft = rect.left + geometry.left
+        const left = Math.max(8, Math.min(rawLeft, vw - width - 8))
+        const openBelow = rect.top < 140
+        const top = openBelow ? Math.min(vh - 48, rect.top + geometry.top + (geometry.lineHeightPx || 20) * 2 + 10) : undefined
+        const bottom = openBelow ? undefined : Math.max(8, vh - (rect.top + geometry.top) + 8)
+        setDeckRect({ left, width, top, bottom })
+      }
+      updateDeckRect()
+      window.addEventListener('resize', updateDeckRect)
+      window.addEventListener('scroll', updateDeckRect, true)
+      return () => {
+        window.removeEventListener('resize', updateDeckRect)
+        window.removeEventListener('scroll', updateDeckRect, true)
+      }
+    }, [deckOpen, showGhost, geometry])
 
     const sendOnTab = configState.config.sendOnTab === true
     const isLocalPinOffer = typeof assist.suggestionId === 'string' && assist.suggestionId.startsWith('local-pin:')
@@ -1150,7 +1321,55 @@ export function createOverlayComponent(react, runtime, t) {
       : []
     const continuationNextChunk = isContinuation && partialModHeld ? nmpNextPartialChunk(continuationSuffix) : ''
     const fullNextChunk = !isContinuation && partialModHeld && env?.focused ? nmpNextPartialChunk(assist.text) : ''
+    const activeHoverChunks = partialModHeld && env?.focused
+      ? nmpSplitPartialChunks(isContinuation ? continuationSuffix : assist.text, 12)
+      : null
+    const renderInteractiveChunks = (chunks, fullText) => {
+      if (!Array.isArray(chunks) || chunks.length <= 1) {
+        const single = isContinuation ? continuationNextChunk : fullNextChunk
+        if (single !== '' && single.length < fullText.length) {
+          return [
+            h('span', { key: 'nc', style: { color: 'var(--dsw-alias-label-secondary)', textDecoration: 'underline', textDecorationStyle: 'dotted' } }, single),
+            fullText.slice(single.length),
+          ]
+        }
+        return fullText
+      }
+      const highlightUntil = hoverChunkIdx >= 0 ? hoverChunkIdx : 0
+      return chunks.map((chunk, idx) =>
+        h('span', {
+          key: idx,
+          'data-nmp-chunk-idx': String(idx),
+          onMouseEnter: () => setHoverChunkIdx(idx),
+          onMouseLeave: () => setHoverChunkIdx(-1),
+          onMouseDown: (event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            const prefixText = chunks.slice(0, idx + 1).join('')
+            const ownCard = findCard(anchorRef.current)
+            sendingRef.current?.abort()
+            if (nmpAdoptPrefixChunk({ runtime, painted: assist, card: ownCard, actions: inputActionsRef.current, prefixText })) {
+              setHoverChunkIdx(-1)
+            }
+          },
+          style: {
+            pointerEvents: 'auto',
+            cursor: 'pointer',
+            borderRadius: '2px',
+            ...(idx <= highlightUntil
+              ? {
+                  color: 'var(--dsw-alias-label-secondary)',
+                  textDecoration: 'underline',
+                  textDecorationStyle: 'dotted',
+                  background: hoverChunkIdx >= 0 ? 'var(--dsw-alias-interactive-bg-hover)' : undefined,
+                }
+              : null),
+          },
+        }, chunk),
+      )
+    }
     const partialShortcutLabel = formatPartialShortcut()
+    const canOpenDeck = showGhost && !isContinuation && (assist.candidates.length > 1 || !fullPreview)
     const continuationAvailWidth = caretPos !== null && geometry !== null ? Math.max(0, geometry.width - caretPos.indentPx) : 0
     const showSingleLineChips = continuationAvailWidth >= (continuationMatchList.length > 1 ? 136 : 96)
     const ghost = visible && geometry !== null && isContinuation
@@ -1187,8 +1406,10 @@ export function createOverlayComponent(react, runtime, t) {
                       top: `${caretPos.topPx}px`,
                       left: `${geometry.left}px`,
                       width: `${geometry.width}px`,
-                      textIndent: `${caretPos.indentPx}px`,
                       maxHeight: `${caretPos.maxHeightPx ?? ((geometry.lineHeightPx || 20) * 2 + 4)}px`,
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: '6px',
                       fontFamily: geometry.fontFamily,
                       fontSize: geometry.fontSize,
                       fontWeight: geometry.fontWeight,
@@ -1196,7 +1417,6 @@ export function createOverlayComponent(react, runtime, t) {
                       letterSpacing: geometry.letterSpacing,
                       color: 'var(--dsw-alias-label-caption)',
                       whiteSpace: 'pre-wrap',
-                      overflowWrap: 'anywhere',
                       overflow: 'hidden',
                       pointerEvents: 'none',
                       userSelect: 'none',
@@ -1209,13 +1429,19 @@ export function createOverlayComponent(react, runtime, t) {
                   ref: textRef,
                   style: caretPos.singleLine === true
                     ? { flex: '0 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'pre' }
-                    : undefined,
+                    : {
+                        flex: '1 1 auto',
+                        minWidth: 0,
+                        textIndent: `${caretPos.indentPx}px`,
+                        overflowWrap: 'anywhere',
+                        display: '-webkit-box',
+                        WebkitLineClamp: 2,
+                        WebkitBoxOrient: 'vertical',
+                        overflow: 'hidden',
+                      },
                 },
-                continuationNextChunk !== '' && continuationNextChunk.length < continuationSuffix.length
-                  ? [
-                      h('span', { key: 'nc', style: { color: 'var(--dsw-alias-label-secondary)', textDecoration: 'underline', textDecorationStyle: 'dotted' } }, continuationNextChunk),
-                      continuationSuffix.slice(continuationNextChunk.length),
-                    ]
+                activeHoverChunks !== null
+                  ? renderInteractiveChunks(activeHoverChunks, continuationSuffix)
                   : continuationSuffix,
               ),
               caretPos.singleLine !== true || showSingleLineChips
@@ -1232,7 +1458,7 @@ export function createOverlayComponent(react, runtime, t) {
                       style: {
                         display: 'inline-block',
                         flex: 'none',
-                        marginLeft: '6px',
+                        marginLeft: caretPos.singleLine === true ? '6px' : 0,
                         padding: '0 4px',
                         borderRadius: '4px',
                         border: '1px solid var(--dsw-alias-border-l2)',
@@ -1266,7 +1492,7 @@ export function createOverlayComponent(react, runtime, t) {
                       style: {
                         display: 'inline-block',
                         flex: 'none',
-                        marginLeft: '4px',
+                        marginLeft: caretPos.singleLine === true ? '4px' : 0,
                         padding: '0 4px',
                         borderRadius: '4px',
                         border: '1px solid var(--dsw-alias-border-l2)',
@@ -1319,32 +1545,19 @@ export function createOverlayComponent(react, runtime, t) {
           },
           h('span', {
             ref: textRef,
-            title: !fullPreview ? assist.text : undefined,
-            onMouseEnter: !fullPreview ? () => setClampedHover(true) : undefined,
-            onMouseLeave: !fullPreview ? () => setClampedHover(false) : undefined,
-            onMouseDown: !fullPreview
-              ? (event) => {
-                  event.preventDefault()
-                  findInput(findCard(anchorRef.current))?.focus?.()
-                }
-              : undefined,
             style: {
               flex: 1,
               minWidth: 0,
               overflowWrap: 'anywhere',
-              // B08: 超过两行显示省略号；Tab 采纳仍使用完整文本。
+              // B08: 超过两行显示省略号；Tab 采纳仍使用完整文本。始终保持 pointerEvents: 'none' 避免拦截原生右键/粘贴/拖拽！
               display: '-webkit-box',
               WebkitLineClamp: 2,
               WebkitBoxOrient: 'vertical',
               overflow: 'hidden',
-              pointerEvents: !fullPreview ? 'auto' : 'none',
-              cursor: !fullPreview ? 'text' : undefined,
+              pointerEvents: 'none',
             },
-          }, fullNextChunk !== '' && fullNextChunk.length < assist.text.length
-            ? [
-                h('span', { key: 'nc', style: { color: 'var(--dsw-alias-label-secondary)', textDecoration: 'underline', textDecorationStyle: 'dotted' } }, fullNextChunk),
-                assist.text.slice(fullNextChunk.length),
-              ]
+          }, activeHoverChunks !== null
+            ? renderInteractiveChunks(activeHoverChunks, assist.text)
             : assist.text),
           env.focused ? h(
             'button',
@@ -1414,34 +1627,81 @@ export function createOverlayComponent(react, runtime, t) {
               )
             : null,
           assist.candidates.length > 1 && !compactChips
+            ? (() => {
+                const total = assist.candidates.length
+                const winSize = Math.min(5, total)
+                const winStart = total <= 5 ? 0 : Math.max(0, Math.min(assist.candidateIndex - 2, total - winSize))
+                const visibleIndices = []
+                for (let i = winStart; i < winStart + winSize; i += 1) visibleIndices.push(i)
+                return h(
+                  'span',
+                  {
+                    'data-nmp-candidate-dots': '',
+                    style: { display: 'inline-flex', alignItems: 'center', gap: '0px', flex: 'none', pointerEvents: 'auto', alignSelf: 'center' },
+                  },
+                  visibleIndices.map((idx) =>
+                    h('button', {
+                      key: idx,
+                      type: 'button',
+                      'data-nmp-dot': String(idx),
+                      'aria-pressed': idx === assist.candidateIndex,
+                      tabIndex: -1,
+                      title: `${idx + 1}/${total}: ${assist.candidates[idx]}`,
+                      'aria-label': `${idx + 1}/${total}`,
+                      onMouseDown: (event) => event.preventDefault(),
+                      onClick: () => runtime.selectCandidateIndex?.(idx),
+                      style: {
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        width: '18px',
+                        height: '12px',
+                        padding: 0,
+                        border: 'none',
+                        background: 'transparent',
+                        cursor: 'pointer',
+                      },
+                    }, h('span', {
+                      style: {
+                        display: 'block',
+                        width: idx === assist.candidateIndex ? '10px' : '5px',
+                        height: '5px',
+                        borderRadius: '999px',
+                        background: idx === assist.candidateIndex ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-border-l2)',
+                        transition: 'width 120ms ease',
+                      },
+                    })),
+                  ),
+                )
+              })()
+            : null,
+          canOpenDeck
             ? h(
-                'span',
+                'button',
                 {
-                  'data-nmp-candidate-dots': '',
-                  style: { display: 'inline-flex', alignItems: 'center', gap: '3px', flex: 'none', pointerEvents: 'auto', alignSelf: 'center' },
+                  type: 'button',
+                  'data-nmp-deck-toggle': '',
+                  'aria-expanded': deckOpen,
+                  title: `${assist.candidateIndex + 1}/${assist.candidates.length} (Alt+↓)`,
+                  'aria-label': `${assist.candidateIndex + 1}/${assist.candidates.length}`,
+                  tabIndex: -1,
+                  onMouseDown: (event) => event.preventDefault(),
+                  onClick: () => setDeckOpen((open) => !open),
+                  style: {
+                    flex: 'none',
+                    pointerEvents: 'auto',
+                    border: '1px solid var(--dsw-alias-border-l2)',
+                    borderRadius: '6px',
+                    background: deckOpen ? 'var(--dsw-alias-interactive-bg-hover)' : 'var(--dsw-alias-bg-layer-1)',
+                    color: 'var(--dsw-alias-label-tertiary)',
+                    font: 'inherit',
+                    fontSize: '11px',
+                    lineHeight: '18px',
+                    padding: '0 5px',
+                    cursor: 'pointer',
+                  },
                 },
-                assist.candidates.slice(0, 5).map((cand, idx) =>
-                  h('button', {
-                    key: idx,
-                    type: 'button',
-                    'data-nmp-dot': String(idx),
-                    tabIndex: -1,
-                    title: `${idx + 1}/${assist.candidates.length}: ${cand}`,
-                    'aria-label': `${idx + 1}/${assist.candidates.length}`,
-                    onMouseDown: (event) => event.preventDefault(),
-                    onClick: () => runtime.selectCandidateIndex?.(idx),
-                    style: {
-                      width: idx === assist.candidateIndex ? '10px' : '5px',
-                      height: '5px',
-                      padding: 0,
-                      border: 'none',
-                      borderRadius: '999px',
-                      background: idx === assist.candidateIndex ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-border-l2)',
-                      cursor: 'pointer',
-                      transition: 'width 120ms ease',
-                    },
-                  }),
-                ),
+                !fullPreview && assist.candidates.length <= 1 ? '…' : '▾',
               )
             : null,
           // "Another one": same as pressing Alt+\ while the suggestion is showing.
@@ -1575,33 +1835,93 @@ export function createOverlayComponent(react, runtime, t) {
         )
       : null
 
-    const clampedPreviewCard = clampedHover && showGhost && !isContinuation && !fullPreview && geometry !== null
+    const candidateDeckPopover = deckOpen && showGhost && !isContinuation && deckRect !== null
       ? h(
           'div',
           {
-            'data-nmp-full-preview': '',
-            role: 'tooltip',
+            'data-nmp-deck': '',
+            role: 'listbox',
+            'aria-label': t('ghost.adopt'),
             style: {
-              position: 'absolute',
-              bottom: 'calc(100% + 6px)',
-              left: `${geometry.left}px`,
-              maxWidth: `${Math.max(180, geometry.width)}px`,
-              padding: '6px 10px',
+              position: 'fixed',
+              left: `${deckRect.left}px`,
+              width: `${deckRect.width}px`,
+              ...(deckRect.top !== undefined ? { top: `${deckRect.top}px` } : { bottom: `${deckRect.bottom}px` }),
+              maxHeight: '220px',
+              overflowY: 'auto',
+              padding: '4px',
               borderRadius: '8px',
               border: '1px solid var(--dsw-alias-border-l2)',
               background: 'var(--dsw-alias-bg-layer-1)',
-              color: 'var(--dsw-alias-label-secondary)',
-              boxShadow: '0 4px 14px rgba(0,0,0,0.16)',
-              fontFamily: geometry.fontFamily,
-              fontSize: geometry.fontSize,
-              lineHeight: geometry.lineHeight,
-              whiteSpace: 'pre-wrap',
-              overflowWrap: 'anywhere',
-              pointerEvents: 'none',
-              zIndex: 5,
+              color: 'var(--dsw-alias-label-primary)',
+              boxShadow: '0 6px 20px rgba(0, 0, 0, 0.2)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '2px',
+              pointerEvents: 'auto',
+              zIndex: 9999,
             },
           },
-          assist.text,
+          assist.candidates.map((candText, idx) => {
+            const active = idx === assist.candidateIndex
+            const src = sources[idx] ?? 'model'
+            const srcHint = src === 'habit' ? t('ghost.localHabit') : src === 'pinned' ? t('ghost.localPinned') : ''
+            return h(
+              'button',
+              {
+                key: `${idx}:${candText}`,
+                type: 'button',
+                role: 'option',
+                'aria-selected': active,
+                'data-nmp-deck-item': String(idx),
+                tabIndex: -1,
+                onMouseDown: (event) => {
+                  event.preventDefault()
+                  event.stopPropagation()
+                },
+                onMouseEnter: () => {
+                  if (idx !== assist.candidateIndex) runtime.selectCandidateIndex?.(idx)
+                },
+                onClick: (event) => {
+                  event.stopPropagation()
+                  if (idx !== assist.candidateIndex) runtime.selectCandidateIndex?.(idx)
+                  setDeckOpen(false)
+                  const latestAssist = runtime.assistStore.getSnapshot()
+                  visibleRef.current = latestAssist.status === 'offered' ? latestAssist : visibleRef.current
+                  adopt(undefined, latestAssist, true)
+                },
+                style: {
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '8px',
+                  width: '100%',
+                  textAlign: 'left',
+                  padding: '6px 8px',
+                  border: 'none',
+                  borderRadius: '6px',
+                  background: active ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
+                  color: active ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
+                  fontFamily: geometry?.fontFamily ?? 'inherit',
+                  fontSize: geometry?.fontSize ?? '13px',
+                  lineHeight: geometry?.lineHeight ?? '1.4',
+                  whiteSpace: 'pre-wrap',
+                  overflowWrap: 'anywhere',
+                  cursor: 'pointer',
+                },
+              },
+              h('span', {
+                style: {
+                  flex: 'none',
+                  minWidth: '16px',
+                  fontSize: '11px',
+                  color: 'var(--dsw-alias-label-tertiary)',
+                  fontFamily: 'var(--ds-font-family-code, monospace)',
+                },
+              }, `${idx + 1}.`),
+              h('span', { style: { flex: 1, minWidth: 0 } }, candText),
+              src !== 'model' ? nmpSourceMark(h, src, srcHint) : null,
+            )
+          }),
         )
       : null
 
@@ -1613,7 +1933,7 @@ export function createOverlayComponent(react, runtime, t) {
         style: { position: 'absolute', top: 0, left: 0, right: 0, height: 0, pointerEvents: 'none' },
       },
       srLiveRegion,
-      clampedPreviewCard,
+      candidateDeckPopover,
       ghost,
       noticeNode,
       notice.kind === 'send-feedback' && notice.sessionId === sessionId

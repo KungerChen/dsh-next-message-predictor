@@ -495,21 +495,25 @@ export function createSettingsComponent(react, runtime, t) {
       if (confirmMainPrefix && config.reuseMainPrefix === true) setConfirmMainPrefix(false)
     }, [recording, config.enabled, confirmSend, config.sendOnTab, confirmRedact, config.redactSecrets, confirmMainPrefix, config.reuseMainPrefix])
 
-    // Allow Escape anywhere in the window to dismiss any open confirmation dialog (even when focus stayed on toggle button).
+    // Allow Escape anywhere in the window (capture phase) to dismiss any open confirmation dialog
+    // without racing shortcut recording, IME composition, or an open help tooltip.
     const anyConfirmOpen = confirmSend || confirmRedact || confirmMainPrefix || confirmLedgerReset
     useEffect(() => {
       if (!anyConfirmOpen) return undefined
       const onEsc = (event) => {
         if (event.key !== 'Escape') return
+        if (recording || event.defaultPrevented === true || event.isComposing === true || event.keyCode === 229) return
+        if (typeof document !== 'undefined' && document.querySelector?.('[data-nmp-help] [role="tooltip"]')) return
         event.preventDefault()
+        event.stopPropagation()
         setConfirmSend(false)
         setConfirmRedact(false)
         setConfirmMainPrefix(false)
         setConfirmLedgerReset(false)
       }
-      window.addEventListener('keydown', onEsc)
-      return () => window.removeEventListener('keydown', onEsc)
-    }, [anyConfirmOpen])
+      window.addEventListener('keydown', onEsc, true)
+      return () => window.removeEventListener('keydown', onEsc, true)
+    }, [anyConfirmOpen, recording])
 
     // Shortcut recorder: the next key combination becomes the predict shortcut;
     // clicking outside the recorder cancels recording cleanly so other inputs aren't hijacked.
@@ -653,9 +657,8 @@ export function createSettingsComponent(react, runtime, t) {
       if (busy) return
       if (value === 'session') {
         // Switching to session mode should NOT overwrite saved fixed provider/model with dirty form drafts.
-        void save({ modelMode: 'session' }, 'settings.saved').then((result) => {
-          if (result.ok === true) resetRouteForm()
-          else setModeText(value)
+        void save({ modelMode: 'session' }, 'settings.saved', { onSuccess: resetRouteForm }).then((result) => {
+          if (result.ok !== true) setModeText(value)
         })
         return
       }
@@ -664,9 +667,8 @@ export function createSettingsComponent(react, runtime, t) {
         setModeText(value)
         return
       }
-      void save(next, 'settings.saved').then((result) => {
-        if (result.ok === true) resetRouteForm()
-        else setModeText(value)
+      void save(next, 'settings.saved', { onSuccess: resetRouteForm }).then((result) => {
+        if (result.ok !== true) setModeText(value)
       })
     }
 
@@ -716,7 +718,7 @@ export function createSettingsComponent(react, runtime, t) {
     const changeLanguage = (value) => {
       if (busy || value === languageSetting) return
       // The note is worded after the save, so it is already in the new language.
-      void save({ language: value }, 'settings.languageSaved', { undo: { language: languageSetting } })
+      void save({ language: value }, 'settings.languageSaved', { withUndo: true })
     }
 
     /** The recommended route is complete and known: one click applies it, with undo. */
@@ -904,7 +906,7 @@ export function createSettingsComponent(react, runtime, t) {
                   nmpSidebarIcon(h, sidebarOn),
                   t(sidebarOn ? 'settings.sidebarRemove' : 'settings.sidebarAdd'),
                 ),
-                help('sidebarEntry', 'right'),
+                help('sidebarEntry', 'right', t(sidebarOn ? 'settings.sidebarRemove' : 'settings.sidebarAdd')),
               )
             : null,
         ),
@@ -1064,7 +1066,13 @@ export function createSettingsComponent(react, runtime, t) {
           'data-nmp-setting': 'sendOnTabConfirm',
           role: 'group',
           'aria-label': t('settings.sendOnTab'),
-          onKeyDown: (event) => { if (event.key === 'Escape') setConfirmSend(false) },
+          onKeyDown: (event) => {
+            if (event.key === 'Escape') {
+              event.preventDefault()
+              event.stopPropagation()
+              setConfirmSend(false)
+            }
+          },
           style: { padding: '10px 12px', borderRadius: '8px', border: `1px solid ${NMP_DANGER}`, fontSize: '12px', lineHeight: '18px' },
         },
           h('div', { role: 'alert' }, t('settings.sendOnTabWarning')),
@@ -1173,7 +1181,7 @@ export function createSettingsComponent(react, runtime, t) {
         h(
           'div',
           null,
-          h('div', { style: { ...NMP_TITLE_STYLE, display: 'flex', alignItems: 'center' } }, t('preset.title'), help('presets')),
+          h('div', { style: { ...NMP_TITLE_STYLE, display: 'flex', alignItems: 'center' } }, t('preset.title'), help('presets', undefined, t('preset.title'))),
           h(
             'div',
             { 'data-nmp-setting': 'presetNow', style: NMP_HINT_STYLE },
@@ -1446,7 +1454,7 @@ export function createSettingsComponent(react, runtime, t) {
       return h(
         'div',
         { style: NMP_LABEL_STYLE },
-        h('div', { style: { display: 'flex', alignItems: 'center' } }, h('label', { htmlFor: inputId }, label), help(name, align)),
+        h('div', { style: { display: 'flex', alignItems: 'center' } }, h('label', { htmlFor: inputId }, label), help(name, align, typeof label === 'string' ? label : '')),
         h('input', {
           id: inputId,
           type: 'text',
@@ -1471,7 +1479,7 @@ export function createSettingsComponent(react, runtime, t) {
         h(
           'div',
           null,
-          h('div', { style: { ...NMP_TITLE_STYLE, display: 'flex', alignItems: 'center' } }, t('settings.routeTitle'), help('modelMode')),
+          h('div', { style: { ...NMP_TITLE_STYLE, display: 'flex', alignItems: 'center' } }, t('settings.routeTitle'), help('modelMode', undefined, t('settings.routeTitle'))),
           routeNow,
         ),
         h(
@@ -1693,7 +1701,7 @@ export function createSettingsComponent(react, runtime, t) {
         'div',
         { style: CARD_STYLE },
         h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' } },
-          h('div', { style: { ...NMP_TITLE_STYLE, display: 'flex', alignItems: 'center' } }, t('settings.resultTitle'), help('results')),
+          h('div', { style: { ...NMP_TITLE_STYLE, display: 'flex', alignItems: 'center' } }, t('settings.resultTitle'), help('results', undefined, t('settings.resultTitle'))),
           h('button', {
             type: 'button',
             'data-nmp-setting': 'refreshResults',
@@ -1724,7 +1732,13 @@ export function createSettingsComponent(react, runtime, t) {
           confirmLedgerReset ? h('div', {
             role: 'group',
             'aria-label': t('settings.ledgerReset'),
-            onKeyDown: (event) => { if (event.key === 'Escape') setConfirmLedgerReset(false) },
+            onKeyDown: (event) => {
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                setConfirmLedgerReset(false)
+              }
+            },
             style: { marginTop: '8px' },
           },
             h('div', { role: 'alert' }, t('settings.ledgerResetConfirm')),
@@ -1795,20 +1809,19 @@ export function createSettingsComponent(react, runtime, t) {
     const restoreAdvanced = () => {
       if (busy) return
       const patch = {}
-      const undo = {}
       for (const field of NMP_ADVANCED_FIELDS) {
         patch[field] = DEFAULT_CONFIG[field]
-        if (config[field] !== DEFAULT_CONFIG[field]) undo[field] = config[field]
       }
-      void save(patch, 'settings.advancedRestored', Object.keys(undo).length > 0 ? { undo } : undefined).then((result) => {
-        if (result.ok === true) {
+      void save(patch, 'settings.advancedRestored', {
+        withUndo: advancedChanged,
+        onSuccess: () => {
           setDrafts({})
           setFieldErrors({})
           setFakeText(null)
           setConfirmSend(false)
           setConfirmRedact(false)
           setConfirmMainPrefix(false)
-        }
+        },
       })
     }
 
@@ -1870,7 +1883,13 @@ export function createSettingsComponent(react, runtime, t) {
                   'data-nmp-setting': 'redactConfirm',
                   role: 'alertdialog',
                   'aria-labelledby': 'nmp-redact-confirm-title',
-                  onKeyDown: (event) => { if (event.key === 'Escape') setConfirmRedact(false) },
+                  onKeyDown: (event) => {
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      setConfirmRedact(false)
+                    }
+                  },
                   style: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '10px 12px', borderRadius: '8px', border: `1px solid ${NMP_DANGER}`, fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
                 },
                 h('div', { id: 'nmp-redact-confirm-title', style: { color: NMP_DANGER, fontWeight: 600 } }, t('settings.redactConfirmTitle')),
@@ -1959,7 +1978,13 @@ export function createSettingsComponent(react, runtime, t) {
                   'data-nmp-setting': 'mainPrefixConfirm',
                   role: 'alertdialog',
                   'aria-labelledby': 'nmp-main-prefix-confirm-title',
-                  onKeyDown: (event) => { if (event.key === 'Escape') setConfirmMainPrefix(false) },
+                  onKeyDown: (event) => {
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      setConfirmMainPrefix(false)
+                    }
+                  },
                   style: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '10px 12px', borderRadius: '8px', border: `1px solid ${NMP_DANGER}`, fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
                 },
                 h('div', { id: 'nmp-main-prefix-confirm-title', style: { color: NMP_DANGER, fontWeight: 600 } }, t('settings.mainPrefixConfirmTitle')),
