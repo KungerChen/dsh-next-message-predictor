@@ -103,55 +103,65 @@ export function createModelProvider(deps) {
     const signal = call.signal
     if (signal?.aborted) return { ok: false, reason: 'cancelled' }
     const allowFallback = call.allowFallback !== false
+    const fallbackOnly = call.fallbackOnly === true
     let prepared
     let resolvedModelInfo
-    try {
-      prepared = await llm.prepareCall({ provider: route.provider, model: route.model, maxTokens }, signal, (controls, model) => {
-        resolvedModelInfo = model
-        const picked = pickReasoningEffort(model, call.config?.reasoningEffort, { strict: route.source === 'fixed' })
-        if (picked.ok === false) throw new Error(picked.reason)
-        if (picked.effort === undefined) return controls
-        return { ...controls, reasoningEffort: picked.effort }
-      })
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      onEvent({ kind: 'llm-prepare-failed', reason: message.slice(0, 200) })
-      const routeUnavailable = allowFallback && route.source === 'fixed' && isRouteUnavailableError(message)
-      if (routeUnavailable) {
-        // Prefer the active session's model before falling back to the global default model.
-        const sessionSel = call.sessionSelection
-        const fallback = (
-          sessionSel !== undefined && sessionSel !== null &&
-          typeof sessionSel.provider === 'string' && sessionSel.provider !== '' &&
-          typeof sessionSel.model === 'string' && sessionSel.model !== '' &&
-          (sessionSel.provider !== route.provider || sessionSel.model !== route.model)
-        ) ? sessionSel : deps.getDefaultModel?.()
-        if (
-          fallback !== undefined && fallback !== null &&
-          typeof fallback.provider === 'string' && fallback.provider !== '' &&
-          typeof fallback.model === 'string' && fallback.model !== '' &&
-          (fallback.provider !== route.provider || fallback.model !== route.model)
-        ) {
-          onEvent({ kind: 'route-fallback', from: `${route.provider}/${route.model}`, to: `${fallback.provider}/${fallback.model}` })
-          resolvedModelInfo = undefined
-          try {
-            prepared = await llm.prepareCall({ provider: fallback.provider, model: fallback.model, maxTokens }, signal, (controls, model) => {
-              resolvedModelInfo = model
-              const picked = pickReasoningEffort(model, call.config?.reasoningEffort, { strict: false })
-              if (picked.ok === false) throw new Error(picked.reason)
-              if (picked.effort === undefined) return controls
-              return { ...controls, reasoningEffort: picked.effort }
-            })
-            route = { ok: true, provider: fallback.provider, model: fallback.model, source: 'fallback-session' }
-          } catch (fallbackError) {
-            const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
-            return { ok: false, reason: `fallback-failed:${fallbackMessage.slice(0, 120)}` }
-          }
-        } else {
-          return { ok: false, reason: `prepare-failed:${message.slice(0, 120)}` }
+    const runFallbackPrepare = async (primaryErrorMessage) => {
+      // Prefer the active session's model before falling back to the global default model.
+      const sessionSel = call.sessionSelection
+      const fallback = (
+        sessionSel !== undefined && sessionSel !== null &&
+        typeof sessionSel.provider === 'string' && sessionSel.provider !== '' &&
+        typeof sessionSel.model === 'string' && sessionSel.model !== '' &&
+        (sessionSel.provider !== route.provider || sessionSel.model !== route.model)
+      ) ? sessionSel : deps.getDefaultModel?.()
+      if (
+        fallback !== undefined && fallback !== null &&
+        typeof fallback.provider === 'string' && fallback.provider !== '' &&
+        typeof fallback.model === 'string' && fallback.model !== '' &&
+        (fallback.provider !== route.provider || fallback.model !== route.model)
+      ) {
+        onEvent({ kind: 'route-fallback', from: `${route.provider}/${route.model}`, to: `${fallback.provider}/${fallback.model}` })
+        resolvedModelInfo = undefined
+        try {
+          prepared = await llm.prepareCall({ provider: fallback.provider, model: fallback.model, maxTokens }, signal, (controls, model) => {
+            resolvedModelInfo = model
+            const picked = pickReasoningEffort(model, call.config?.reasoningEffort, { strict: false })
+            if (picked.ok === false) throw new Error(picked.reason)
+            if (picked.effort === undefined) return controls
+            return { ...controls, reasoningEffort: picked.effort }
+          })
+          route = { ok: true, provider: fallback.provider, model: fallback.model, source: 'fallback-session' }
+          return null
+        } catch (fallbackError) {
+          const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
+          return { ok: false, reason: `fallback-failed:${fallbackMessage.slice(0, 120)}` }
         }
-      } else {
-        return { ok: false, reason: `prepare-failed:${message.slice(0, 120)}` }
+      }
+      return { ok: false, reason: `prepare-failed:${primaryErrorMessage.slice(0, 120)}` }
+    }
+    if (fallbackOnly && route.source === 'fixed') {
+      const fbErr = await runFallbackPrepare('primary-unavailable')
+      if (fbErr !== null) return fbErr
+    } else {
+      try {
+        prepared = await llm.prepareCall({ provider: route.provider, model: route.model, maxTokens }, signal, (controls, model) => {
+          resolvedModelInfo = model
+          const picked = pickReasoningEffort(model, call.config?.reasoningEffort, { strict: route.source === 'fixed' })
+          if (picked.ok === false) throw new Error(picked.reason)
+          if (picked.effort === undefined) return controls
+          return { ...controls, reasoningEffort: picked.effort }
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        onEvent({ kind: 'llm-prepare-failed', reason: message.slice(0, 200) })
+        const eligibleFallback = route.source === 'fixed' && isRouteUnavailableError(message)
+        if (allowFallback && eligibleFallback) {
+          const fbErr = await runFallbackPrepare(message)
+          if (fbErr !== null) return fbErr
+        } else {
+          return { ok: false, reason: `prepare-failed:${message.slice(0, 120)}`, ...(eligibleFallback ? { fallbackEligible: true } : {}) }
+        }
       }
     }
     if (signal?.aborted) return { ok: false, reason: 'cancelled' }
@@ -237,7 +247,12 @@ export function createModelProvider(deps) {
         if (leading.startsWith('```')) {
           scanFenced = true
           const nl = leading.indexOf('\n')
-          if (nl < 0) return ''
+          if (nl < 0) {
+            if (leading.length > 16 || (leading.length >= 8 && !/^```(?:json)?[ \t]*\r?$/iu.test(leading))) {
+              return 'output-invalid-json'
+            }
+            return ''
+          }
           const afterFence = leading.slice(nl + 1).replace(/^\s+/u, '')
           if (afterFence === '') return ''
           if (afterFence[0] !== '{') {
@@ -277,7 +292,7 @@ export function createModelProvider(deps) {
           }
         }
       }
-      if (scanClosedAt >= 0 && !scanFenced) {
+      if (scanClosedAt >= 0) {
         const trailing = text.slice(scanClosedAt + 1).replace(/\s+/gu, '')
         if (trailing.length > 8) return 'output-invalid-json'
       }

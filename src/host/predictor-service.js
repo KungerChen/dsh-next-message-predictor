@@ -367,6 +367,9 @@ export function createPredictorService(options) {
     ) {
       return Promise.resolve(true)
     }
+    if (!prewarmInflight.has(sessionId) && prewarmInflight.size >= MAX_PREWARM_ENTRIES) {
+      return Promise.resolve(false)
+    }
     clearPrewarm(sessionId)
     const ac = new AbortController()
     const timeoutSig = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(4000) : undefined
@@ -431,13 +434,15 @@ export function createPredictorService(options) {
             prep.reason === 'cancelled' ||
             prep.reason === 'llm-service-unavailable'
           )
-          if (!nonFallbackFail && (prep === null || prep.ok !== true) && !prewarmSignal.aborted) {
+          const shouldRetryFallback = prep === null || (prep.ok !== true && resolvedRoute.source === 'fixed' && !nonFallbackFail)
+          if (shouldRetryFallback && !prewarmSignal.aborted) {
             prep = await modelProvider.prepareOnly({
               route: resolvedRoute,
               sessionSelection: context.modelSelection,
               config: callConfig,
               signal: prewarmSignal,
               allowFallback: true,
+              fallbackOnly: prep?.fallbackEligible === true,
             }).catch(() => null)
           }
           if (prep?.ok === true) {
@@ -977,13 +982,15 @@ export function createPredictorService(options) {
           prep.reason === 'cancelled' ||
           prep.reason === 'llm-service-unavailable'
         )
-        if (!nonFallbackEagerFail && (prep === null || prep.ok !== true)) {
+        const shouldRetryFallback = prep === null || (prep.ok !== true && resolvedRoute.source === 'fixed' && !nonFallbackEagerFail)
+        if (shouldRetryFallback) {
           prep = await modelProvider.prepareOnly({
             route: resolvedRoute,
             sessionSelection: context.modelSelection,
             config: callConfig,
             signal: combinedSignal,
             allowFallback: true,
+            fallbackOnly: prep?.fallbackEligible === true,
           })
         }
         if (timeoutSignal?.aborted && !signal?.aborted) {
@@ -1016,7 +1023,10 @@ export function createPredictorService(options) {
     // Cold-cache cap uses modelWindow & remaining daily budget headroom (subtracting both used AND reserved tokens).
     const dailyLimit = Number(config.dailyTokenBudget) > 0 ? Number(config.dailyTokenBudget) : 0
     const ledgerSnap = ledger !== null && typeof ledger.snapshot === 'function' ? ledger.snapshot() : null
-    const dailyUsed = (Number(ledgerSnap?.usedTokens) || 0) + (Number(ledgerSnap?.reservedTokens) || 0)
+    // ledgerSnap.usedTokens already includes reservedTokens (committedTokens = measured + estimated + reserved).
+    const dailyUsed = Number.isFinite(Number(ledgerSnap?.usedTokens))
+      ? Number(ledgerSnap.usedTokens)
+      : (Number(ledgerSnap?.measuredTokens) || 0) + (Number(ledgerSnap?.estimatedTokens) || 0) + (Number(ledgerSnap?.reservedTokens) || 0)
     const remainingBudgetCap = dailyLimit > 0 ? Math.max(0, dailyLimit - dailyUsed - effectiveMaxOutput) : 32000
     const mainPrefixCap = Math.min(
       modelWindow > 0 ? Math.max(1000, modelWindow - effectiveMaxOutput) : 64000,
@@ -1763,7 +1773,10 @@ export function createPredictorService(options) {
       // (avoid yielding a microtask in the common case so concurrent waiters attach cleanly).
       if (registry.hasUnwindingForTurn(turnKey)) {
         await registry.awaitUnwindingForTurn(turnKey)
+        if (disposed) return operationError(OPERATION_PREDICT, 'disposed', 'plugin is not active')
         if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
+        const afterUnwindStale = staleReason()
+        if (afterUnwindStale) return respond({ kind: RESULT_STALE, reason: afterUnwindStale })
         const afterUnwind = cachedOffer(cacheKey)
         if (afterUnwind !== undefined) {
           diagnostics.count('cacheHits')
@@ -1784,7 +1797,10 @@ export function createPredictorService(options) {
         if (registry.activeCount(preemptableAuto) > 0) {
           registry.cancelWhere(preemptableAuto)
           if (registry.hasUnwindingForTurn(turnKey)) await registry.awaitUnwindingForTurn(turnKey)
+          if (disposed) return operationError(OPERATION_PREDICT, 'disposed', 'plugin is not active')
           if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
+          const afterPreemptStale = staleReason()
+          if (afterPreemptStale) return respond({ kind: RESULT_STALE, reason: afterPreemptStale })
           production = registry.findProduction(cacheKey)
         }
       }
@@ -1961,9 +1977,14 @@ export function createPredictorService(options) {
         return handleSessionState(operation, body)
       case OPERATION_ROUTE_TEST:
         return handleRouteTest(body, signal)
-      case OPERATION_STATUS:
+      case OPERATION_STATUS: {
         await ledger?.ensureLoaded?.()
-        return operationResult(operation, statusValue({ fresh: body?.fresh === true }))
+        const fresh = body?.fresh === true
+        const localBuildInfo = typeof adapter.localBuildAsync === 'function'
+          ? await adapter.localBuildAsync({ fresh })
+          : undefined
+        return operationResult(operation, statusValue({ fresh, ...(localBuildInfo !== undefined ? { localBuild: localBuildInfo } : {}) }))
+      }
       case OPERATION_CONFIG_GET:
         return operationResult(operation, { ...currentConfigStatus(), restarted: false })
       case OPERATION_CONFIG_SET:
@@ -2401,7 +2422,7 @@ export function createPredictorService(options) {
       ...currentConfigStatus(),
       // The page compares this with its own bundle version (restart pending?).
       version: PLUGIN_VERSION,
-      localBuild: adapter.localBuild?.(statusOptions) ?? { runningId: null, installedId: null, state: 'unknown', canApply: false, reason: 'update-unavailable' },
+      localBuild: statusOptions?.localBuild ?? adapter.localBuild?.(statusOptions) ?? { runningId: null, installedId: null, state: 'unknown', canApply: false, reason: 'update-unavailable' },
       enabled: effective.config.enabled,
       mode: providerMode(effective.config),
       route,

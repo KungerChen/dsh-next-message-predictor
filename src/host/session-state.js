@@ -26,6 +26,7 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
   const tracked = new Map()
   const invalidatedEpochs = new Map()
   const offerEpochs = new Map()
+  let anySessionInvalidated = false
   const offerLimit = Number.isInteger(maxActiveOffers) && maxActiveOffers > 0 ? maxActiveOffers : MAX_ACTIVE_OFFER_GROUPS
   const origRegister = typeof state.registerOffer === 'function' ? state.registerOffer.bind(state) : null
   const origSnapshot = typeof state.snapshot === 'function' ? state.snapshot.bind(state) : null
@@ -35,7 +36,8 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
   const isInvalidated = (suggestionId, sessionId) => {
     const stamped = offerEpochs.get(suggestionId)
     if (stamped === undefined) {
-      return typeof sessionId === 'string' && sessionId !== '' && (invalidatedEpochs.get(sessionId) ?? 0) > 0
+      if (typeof sessionId === 'string' && sessionId !== '') return (invalidatedEpochs.get(sessionId) ?? 0) > 0
+      return anySessionInvalidated
     }
     const sid = sessionId ?? stamped.sessionId
     const curEpoch = invalidatedEpochs.get(sid) ?? 0
@@ -53,6 +55,10 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
   if (origRegister !== null) {
     state.registerOffer = function registerOffer(offer, sessionId, turn, snap, anchor, configRevision) {
       pruneTracked()
+      if (offer != null && typeof offer.suggestionId === 'string') {
+        if (isInvalidated(offer.suggestionId, sessionId)) return false
+        if (tracked.has(offer.suggestionId)) return true
+      }
       const ok = origRegister(offer, sessionId, turn, snap, anchor, configRevision)
       if (ok && offer != null && typeof offer.suggestionId === 'string' && typeof offer.expiresAt === 'number' && offer.expiresAt > now()) {
         while (tracked.size >= offerLimit) {
@@ -117,6 +123,7 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
   }
   state.invalidateSessionOffers = function invalidateSessionOffers(sessionId) {
     if (typeof sessionId !== 'string' || sessionId === '') return
+    anySessionInvalidated = true
     invalidatedEpochs.set(sessionId, (invalidatedEpochs.get(sessionId) ?? 0) + 1)
     while (invalidatedEpochs.size > MAX_PAUSE_SESSIONS) {
       invalidatedEpochs.delete(invalidatedEpochs.keys().next().value)

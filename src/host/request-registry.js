@@ -182,13 +182,15 @@ export function createRequestRegistry(options = {}) {
     const cancel = () => {
       detach()
       resolve({ kind: 'unavailable', reason: 'cancelled' })
-      if (production.settled || production.waiters.size > 0) return false
+      if (production.settled || production.foregroundWaiters > 0) return false
       if (production.keepAliveOnLastWaiter === true) {
-        // Enforce the waiterless background keep-alive cap AT DETACH TIME (not dispatch time)
-        // counting by foregroundWaiters === 0 so a passive cacheOnly waiter never distorts keep-alive slots.
-        const currentKeepAlive = activeCount((_o, p) => p !== production && p.keepAliveOnLastWaiter === true && p.foregroundWaiters === 0)
+        if (production.waiters.size > 0) return false
+        const currentKeepAlive = activeCount((_o, p) => p !== production && p.keepAliveOnLastWaiter === true && p.waiters.size === 0)
         if (currentKeepAlive < maxKeepAlive) return false
         production.keepAliveOnLastWaiter = false
+      } else if (production.waiters.size > 0) {
+        // Last foreground waiter left before LLM dispatch: passive cacheOnly waiters must never keep an undispatched call alive.
+        for (const passiveCancel of [...production.waiters]) passiveCancel()
       }
       production.abort.abort()
       return true
@@ -250,11 +252,11 @@ export function createRequestRegistry(options = {}) {
     return count
   }
 
-  /** Abort the oldest waiterless background keep-alive production (optionally matching predicate) to free a slot. */
+  /** Abort the oldest truly waiterless background keep-alive production (optionally matching predicate) to free a slot. */
   function evictOldestKeepAlive(predicate) {
     for (const production of allProductions) {
       if (production.settled || production.abort.signal.aborted === true) continue
-      if (production.keepAliveOnLastWaiter === true && production.foregroundWaiters === 0) {
+      if (production.keepAliveOnLastWaiter === true && production.waiters.size === 0) {
         if (typeof predicate === 'function' && !predicate(production.owner, production)) continue
         production.keepAliveOnLastWaiter = false
         production.abort.abort()

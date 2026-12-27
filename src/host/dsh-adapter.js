@@ -17,7 +17,7 @@
 
 import { ENTRY_ID, ROUTE } from '../shared/config.js'
 import { PLUGIN_BUILD_ID } from '../shared/build-id.js'
-import { applyBuildUpdate, inspectLocalBuild } from './build-integrity.js'
+import { applyBuildUpdate, inspectLocalBuild, inspectLocalBuildAsync } from './build-integrity.js'
 
 const ROUTE_REGISTERED = Symbol('nmp.route')
 
@@ -46,11 +46,9 @@ export function createHostAdapter(ctx) {
 
   let cachedBuild = null
   let cachedBuildAt = 0
+  let inflightBuildInspect = null
   const monotonicNow = () => (typeof performance === 'object' && typeof performance.now === 'function' ? performance.now() : Date.now())
-  const inspectLocalBuildFresh = () => {
-    const hmr = tryGetService(ctx, 'hmr')
-    const available = typeof hmr?.runExclusive === 'function' && typeof hmr?.reconcileProfile === 'function'
-    const result = inspectLocalBuild(tryGetService(ctx, 'profileContext')?.dir, available, undefined, PLUGIN_BUILD_ID)
+  const storeBuildCache = (result) => {
     if (result?.state !== 'unknown') {
       cachedBuild = result
       cachedBuildAt = monotonicNow()
@@ -60,13 +58,32 @@ export function createHostAdapter(ctx) {
     }
     return result
   }
+  const inspectLocalBuildFresh = () => {
+    const hmr = tryGetService(ctx, 'hmr')
+    const available = typeof hmr?.runExclusive === 'function' && typeof hmr?.reconcileProfile === 'function'
+    return storeBuildCache(inspectLocalBuild(tryGetService(ctx, 'profileContext')?.dir, available, undefined, PLUGIN_BUILD_ID))
+  }
   const localBuild = (options) => {
     if (options?.fresh !== true && cachedBuild !== null && monotonicNow() - cachedBuildAt < 3000) return cachedBuild
     return inspectLocalBuildFresh()
   }
+  const localBuildAsync = async (options) => {
+    if (options?.fresh !== true && cachedBuild !== null && monotonicNow() - cachedBuildAt < 3000) return cachedBuild
+    if (inflightBuildInspect !== null) return inflightBuildInspect
+    const hmr = tryGetService(ctx, 'hmr')
+    const available = typeof hmr?.runExclusive === 'function' && typeof hmr?.reconcileProfile === 'function'
+    const promise = inspectLocalBuildAsync(tryGetService(ctx, 'profileContext')?.dir, available, undefined, PLUGIN_BUILD_ID)
+      .then((res) => storeBuildCache(res))
+      .finally(() => {
+        if (inflightBuildInspect === promise) inflightBuildInspect = null
+      })
+    inflightBuildInspect = promise
+    return promise
+  }
   async function applyLocalUpdate(targetBuildId, signal, isActive) {
     cachedBuild = null
     cachedBuildAt = 0
+    inflightBuildInspect = null
     return applyBuildUpdate({ hmr: tryGetService(ctx, 'hmr'), inspect: inspectLocalBuildFresh, entryId: ENTRY_ID, targetBuildId, signal, isActive })
   }
 
@@ -229,6 +246,7 @@ export function createHostAdapter(ctx) {
     sendClaimAvailable: () => typeof tryGetService(ctx, 'sessionController')?.state === 'function',
     readSessionState: (sessionId, signal) => tryGetService(ctx, 'sessionController')?.state?.({ sessionId }, signal),
     localBuild,
+    localBuildAsync,
     applyLocalUpdate,
     connection,
     currentEntryConfig,
