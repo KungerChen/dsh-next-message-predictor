@@ -234,7 +234,7 @@ export function apply(ctx, rawConfig) {
             prewarmTimers.delete(sessionId)
             if (fiberDisposed) return
             void service.prewarmTurn(sessionId, anchor).catch(() => {})
-          }, 50)
+          }, 20)
           timer?.unref?.()
           prewarmTimers.set(sessionId, timer)
         }

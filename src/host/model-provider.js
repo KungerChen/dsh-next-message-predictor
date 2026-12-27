@@ -243,6 +243,8 @@ export function createModelProvider(deps) {
     let scanInStr = false
     let scanEsc = false
     let scanClosedAt = -1
+    let trailingNonWs = 0
+    let trailingTotal = 0
     const checkStreamValidity = () => {
       if (text.length > MAX_STREAM_CHARS) return 'output-response-too-large'
       if (!scanStarted) {
@@ -259,6 +261,10 @@ export function createModelProvider(deps) {
               return 'output-invalid-json'
             }
             return ''
+          }
+          const fenceHeader = leading.slice(0, nl)
+          if (!/^```(?:json)?[ \t]*\r?$/iu.test(fenceHeader)) {
+            return 'output-invalid-json'
           }
           let afterPos = scanPos + nl + 1
           while (afterPos < text.length && /\s/u.test(text[afterPos])) afterPos += 1
@@ -302,8 +308,11 @@ export function createModelProvider(deps) {
         }
       }
       if (scanClosedAt >= 0) {
-        const trailing = text.slice(scanClosedAt + 1).replace(/\s+/gu, '')
-        if (trailing.length > 8) return 'output-invalid-json'
+        for (; scanPos < text.length; scanPos += 1) {
+          trailingTotal += 1
+          if (!/\s/u.test(text[scanPos])) trailingNonWs += 1
+          if (trailingNonWs > 8 || trailingTotal > 128) return 'output-invalid-json'
+        }
       }
       return ''
     }

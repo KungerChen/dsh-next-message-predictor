@@ -1,4 +1,4 @@
-import { copyFile, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
 const TRANSIENT_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
@@ -41,6 +41,33 @@ export async function renameWithRetry(from, to) {
       const code = error !== null && typeof error === 'object' ? error.code : ''
       if (!TRANSIENT_FS_CODES.has(code) || attempt >= RETRY_DELAYS_MS.length) throw error
       if (code !== 'EBUSY' && await isExistingDirectory(to)) throw error
+      await delay(RETRY_DELAYS_MS[attempt])
+    }
+  }
+}
+
+/** Retry transient Windows file-lock errors (EPERM/EACCES/EBUSY) on stat. */
+export async function statWithRetry(file) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await stat(file)
+    } catch (error) {
+      const code = error !== null && typeof error === 'object' ? error.code : ''
+      if (!TRANSIENT_FS_CODES.has(code) || attempt >= RETRY_DELAYS_MS.length) throw error
+      await delay(RETRY_DELAYS_MS[attempt])
+    }
+  }
+}
+
+/** Retry transient Windows file-lock errors (EPERM/EACCES/EBUSY) on appendFile. */
+export async function appendFileWithRetry(file, data, options) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await appendFile(file, data, options)
+      return
+    } catch (error) {
+      const code = error !== null && typeof error === 'object' ? error.code : ''
+      if (!TRANSIENT_FS_CODES.has(code) || attempt >= RETRY_DELAYS_MS.length) throw error
       await delay(RETRY_DELAYS_MS[attempt])
     }
   }

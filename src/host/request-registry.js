@@ -261,14 +261,26 @@ export function createRequestRegistry(options = {}) {
     return count
   }
 
-  /** Abort the oldest truly waiterless background keep-alive production (optionally matching predicate) to free a slot. */
-  function evictOldestKeepAlive(predicate) {
-    for (const production of allProductions) {
-      if (production.settled || production.abort.signal.aborted === true) continue
-      if (production.keepAliveOnLastWaiter === true && production.waiters.size === 0) {
+  /**
+   * Abort the oldest background keep-alive production (optionally matching predicate) to free a slot.
+   * By default protects active passive on-screen viewers (`waiters.size === 0` only); pass
+   * `{ allowPassiveOnly: true }` when a foreground request would otherwise be blocked with `busy`.
+   */
+  function evictOldestKeepAlive(predicate, options = {}) {
+    const allowPassiveOnly = options?.allowPassiveOnly === true
+    for (const pass of (allowPassiveOnly ? [false, true] : [false])) {
+      for (const production of allProductions) {
+        if (production.settled || production.abort.signal.aborted === true) continue
+        const eligible = pass
+          ? (production.keepAliveOnLastWaiter === true && production.foregroundWaiters === 0)
+          : (production.keepAliveOnLastWaiter === true && production.waiters.size === 0)
+        if (!eligible) continue
         if (typeof predicate === 'function' && !predicate(production.owner, production)) continue
         production.keepAliveOnLastWaiter = false
         production.abort.abort()
+        if (production.waiters.size > 0) {
+          for (const passiveCancel of [...production.waiters]) passiveCancel()
+        }
         return true
       }
     }

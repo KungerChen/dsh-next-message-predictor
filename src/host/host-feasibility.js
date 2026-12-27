@@ -131,7 +131,11 @@ export function validateToolPairs(messages) {
         if (block?.type === 'tool-call') {
           const id = typeof block.id === 'string' && block.id !== ''
             ? block.id
-            : typeof block.callId === 'string' ? block.callId : ''
+            : typeof block.callId === 'string' && block.callId !== ''
+              ? block.callId
+              : typeof block.toolCallId === 'string' && block.toolCallId !== ''
+                ? block.toolCallId
+                : typeof block.tool_call_id === 'string' ? block.tool_call_id : ''
           if (id === '' || seenCalls.has(id)) return { ok: false, reason: 'invalid-tool-call-id', index: i }
           seenCalls.add(id)
           pendingCalls.add(id)
@@ -218,7 +222,7 @@ export function checkPrefixEligibility(input) {
   if (capabilities?.sessionLogService === true && sessionLogExcluded !== true) {
     return { eligible: false, reason: 'session-log-not-excluded' }
   }
-  if (config?.includeTurnFacts === false && Array.isArray(messages) && messages.some((m) => m?.role === 'tool' || (Array.isArray(m?.content) && m.content.some((b) => b?.type === 'tool-call')))) {
+  if (config?.includeTurnFacts === false && Array.isArray(messages) && messages.some((m) => m?.role === 'tool' || m?.role === 'tool-result' || (Array.isArray(m?.content) && m.content.some((b) => b?.type === 'tool-call' || b?.type === 'tool-result')))) {
     return { eligible: false, reason: 'turn-facts-disabled' }
   }
   if (redactionNeeded === true) return { eligible: false, reason: 'redaction-required' }

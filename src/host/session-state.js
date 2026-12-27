@@ -26,6 +26,7 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
   const tracked = new Map()
   const invalidatedEpochs = new Map()
   const offerEpochs = new Map()
+  const revokedIds = new Set()
   let anySessionInvalidated = false
   const offerLimit = Number.isInteger(maxActiveOffers) && maxActiveOffers > 0 ? maxActiveOffers : MAX_ACTIVE_OFFER_GROUPS
   const origRegister = typeof state.registerOffer === 'function' ? state.registerOffer.bind(state) : null
@@ -34,11 +35,26 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
   const origSendableOffer = typeof state.sendableOffer === 'function' ? state.sendableOffer.bind(state) : null
   const origClaimSend = typeof state.claimSend === 'function' ? state.claimSend.bind(state) : null
   const origFinishOffer = typeof state.finishOffer === 'function' ? state.finishOffer.bind(state) : null
+  const markRevoked = (suggestionId) => {
+    revokedIds.add(suggestionId)
+    while (revokedIds.size > MAX_TERMINALS) {
+      revokedIds.delete(revokedIds.keys().next().value)
+    }
+  }
   const isInvalidated = (suggestionId, sessionId) => {
+    if (revokedIds.has(suggestionId)) return true
     const stamped = offerEpochs.get(suggestionId)
     if (stamped === undefined) {
       if (typeof sessionId === 'string' && sessionId !== '') return (invalidatedEpochs.get(sessionId) ?? 0) > 0
-      return anySessionInvalidated
+      if (!anySessionInvalidated) return false
+      // When origIsOfferValid exists, probe invalidated sessions directly so unrelated sessions are never collaterally killed.
+      if (origIsOfferValid !== null) {
+        for (const sid of invalidatedEpochs.keys()) {
+          if (origIsOfferValid(suggestionId, sid) === true) return true
+        }
+        return false
+      }
+      return true
     }
     const sid = sessionId ?? stamped.sessionId
     const curEpoch = invalidatedEpochs.get(sid) ?? 0
@@ -80,6 +96,7 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
     state.registerOffer = function registerOffer(offer, sessionId, turn, snap, anchor, configRevision) {
       pruneTracked()
       if (offer != null && typeof offer.suggestionId === 'string') {
+        if (revokedIds.has(offer.suggestionId)) return false
         const curEpoch = invalidatedEpochs.get(sessionId) ?? 0
         const stamped = offerEpochs.get(offer.suggestionId)
         if (stamped !== undefined) {
@@ -100,6 +117,7 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
           if (oldestId === undefined) break
           tracked.delete(oldestId)
           offerEpochs.delete(oldestId)
+          markRevoked(oldestId)
         }
         while (offerEpochs.size >= MAX_TERMINALS) {
           const oldestEpochId = offerEpochs.keys().next().value
@@ -181,7 +199,10 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
   state.invalidateSessionOffers = function invalidateSessionOffers(sessionId) {
     if (typeof sessionId !== 'string' || sessionId === '') return
     anySessionInvalidated = true
-    invalidatedEpochs.set(sessionId, (invalidatedEpochs.get(sessionId) ?? 0) + 1)
+    const nextEpoch = (invalidatedEpochs.get(sessionId) ?? 0) + 1
+    // Refresh insertion order (true LRU) so long-running hosts never evict an active session's epoch.
+    invalidatedEpochs.delete(sessionId)
+    invalidatedEpochs.set(sessionId, nextEpoch)
     while (invalidatedEpochs.size > MAX_PAUSE_SESSIONS) {
       invalidatedEpochs.delete(invalidatedEpochs.keys().next().value)
     }

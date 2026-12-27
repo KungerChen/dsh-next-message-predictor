@@ -20,10 +20,10 @@
 // 保存设置会让插件在同一进程里重启：index.js 用 shareWithinProcess 让新旧实例
 // 共用内存里的待匹配建议，屏幕上那条建议的去向和匹配不因重启而丢失。
 
-import { appendFile, mkdir, readdir, stat } from 'node:fs/promises'
+import { mkdir, readdir } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { readFileWithRetry, renameWithRetry, unlinkWithRetry, writeJsonAtomic } from './atomic-json.js'
+import { appendFileWithRetry, readFileWithRetry, renameWithRetry, statWithRetry, unlinkWithRetry, writeJsonAtomic } from './atomic-json.js'
 
 import { normalizePhraseKey } from '../shared/output-validation.js'
 import { normalizeAdapterUsage, sanitizeReasonCode } from './usage-accounting.js'
@@ -278,7 +278,7 @@ export function createResultsLog(options) {
   const store = options.shareWithinProcess === true ? sharedResultsStore(filePath) : newResultsStore()
   const pending = store.pending
 
-  async function initialize() {
+  async function ensureRecordingStateLoaded() {
     if (store.recordingStatePromise == null) {
       store.recordingStatePromise = (async () => {
         store.nextRotateAt ??= 0
@@ -313,9 +313,13 @@ export function createResultsLog(options) {
       })()
     }
     await store.recordingStatePromise
+  }
+
+  async function initialize() {
+    await ensureRecordingStateLoaded()
     if (store.initialized) return
     try {
-      const info = await stat(filePath)
+      const info = await statWithRetry(filePath)
       store.bytes = info.size
     } catch (error) {
       store.bytes = error.code === 'ENOENT' ? 0 : Infinity
@@ -434,7 +438,7 @@ export function createResultsLog(options) {
         if (!/^events\..+\.jsonl$/u.test(name)) continue
         const path = join(dir, name)
         try {
-          const info = await stat(path)
+          const info = await statWithRetry(path)
           if (info.mtimeMs < cutoff) await unlinkWithRetry(path)
         } catch {
           /* 单个文件失败忽略 */
@@ -462,7 +466,7 @@ export function createResultsLog(options) {
         // Refresh actual size from disk (fixes stale `Infinity` after transient initial stat failure
         // and detects external deletion without restarting).
         try {
-          const info = await stat(filePath)
+          const info = await statWithRetry(filePath)
           store.bytes = info.size
         } catch (error) {
           if (error.code !== 'ENOENT') throw error
@@ -477,7 +481,7 @@ export function createResultsLog(options) {
         for (let suffix = 0; suffix < 16; suffix += 1) {
           const candidate = suffix === 0 ? destination : join(dir, `events.${stamp}-${suffix}.jsonl`)
           try {
-            const existing = await stat(candidate)
+            const existing = await statWithRetry(candidate)
             if (!existing.isFile() || suffix === 15) {
               throw Object.assign(new Error('rotation destination already exists'), { code: 'EEXIST' })
             }
@@ -529,23 +533,8 @@ export function createResultsLog(options) {
           if (!store.recordingStateError) await noteRecordingGap()
           return
         }
-        // Retry briefly on transient Windows file locks (AV scan / concurrent reader) before declaring a recording gap.
-        let appendError = null
-        for (let attempt = 0; attempt < 4; attempt += 1) {
-          try {
-            await appendFile(filePath, line, 'utf8')
-            appendError = null
-            break
-          } catch (error) {
-            appendError = error
-            if (attempt < 3 && (error?.code === 'EBUSY' || error?.code === 'EPERM' || error?.code === 'EACCES')) {
-              await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)))
-              continue
-            }
-            break
-          }
-        }
-        if (appendError !== null) throw appendError
+        // Full 465ms exponential backoff on transient Windows file locks (AV scan / concurrent reader).
+        await appendFileWithRetry(filePath, line, 'utf8')
         store.bytes = Math.max(0, store.bytes) + lineBytes
         store.writeCount += 1
         if (store.activeReaders === 0) await cleanupOldFiles()
@@ -687,6 +676,7 @@ export function createResultsLog(options) {
         modelFirstShown: false,
         disposition: null,
         accepted: null,
+        claimed: null,
         matched: false,
       })
       // 空闲时也要在保留期结束时释放正文。
@@ -780,19 +770,18 @@ export function createResultsLog(options) {
     return append(line)
   }
 
-  /** Synchronously record a granted send-on-Tab claim before in-process `user/message` fires. */
+  /** Synchronously record a granted send-on-Tab claim before in-process `user/message` fires (without prematurely mutating shown/accepted). */
   function noteSendClaim(suggestionId, choice) {
     if (typeof suggestionId !== 'string' || suggestionId === '') return
     const entry = pending.get(suggestionId)
     if (entry === undefined) return
-    if (!entry.shown) entry.shown = true
     const choiceProvided = choice !== null && choice !== undefined && Number.isInteger(choice.index) && choice.index >= 0
     const index = choiceProvided ? choice.index : 0
     const fromRing = entry.ring?.[index]?.source
     const source = SOURCES.includes(fromRing)
       ? fromRing
       : SOURCES.includes(choice?.source) ? choice.source : entry.ring[0]?.source ?? 'model'
-    if (entry.accepted === null) entry.accepted = { index, source, choiceUnknown: !choiceProvided }
+    entry.claimed = { index, source, choiceUnknown: !choiceProvided }
   }
 
   /**
@@ -808,24 +797,33 @@ export function createResultsLog(options) {
     if (typeof sessionId !== 'string' || sessionId === '' || typeof text !== 'string' || text.trim() === '') {
       return { matched: false }
     }
+    const effectiveAcceptedOf = (entry) => {
+      if (entry.accepted !== null) return entry.accepted
+      if (entry.claimed !== null) {
+        const claimedText = entry.ring?.[entry.claimed.index]?.text
+        if (typeof claimedText === 'string' && matchScore(claimedText, text).exact) return entry.claimed
+      }
+      return null
+    }
     let chosen = null
     for (const [id, entry] of pending) {
-      if (entry.sessionId !== sessionId || entry.matched || !entry.shown) continue
-      // Prefer explicitly accepted offer over unaccepted sibling; break ties by most recent (>=).
-      const entryAccepted = entry.accepted !== null
-      const chosenAccepted = chosen !== null && chosen.entry.accepted !== null
+      const effAcc = effectiveAcceptedOf(entry)
+      if (entry.sessionId !== sessionId || entry.matched || (!entry.shown && effAcc === null)) continue
+      // Prefer explicitly accepted (or exact-matched claimed) offer over unaccepted sibling; break ties by most recent (>=).
+      const entryAccepted = effAcc !== null
+      const chosenAccepted = chosen !== null && chosen.effAcc !== null
       if (
         chosen === null ||
         (entryAccepted && !chosenAccepted) ||
         (entryAccepted === chosenAccepted && entry.at >= chosen.entry.at)
       ) {
-        chosen = { id, entry }
+        chosen = { id, entry, effAcc }
       }
     }
     if (chosen === null) return { matched: false }
     const entry = chosen.entry
     const modelTexts = entry.ring.filter((candidate) => candidate.source === 'model').map((candidate) => candidate.text)
-    const acceptedModel = entry.accepted !== null && entry.accepted.source === 'model' ? entry.ring[entry.accepted.index]?.text : undefined
+    const acceptedModel = chosen.effAcc !== null && chosen.effAcc.source === 'model' ? entry.ring[chosen.effAcc.index]?.text : undefined
     let score = null
     let uncertainCandidate = false
     for (const candidate of typeof acceptedModel === 'string' ? [acceptedModel] : modelTexts) {
@@ -916,12 +914,26 @@ export function createResultsLog(options) {
         continue
       }
       const rawLines = text.split('\n')
+      // Inspect first non-empty line timestamp so clock-skew/out-of-order files never trigger false early-stop!
+      let firstLineInWindow = false
+      if (Number.isFinite(windowStart)) {
+        for (let f = 0; f < rawLines.length; f += 1) {
+          if (rawLines[f] === '') continue
+          const tm = /"t":(\d+)/u.exec(rawLines[f].slice(0, 80))
+          if (tm !== null && Number(tm[1]) >= windowStart) firstLineInWindow = true
+          break
+        }
+      }
       let sinceYield = 0
       let consecutiveOld = 0
       for (let i = rawLines.length - 1; i >= 0; i -= 1) {
         const line = rawLines[i]
         if (line === '') continue
         if (line.length > 4096) {
+          if (Number.isFinite(windowStart)) {
+            const tm = /"t":(\d+)/u.exec(line.slice(0, 80))
+            if (tm !== null && Number(tm[1]) < windowStart) continue
+          }
           result.droppedLines += 1
           result.partial = true
           continue
@@ -935,7 +947,7 @@ export function createResultsLog(options) {
         }
         if (Number.isFinite(windowStart) && typeof obj?.t === 'number' && obj.t < windowStart) {
           consecutiveOld += 1
-          if (consecutiveOld >= 64) break
+          if (consecutiveOld >= 64 && !firstLineInWindow) break
           continue
         }
         consecutiveOld = 0
@@ -963,7 +975,8 @@ export function createResultsLog(options) {
    */
   async function summary(days = 7) {
     await store.queue
-    await initialize()
+    // Never touch store.bytes outside store.queue (prevents stat race with concurrent append).
+    await ensureRecordingStateLoaded()
     const windowDays = Math.max(1, Math.min(30, Number(days) || 7))
     const timeZone = getTimeZone()
     // 设置页每次打开和点“刷新”都会要一次汇总；几秒内重复请求直接用上一次的结果。
