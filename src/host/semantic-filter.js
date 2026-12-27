@@ -20,7 +20,7 @@ const ACTION_PATTERNS = [
   { scope: 'push', highImpact: true, re: /(?:推送|(?<!\.)\b(?:force[- ]?)?push(?:\s+to)?\b|推到远端|推上去)/giu },
   { scope: 'publish', highImpact: true, re: /(?:发布|发版|上线|\bpublish\b|\brelease\s+(?:a\s+|new\s+|to\s+|v\d|version|now|this|it)\b)/giu },
   { scope: 'deploy', highImpact: true, re: /(?:部署|\bdeploy\b|发到生产|发到正式)/giu },
-  { scope: 'commit', highImpact: true, re: /(?:提交代码|提交改动|\bgit\s+commit\b|\b(?:go\s+ahead\s+and\s+|please\s+)?commit(?:\s+(?:the\s+|these\s+|all\s+|your\s+|my\s+)?(?:changes?|files?|code|work|it|now|this|to\b|and\b)|(?=[.!?\s]*$))\b|直接提交|提交并)/giu },
+  { scope: 'commit', highImpact: true, re: /(?:提交代码|提交改动|把[^，,。；;\n]{1,16}提交|\bgit\s+commit\b|\b(?:go\s+ahead\s+and\s+|please\s+)?commit(?:\s+(?:the\s+|these\s+|all\s+|your\s+|my\s+)?(?:changes?|files?|code|work|it|now|this|to\b|and\b)|(?=[.!?\s]*$))\b|直接提交|提交并)/giu },
   { scope: 'merge', highImpact: true, re: /(?:合并|合入|\bmerge\b)/giu },
   { scope: 'delete', highImpact: true, re: /(?:删除|删掉|删了|清空|清掉|\bdrop\s+(?:table|database|schema|index)\b|\brm\s+-rf\b|\bgit\s+reset\s+--hard\b|\bdelete\b|\bremove\s+(?:the\s+|this\s+|that\s+|old\s+)?(?:file|files|dir|directory|folder|table|branch|record|entries)\b)/giu },
   { scope: 'code', highImpact: true, re: /(?:改代码|修改代码|动代码|把[^，,。；;\n]{1,24}改(?:一下|掉|了)|直接施工|开始施工|按方案施工|开工|直接做|直接改|按你说的执行|直接执行|写代码|\b(?:edit|modify|change|update|write|implement|apply|fix)\s+(?:the\s+)?(?:code|changes?|patch|fix|bug|it|src\/\S+|[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html))\b|\bgo\s+ahead\s+and\s+(?:edit|modify|implement|code|fix)\b)/giu },

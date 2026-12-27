@@ -28,12 +28,15 @@ export function detectConversationLanguage(messages) {
     .replace(/`[^`\n]{1,200}`/gu, ' ')
     .replace(/https?:\/\/[^\s]+/giu, ' ')
     .replace(/(?:^|[\s"'`(])(?:[A-Za-z0-9_.-]+\/){1,8}[A-Za-z0-9_.-]+/gu, ' ')
-    .replace(/\b[A-Z][a-z]+(?:Error|Exception)\s*:\s*[^\n]{0,120}/gu, ' ')
+    .replace(/^\s*(?:at\s+\S+.*|(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|Error|FAIL|Expected:|Received:)[^\n]*)$/gmu, ' ')
+    .replace(/\b[A-Z][a-z]+(?:Error|Exception)(?:\s*\[[^\]]+\])?\s*:\s*[^\n]{0,120}/gu, ' ')
+  const EN_FUNCTION_WORDS_RE = /\b(?:the|is|are|was|were|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b/iu
   const classify = (text) => {
     const prose = stripCodeAndPaths(text)
     const cjk = (prose.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/gu) ?? []).length
     const latin = (prose.match(/[A-Za-z]{2,}/gu) ?? []).length
     if (cjk >= 2 && latin < cjk * 3) return 'zh'
+    if (cjk >= 1 && !EN_FUNCTION_WORDS_RE.test(prose) && latin < cjk * 6) return 'zh'
     if (latin >= 2 && cjk === 0) return 'en'
     if (latin >= 2 && latin >= cjk * 3) return 'en'
     if (cjk >= 1 && latin < 2) return 'zh'
@@ -273,13 +276,17 @@ export function buildManualSuffix(earlier, options) {
   const shown = Array.isArray(earlier) ? earlier.filter((text) => typeof text === 'string' && text.trim() !== '') : []
   const candidates = Number.isInteger(options?.candidates) && options.candidates > 1 ? Math.min(5, options.candidates) : 1
   const lang = options?.conversationLanguage === 'en' ? 'en' : 'zh'
+  const formatOverride = options?.formatOverride === true && candidates > 1
   if (lang === 'en') {
+    const schemaLine = formatOverride
+      ? ` Output ONLY single-line JSON: {"suggestions":["most likely","alternative"]} (up to ${candidates} distinct intents: #1 direct next step, #2 verify/inspect/why, #3 scope refinement) or {"suggestion":null}.`
+      : ''
     const floor = 'Return null ONLY if it involves private info, unapproved high-impact actions, or truly nothing fits.'
     if (shown.length === 0) {
       const ask = candidates > 1
         ? `Give up to ${candidates} distinct next-message candidates ranked by likelihood; do not abstain just for mild uncertainty.`
         : 'Give the single most likely next message; do not abstain just for mild uncertainty.'
-      return ['', '', `Note: the user explicitly requested a prediction. ${ask} ${floor}`].join('\n')
+      return ['', '', `Note: the user explicitly requested a prediction. ${ask} ${floor}${schemaLine}`].join('\n')
     }
     const askMore = candidates > 1
       ? `Give up to ${candidates} genuinely different candidates (not minor rewrites of the earlier ones).`
@@ -289,16 +296,19 @@ export function buildManualSuffix(earlier, options) {
       '',
       `Note: the user explicitly asked for another option distinct from earlier suggestions. ${askMore}`,
       'Try a different angle such as checking a detail, running verification, moving to the next step, or asking why.',
-      `Do not abstain just for mild uncertainty. ${floor}`,
+      `Do not abstain just for mild uncertainty. ${floor}${schemaLine}`,
       ...shown.map((text) => `- ${text}`),
     ].join('\n')
   }
+  const schemaLine = formatOverride
+    ? ` 只返回单行 JSON：{"suggestions":["最可能的一句","另一种可能"]}（最多 ${candidates} 条意图各异：#1 直接推进、#2 验证/追因、#3 换角度），无建议时用 {"suggestion":null}。`
+    : ''
   const floor = '只有会涉及私人信息、需要用户授权审批，或对话里确实没有任何可以接的话时，才返回 null。'
   if (shown.length === 0) {
     const ask = candidates > 1
       ? `请按可能性从高到低给出最多 ${candidates} 条不同的后续建议，不要因为把握不大就返回 null。`
       : '请给出最可能的那一句，不要因为把握不大就返回 null。'
-    return ['', '', `补充：这次是用户主动按快捷键要建议。${ask}${floor}`].join('\n')
+    return ['', '', `补充：这次是用户主动按快捷键要建议。${ask}${floor}${schemaLine}`].join('\n')
   }
   const askMore = candidates > 1
     ? `请给出最多 ${candidates} 条不同于上面的新建议：不要重复它们，也不要只改几个字。`
@@ -308,7 +318,7 @@ export function buildManualSuffix(earlier, options) {
     '',
     `补充：这一回合此前已生成过下面这些建议，用户主动要求换一条。${askMore}`,
     '可以换一个角度，例如追问某个细节、要求验证或检查结果、推进到下一步、要求解释原因。',
-    `不要因为把握不大就返回 null。${floor}`,
+    `不要因为把握不大就返回 null。${floor}${schemaLine}`,
     ...shown.map((text) => `- ${text}`),
   ].join('\n')
 }

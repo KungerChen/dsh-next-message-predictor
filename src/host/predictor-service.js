@@ -234,6 +234,8 @@ export function createPredictorService(options) {
   const acceptedIds = boundedSet()
   const releasedRequests = boundedSet()
   const recordedOfferIds = boundedSet(200)
+  /** suggestionId -> { request, dispatchKey, startedAt, meta } for first-delivery accounting (no phantom keep-alive offers). */
+  const offerMetaById = boundedMap(200)
   /** suggestionId -> dispatchKey（B05/O01 关联；有界）。 */
   const suggestionDispatches = boundedMap()
   /**
@@ -424,6 +426,7 @@ export function createPredictorService(options) {
             maxGraphemes: config.maxSuggestionGraphemes,
             minCount: config.habitMinCount,
             maxPhrases: LOCAL_PHRASES_MAX,
+            conversationLanguage: ctx.conversationLanguage,
           })
         } catch {
           habits = []
@@ -432,19 +435,22 @@ export function createPredictorService(options) {
       for (const text of Array.isArray(habits) ? habits : []) add(text, SOURCE_HABIT)
     }
     const rawPinned = Array.isArray(config.pinnedPhrases) ? config.pinnedPhrases : []
-    // Language- & workflow-aware pinned phrase reranking (preserves user order on ties).
+    // Language- & chronological-workflow-aware pinned phrase reranking (preserves user order in Chinese chats so English CLI pins like `npm run check` stay in place).
     const lang = ctx.conversationLanguage === 'en' ? 'en' : ctx.conversationLanguage === 'zh' ? 'zh' : ''
     const turnStats = ctx.turnStats
-    const needsTest = turnStats && turnStats.fileWrites > 0 && turnStats.testRuns === 0
-    const hasError = turnStats && ((turnStats.structured?.exitNonZero ?? 0) > 0 || (turnStats.structured?.toolErrors ?? 0) > 0)
-    const rankedPinned = rawPinned.length > 1 && (lang !== '' || needsTest || hasError)
+    const needsTest = turnStats
+      ? (typeof turnStats.dirtyAfterLastTest === 'boolean' ? turnStats.dirtyAfterLastTest : turnStats.fileWrites > 0 && turnStats.testRuns === 0)
+      : false
+    const hasError = turnStats
+      ? (typeof turnStats.lastErrorUnresolved === 'boolean' ? turnStats.lastErrorUnresolved : ((turnStats.structured?.exitNonZero ?? 0) > 0 || (turnStats.structured?.toolErrors ?? 0) > 0))
+      : false
+    const rankedPinned = rawPinned.length > 1 && (lang === 'en' || needsTest || hasError)
       ? rawPinned
           .map((text, idx) => {
             if (typeof text !== 'string') return { text, idx, score: -100 }
             const hasCjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(text)
             let score = 0
             if (lang === 'en') score += hasCjk ? -2 : 2
-            else if (lang === 'zh') score += hasCjk ? 2 : 0
             if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
             if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
             return { text, idx, score }
@@ -561,9 +567,15 @@ export function createPredictorService(options) {
         ? { ...config, maxOutputTokens: baseOutputCap }
         : config
     // Overlap route prepareOnly() with contextReader.read() for BOTH fixed mode AND live session mode
-    // (when live session already exposes its active provider/model) to hide route-prep latency.
+    // (skipping synthetic `deepseek-chat-export`), using a child AbortController so abandoned prep aborts cleanly.
     let eagerPrep = null
     let eagerRouteKey = ''
+    let eagerAbort = null
+    const abortEager = () => {
+      if (eagerAbort !== null && !eagerAbort.signal.aborted) {
+        try { eagerAbort.abort() } catch { /* ignore */ }
+      }
+    }
     if (typeof modelProvider.prepareOnly === 'function') {
       let hintSelection
       if (config.modelMode === 'session') {
@@ -572,7 +584,7 @@ export function createPredictorService(options) {
           const reqCtx = typeof liveSess?.requestContext === 'function' ? liveSess.requestContext() : null
           const p = reqCtx?.provider ?? reqCtx?.modelSelection?.provider
           const m = reqCtx?.model ?? reqCtx?.modelSelection?.model
-          if (typeof p === 'string' && p !== '' && typeof m === 'string' && m !== '') {
+          if (typeof p === 'string' && p !== '' && p !== 'deepseek-chat-export' && typeof m === 'string' && m !== '') {
             hintSelection = { provider: p, model: m }
           }
         } catch { /* fallback to post-read resolve */ }
@@ -581,12 +593,14 @@ export function createPredictorService(options) {
         const earlyRoute = modelProvider.resolveRoute(config, hintSelection)
         if (earlyRoute.ok === true) {
           eagerRouteKey = `${earlyRoute.provider}\u0000${earlyRoute.model}\u0000${earlyRoute.reasoningEffort ?? ''}`
+          eagerAbort = new AbortController()
+          const eagerSignal = combinedSignal === undefined ? eagerAbort.signal : AbortSignal.any([combinedSignal, eagerAbort.signal])
           eagerPrep = Promise.resolve(
             modelProvider.prepareOnly({
               route: earlyRoute,
               sessionSelection: hintSelection,
               config: callConfig,
-              signal: combinedSignal,
+              signal: eagerSignal,
               allowFallback: false,
             }),
           ).catch(() => null)
@@ -600,13 +614,18 @@ export function createPredictorService(options) {
       turnFactsMode: strat.turnFactsMode,
     })
     if (timeoutSignal?.aborted && !signal?.aborted) {
+      abortEager()
       diagnostics.count('unavailable')
       diagnostics.record('context-timeout', { elapsedMs: Date.now() - started })
       return { kind: 'unavailable', reason: 'timeout' }
     }
     reason = invalidated()
-    if (reason) return { kind: RESULT_STALE, reason }
+    if (reason) {
+      abortEager()
+      return { kind: RESULT_STALE, reason }
+    }
     if (context.ok !== true) {
+      abortEager()
       diagnostics.count('contextFailures')
       diagnostics.record('context-abstain', { reason: context.reason })
       return { kind: 'abstain', reason: context.reason }
@@ -625,6 +644,7 @@ export function createPredictorService(options) {
     // 2) 路由锁定 + 完整预算终检（N05 / N08：预留前获取最终路由与真实模板/手动历史开销）。
     const resolvedRoute = modelProvider.resolveRoute(config, context.modelSelection)
     if (resolvedRoute.ok !== true) {
+      abortEager()
       diagnostics.count('unavailable')
       return { kind: 'unavailable', reason: resolvedRoute.reason }
     }
@@ -634,9 +654,14 @@ export function createPredictorService(options) {
     let modelWindow = 0
     if (typeof modelProvider.prepareOnly === 'function') {
       const resolvedKey = `${resolvedRoute.provider}\u0000${resolvedRoute.model}\u0000${resolvedRoute.reasoningEffort ?? ''}`
-      let prep = eagerPrep !== null && eagerRouteKey === resolvedKey ? await eagerPrep : null
+      let prep = null
+      if (eagerPrep !== null && eagerRouteKey === resolvedKey) {
+        prep = await eagerPrep
+      } else {
+        abortEager()
+      }
       const nonFallbackEagerFail = prep !== null && prep.ok !== true && (
-        (typeof prep.reason === 'string' && prep.reason.includes('unsupported-reasoning-effort')) ||
+        (typeof prep.reason === 'string' && prep.reason.includes('unsupported-reasoning-effort') && resolvedRoute.source !== 'fixed') ||
         prep.reason === 'cancelled' ||
         prep.reason === 'llm-service-unavailable'
       )
@@ -665,16 +690,20 @@ export function createPredictorService(options) {
     }
     // “换一条”：仅取同一回合内仍未过期且宿主仍认可有效的模型候选（N04 / N18 / R10 / R44）。
     const conversationLanguage = context.conversationLanguage === 'en' ? 'en' : 'zh'
-    const langPromptOptions = { ...promptOptions, conversationLanguage }
     const langBasePromptOptions = { ...basePromptOptions, conversationLanguage }
     const earlier = request.trigger === 'manual' ? validOfferedTexts(turnKeyFor(request)) : []
-    const manualSuffix = request.trigger === 'manual' ? buildManualSuffix(earlier, { candidates: candidateCount, conversationLanguage }) : ''
+    // Keep system prompt byte-invariant across auto & manual/multi-candidate calls for KV-cache hits;
+    // carry multi-candidate JSON schema override in manualSuffix instead.
+    const manualSuffix = request.trigger === 'manual'
+      ? buildManualSuffix(earlier, { candidates: candidateCount, formatOverride: candidateCount > 1, conversationLanguage })
+      : ''
     const effectiveMaxOutput = Math.max(1, Number(preparedHandle?.config?.maxTokens ?? callConfig.maxOutputTokens) || 256)
     const targetInputTokens = Number(config.targetInputTokens) > 0 ? Number(config.targetInputTokens) : 0
     // §05 Main-session prefix path (auto & manual, strictly pre-dispatch checked, zero post-dispatch fallback retries).
-    // Cold-cache cap uses modelWindow & remaining daily budget headroom instead of the small 2k excerpt cap so real sessions hit KV cache!
+    // Cold-cache cap uses modelWindow & remaining daily budget headroom (subtracting both used AND reserved tokens).
     const dailyLimit = Number(config.dailyTokenBudget) > 0 ? Number(config.dailyTokenBudget) : 0
-    const dailyUsed = ledger !== null && typeof ledger.snapshot === 'function' ? Number(ledger.snapshot()?.usedTokens) || 0 : 0
+    const ledgerSnap = ledger !== null && typeof ledger.snapshot === 'function' ? ledger.snapshot() : null
+    const dailyUsed = (Number(ledgerSnap?.usedTokens) || 0) + (Number(ledgerSnap?.reservedTokens) || 0)
     const remainingBudgetCap = dailyLimit > 0 ? Math.max(0, dailyLimit - dailyUsed - effectiveMaxOutput) : 32000
     const mainPrefixCap = Math.min(
       modelWindow > 0 ? Math.max(1000, modelWindow - effectiveMaxOutput) : 64000,
@@ -723,10 +752,9 @@ export function createPredictorService(options) {
     }
     let baseInput = context.input
     let input = request.trigger === 'manual' ? `${baseInput}${manualSuffix}` : baseInput
-    const system = mainPrefixReq !== null ? mainPrefixReq.system : buildSystemPrompt(langPromptOptions)
-    const defaultSystemTokens = estimateTokens(buildSystemPrompt(langBasePromptOptions))
-    const actualSystemTokens = estimateTokens(buildSystemPrompt(langPromptOptions))
-    const manualExtraTokens = Math.max(0, actualSystemTokens - defaultSystemTokens) + estimateTokens(manualSuffix)
+    const system = mainPrefixReq !== null ? mainPrefixReq.system : buildSystemPrompt(langBasePromptOptions)
+    const actualSystemTokens = estimateTokens(buildSystemPrompt(langBasePromptOptions))
+    const manualExtraTokens = estimateTokens(manualSuffix)
     let finalInputTokens = mainPrefixReq !== null
       ? mainPrefixReq.estimatedInputTokens
       : Math.max(Number(context.estimatedTokens) || 0, actualSystemTokens + estimateTokens(input) + 24)
@@ -788,7 +816,17 @@ export function createPredictorService(options) {
         targetInputTokens,
       })
       diagnostics.count('abstains')
-      return { kind: RESULT_ABSTAIN, reason: 'context-over-budget', filterContext: { ...(context.constraints ?? {}), finalAssistantText: context.messages.at(-1)?.text ?? '' } }
+      return {
+        kind: RESULT_ABSTAIN,
+        reason: 'context-over-budget',
+        filterContext: {
+          ...(context.constraints ?? {}),
+          finalAssistantText: context.messages.at(-1)?.text ?? '',
+          conversationLanguage,
+          turnStats: context.turnStats,
+        },
+        fullMessages: context.fullMessages,
+      }
     }
     let reservation
     if (ledger !== null) {
@@ -981,21 +1019,53 @@ export function createPredictorService(options) {
       const fresh = earlierKeys !== null
         ? passed.filter((candidate) => !earlierKeys.has(normalizePhraseKey(candidate)))
         : passed
-      if (fresh.length === 0) {
+      // Post-parse semantic diversity dedup across multi-candidate outputs (character-bigram Dice >= 0.65).
+      const distinct = []
+      const bigramCache = []
+      const bigramsOf = (text) => {
+        const chars = Array.from(normalizePhraseKey(text))
+        if (chars.length < 2) return new Set(chars)
+        const set = new Set()
+        for (let i = 0; i < chars.length - 1; i += 1) set.add(chars[i] + chars[i + 1])
+        return set
+      }
+      for (const candidate of fresh) {
+        const cur = bigramsOf(candidate)
+        let nearDup = false
+        for (const prev of bigramCache) {
+          if (cur.size === 0 || prev.size === 0) continue
+          let inter = 0
+          for (const bg of cur) if (prev.has(bg)) inter += 1
+          if ((2 * inter) / (cur.size + prev.size) >= 0.65) {
+            nearDup = true
+            break
+          }
+        }
+        if (!nearDup) {
+          distinct.push(candidate)
+          bigramCache.push(cur)
+        }
+      }
+      if (distinct.length === 0) {
         diagnostics.record('model-abstained', { elapsedMs, reason: 'repeated' })
         return { kind: 'abstain', reason: 'repeated-suggestion', filterContext, fullMessages: context.fullMessages }
       }
       diagnostics.count('offers')
       return {
         kind: 'offer',
-        text: fresh[0],
-        alternatives: fresh.slice(1),
+        text: distinct[0],
+        alternatives: distinct.slice(1),
         filterContext,
         fullMessages: context.fullMessages,
         meta: { provider: outcome.route?.provider ?? route.provider, model: outcome.route?.model ?? route.model, effort: outcome.effort, elapsedMs },
       }
     }
-    const failFilterContext = { ...(context.constraints ?? { evidenceStatus: 'readable' }), finalAssistantText: context.messages.at(-1)?.text ?? '' }
+    const failFilterContext = {
+      ...(context.constraints ?? { evidenceStatus: 'readable' }),
+      finalAssistantText: context.messages.at(-1)?.text ?? '',
+      conversationLanguage,
+      turnStats: context.turnStats,
+    }
     if (outcome.kind === 'abstain') {
       diagnostics.count('abstains')
       diagnostics.record('model-abstain', { reason: sanitizeReasonCode(outcome.reason), elapsedMs })
@@ -1114,12 +1184,16 @@ export function createPredictorService(options) {
       if (result.kind === RESULT_OFFER && !sessionState.registerOffer(result, sessionId, turn, initialState, request.anchor, revision)) {
         result = { kind: RESULT_UNAVAILABLE, reason: 'session-state-capacity' }
       }
-      const alreadyRecorded =
-        result.kind === RESULT_OFFER &&
-        typeof result.suggestionId === 'string' &&
-        result.suggestionId !== '' &&
-        recordedOfferIds.has(result.suggestionId)
-      if (!alreadyRecorded || extra?.cached === true) {
+      const offerId = result.kind === RESULT_OFFER && typeof result.suggestionId === 'string' ? result.suggestionId : ''
+      const alreadyRecorded = offerId !== '' && recordedOfferIds.has(offerId)
+      if (!alreadyRecorded) {
+        const origin = offerId !== '' ? offerMetaById.get(offerId) : undefined
+        if (origin !== undefined) {
+          recordResult(result, origin.request, origin.dispatchKey, origin.startedAt, origin.meta, { cached: false })
+        } else {
+          recordResult(result, request, dispatchKey, requestStartedAt, meta, extra)
+        }
+      } else if (extra?.cached === true) {
         recordResult(result, request, dispatchKey, requestStartedAt, meta, extra)
       }
       const response = predictResponse(request, result)
@@ -1199,12 +1273,13 @@ export function createPredictorService(options) {
           return { status: 200, body: predictResponse(request, { kind: RESULT_UNAVAILABLE, reason: 'session-state-capacity' }) }
         }
         if (typeof offerResult.suggestionId === 'string' && offerResult.suggestionId !== '' && !recordedOfferIds.has(offerResult.suggestionId)) {
+          const origin = offerMetaById.get(offerResult.suggestionId)
           recordResult(
             offerResult,
-            prodOwner?.request ?? request,
-            prodOwner?.dispatchKey ?? dispatchKey,
-            prodOwner?.startedAt ?? requestStartedAt,
-            prodMeta,
+            origin?.request ?? prodOwner?.request ?? request,
+            origin?.dispatchKey ?? prodOwner?.dispatchKey ?? dispatchKey,
+            origin?.startedAt ?? prodOwner?.startedAt ?? requestStartedAt,
+            origin?.meta ?? prodMeta,
             { cached: false },
           )
         }
@@ -1414,11 +1489,16 @@ export function createPredictorService(options) {
           }
           if (result.kind === RESULT_OFFER) {
             cacheOffer(cacheKey, result)
-            // Authoritatively record the finished non-cached offer ONCE using the production's own
-            // trigger/dispatchKey/meta so cancelled foreground waiters and concurrent cacheOnly
-            // hydrations can never drop or double-record an offer!
-            if (typeof result.suggestionId === 'string' && result.suggestionId !== '' && !recordedOfferIds.has(result.suggestionId)) {
-              recordResult(result, request, dispatchKey, requestStartedAt, currentProd.meta, { cached: false })
+            // Store origin metadata so the FIRST actual delivery (foreground waiter OR cacheOnly hydration)
+            // records the offer ONCE with its original trigger/dispatchKey/meta; undelivered cancelled
+            // keep-alives never phantom-inflate the offers / display-rate metrics.
+            if (typeof result.suggestionId === 'string' && result.suggestionId !== '') {
+              offerMetaById.set(result.suggestionId, {
+                request,
+                dispatchKey,
+                startedAt: requestStartedAt,
+                meta: currentProd.meta,
+              })
             }
           }
           return result

@@ -64,6 +64,11 @@ const BEARER_PROSE = new Set([
   'credential', 'credentials', 'auth', 'access', 'prefix', 'format', 'required', 'invalid', 'expired', 'refresh',
 ])
 
+/** Set-Cookie / Cookie 标准属性名（不是凭据值）。 */
+const COOKIE_STANDARD_ATTRS = new Set([
+  'domain', 'path', 'expires', 'max-age', 'samesite', 'priority', 'partitioned', 'secure', 'httponly', 'version',
+])
+
 const REDACTION_RULES = [
   // PEM 私钥块（RSA / EC / OPENSSH / PKCS#8 …）。没有 END 行时遮到文本末尾。
   [/-----BEGIN (?:[A-Z0-9 ]* )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]* )?PRIVATE KEY-----|$)/gu, '[REDACTED_PRIVATE_KEY]'],
@@ -82,28 +87,54 @@ const REDACTION_RULES = [
   [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/gu, '[REDACTED_TOKEN]'],
   [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/gu, '[REDACTED_KEY]'],
   [/\bAIza[0-9A-Za-z_-]{30,}\b/gu, '[REDACTED_KEY]'],
+  [/\bya29\.[A-Za-z0-9._-]{20,}/gu, '[REDACTED_TOKEN]'],
   [/\bhf_[A-Za-z0-9]{24,}\b/gu, '[REDACTED_TOKEN]'],
   [/\bnpm_[A-Za-z0-9]{30,}\b/gu, '[REDACTED_TOKEN]'],
   // Slack / Discord / Telegram webhook URL 含嵌入式凭据，不因 isPartOfUrlOrPath 漏遮。
   [/\bhttps:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]{16,}/gu, '[REDACTED_WEBHOOK]'],
   [/\bhttps:\/\/discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{16,}/gu, '[REDACTED_WEBHOOK]'],
   [/\bhttps:\/\/api\.telegram\.org\/bot\d+:[A-Za-z0-9_-]{20,}/gu, 'https://api.telegram.org/bot[REDACTED]'],
-  // URL 查询参数中的签名/令牌/密钥（AWS S3 / GCS / Azure SAS 预签名链接等，遇 & / # 停止，幂等）。
+  // URL 查询参数中的签名/令牌/密钥（遇 & / # / 中文标点 / Markdown 括号 / 引号停止，幂等）。
   [
-    /([?&](?:sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential|token|key|api[_-]?key|access[_-]?token|auth|secret|sas)=)([^&#\s]{8,})/giu,
-    (match, prefix, value) => (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value) ? null : `${prefix}[REDACTED]`),
+    /([?&](sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential|token|key|api[_-]?key|access[_-]?token|auth|secret|sas)=)([^&#\s"'`<>()[\]{},;，。！？、；：（）【】\u3400-\u9fff]{8,})/giu,
+    (match, prefix, paramName, value) => {
+      if (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value)) return null
+      const lowerParam = String(paramName).toLowerCase()
+      if (lowerParam === 'key' || lowerParam === 'auth') {
+        const hasMix = /[A-Za-z]/u.test(value) && /[0-9]/u.test(value)
+        if (!hasMix && value.length < 16) return null
+        if (!/[0-9+/=]/u.test(value) && /^[a-z]+(?:[._-][a-z]+)+$/u.test(value)) return null
+      }
+      return `${prefix}[REDACTED]`
+    },
   ],
   // URL / 数据库连接串中的 Basic Auth 凭据（支持密码中含未编码 `@`，限长防 ReDoS）。
   [
     /(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/[^/\s:@]{0,64}:)([^/\s]{3,128})(@[^/\s@]+)/gu,
     (match, prefix, secret, suffix) => (secret === '[REDACTED]' ? null : `${prefix}[REDACTED]${suffix}`),
   ],
+  // HTTP Authorization: Digest / OAuth / AWS4-HMAC-SHA256 参数化凭据头（幂等）。
+  [
+    /\b(Authorization[ \t]*:[ \t]*(?:Digest|OAuth|AWS4-HMAC-SHA256))[ \t]+([^\r\n]+)/giu,
+    (match, prefix, rawParams) => {
+      let changed = false
+      const next = rawParams.replace(
+        /\b(nonce|cnonce|response|opaque|oauth_token|oauth_signature|Signature|Credential|SignedHeaders)=("?)([^",\r\n\s]+)\2/giu,
+        (pair, k, q, v) => {
+          if (v === '[REDACTED]') return pair
+          changed = true
+          return `${k}=${q}[REDACTED]${q}`
+        },
+      )
+      return changed ? `${prefix} ${next}` : null
+    },
+  ],
   // HTTP Authorization: Basic / Token / ApiKey 凭据头（幂等，避免重复匹配 [REDACTED]）。
   [
     /\b(Authorization[ \t]*:[ \t]*(?:Basic|Token|ApiKey))[ \t]+([^\s"',;\[\]]{6,})/giu,
     (match, prefix, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : `${prefix} [REDACTED]`),
   ],
-  // HTTP Cookie / Set-Cookie 多键值头：逐项遮蔽疑似会话/鉴权 Cookie 值，保持幂等。
+  // HTTP Cookie / Set-Cookie 多键值头：逐项遮蔽疑似会话/鉴权 Cookie 值，放行标准属性（Domain/Path/SameSite 等），保持幂等。
   [
     /\b((?:Set-)?Cookie)[ \t]*:[ \t]*([^\r\n]+)/giu,
     (match, header, rawVal) => {
@@ -111,7 +142,7 @@ const REDACTION_RULES = [
       const next = rawVal.replace(
         /\b([A-Za-z0-9_.-]{1,48})=([^;\r\n\s]+)/gu,
         (pair, k, v) => {
-          if (v === '[REDACTED]') return pair
+          if (v === '[REDACTED]' || COOKIE_STANDARD_ATTRS.has(String(k).toLowerCase())) return pair
           const isSecretKey = /(?:session|sess|sid|auth|token|jwt|csrf|xsrf|key|secret|pwd|pass|cred)/iu.test(k)
           const isOpaque = v.length >= 16 || (v.length >= 8 && /[A-Za-z]/u.test(v) && /[0-9]/u.test(v))
           if (isSecretKey || isOpaque) {
@@ -126,6 +157,30 @@ const REDACTION_RULES = [
   ],
   // Bearer 令牌：纯字母令牌也要遮，但“Bearer authentication”这类说明文字不是令牌。
   [/\bBearer\s+([A-Za-z0-9._~+/=-]{8,})/giu, (match, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : 'Bearer [REDACTED]')],
+  // Shell `export TOKEN=...` / `export MY_API_KEY=...`（覆盖无前缀的裸 TOKEN/KEY/AUTH 变量名）。
+  [
+    /\b(export[ \t]+(?:[A-Za-z_][A-Za-z0-9_]*)?(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH)[A-Za-z0-9_]*=)["']?([^\s"'`;&|#]{6,})["']?/giu,
+    (match, prefix, value, offset, full) => {
+      const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
+      if (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value) || isCodeRefValue(value, nextChar)) return null
+      return `${prefix}[REDACTED]`
+    },
+  ],
+  // 多行 YAML 块标量密码（如 `db_password: |\n  MySuperSecret2026`）。
+  [
+    new RegExp(`(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*:[ \\t]*[|>][-+]?[ \\t]*\\r?\\n([ \\t]+[^\\r\\n]+)`, 'giu'),
+    (match, name, line) => (line.trim() === '[REDACTED]' || NOT_A_SECRET_VALUE.test(line.trim()) ? null : `${name}: [REDACTED]`),
+  ],
+  // 引号包裹的含空格口令/passphrase（如 `passphrase="correct horse battery staple"`）。
+  [
+    new RegExp(`(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*(?:[:=：＝])[ \\t]*(["'])([^"'\\r\\n]{4,120})\\2`, 'giu'),
+    (match, name, quote, value) => {
+      if (!/[ \t]/u.test(value)) return null
+      if (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value.trim())) return null
+      if (/^pwd$/iu.test(name) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(value.trim())) return null
+      return `${name}=[REDACTED]`
+    },
+  ],
   // 名字 = 值（支持 JSON 引号键；保留名字，只遮值；pwd 后接路径如 `/workspace/app` 不是密码）。
   [
     ASSIGNMENT_RE,
@@ -136,14 +191,27 @@ const REDACTION_RULES = [
       return `${name}=[REDACTED]`
     },
   ],
-  // token / cookie（含 *_token / JSON 引号键）：值要么 ≥8 位且同时含字母和数字，要么是 ≥16 位的不透明串。
-  // 因此“输入 token: 1406”这类用量数字和“token=deepseek”这类短词不会被替换。
+  // token / cookie（含 *_token / JSON 引号键）：值要么 ≥8 位且同时含字母和数字，要么是 ≥16 位的不透明串；放行代码引用与占位符。
+  // 因此“输入 token: 1406”这类用量数字、“token=deepseek”以及 `auth_token=process.env.AUTH_TOKEN` 不会被替换。
   [
-    /(?<![A-Za-z0-9])((?:[A-Za-z0-9_-]{1,32}[_-])?(?:token|cookie))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*["']?(?:(?=[^\s"',;&?#]*[A-Za-z])(?=[^\s"',;&?#]*[0-9])[^\s"',;&?#]{8,}|[A-Za-z0-9_+/=.-]{16,})/giu,
-    (match, name) => `${name}=[REDACTED]`,
+    /(?<![A-Za-z0-9])((?:[A-Za-z0-9_-]{1,32}[_-])?(?:token|cookie))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*["']?((?:(?=[^\s"',;&?#]*[A-Za-z])(?=[^\s"',;&?#]*[0-9])[^\s"',;&?#]{8,}|[A-Za-z0-9_+/=.-]{16,}))/giu,
+    (match, name, value, offset, full) => {
+      const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
+      if (NOT_A_SECRET_VALUE.test(value) || isCodeRefValue(value, nextChar)) return null
+      if (!/[0-9+/=]/u.test(value) && /^[a-z]+(?:[._-][a-z]+)+$/u.test(value)) return null
+      return `${name}=[REDACTED]`
+    },
   ],
-  // key（含 *_key / JSON 引号键）: 后面跟一长串不透明字符。
-  [/(?<![A-Za-z0-9])((?:[A-Za-z0-9_-]{1,32}[_-])?key)\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*["']?[A-Za-z0-9_+/=.-]{24,}/giu, (match, name) => `${name}=[REDACTED]`],
+  // key（含 *_key / JSON 引号键）: 后面跟一长串不透明字符；放行代码引用、环境变量与纯小写蛇形/点分标识符（如索引名/i18n 键）。
+  [
+    /(?<![A-Za-z0-9])((?:[A-Za-z0-9_-]{1,32}[_-])?key)\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*["']?([A-Za-z0-9_+/=.-]{24,})/giu,
+    (match, name, value, offset, full) => {
+      const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
+      if (NOT_A_SECRET_VALUE.test(value) || isCodeRefValue(value, nextChar)) return null
+      if (!/[0-9+/=]/u.test(value) && /^[a-z]+(?:[._-][a-z]+)+$/u.test(value)) return null
+      return `${name}=[REDACTED]`
+    },
+  ],
   // 邮箱，以及把 @ 写成 [at] / (at) / ＠ 的写法（负向后行 + RFC 长度上界避免 O(N²) ReDoS）。
   [/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}\b/gu, '[REDACTED_EMAIL]'],
   [/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}[ \t]*(?:\[at\]|\(at\)|\{at\}|＠)[ \t]*[A-Za-z0-9-]{1,63}(?:[ \t]*(?:\.|\[dot\]|\(dot\))[ \t]*[A-Za-z0-9-]{1,63}){1,8}/giu, '[REDACTED_EMAIL]'],
@@ -740,8 +808,8 @@ export function formatActiveRestrictions(restrictions, lang = 'zh') {
 
 const TRUNCATION_MARKER = '\n[…内容因长度限制被截断…]\n'
 
-/** 识别单条长消息中不可丢弃的限制、否定、失败结论、报错行、评审问题或编号选项片段（中英文，N03 / F02 / R14 / R34）。 */
-const CRITICAL_CLAUSE_RE = /(?:不要|先别|别|暂不|暂不要|禁止|不得|不准|不能合并|只评审|只改|仅改|测试失败|失败|报错|高危|阻塞|回归|待修复|待确认|方案\s*[A-D1-9]|选项\s*[A-D1-9]|(?:^|[。；;\n])\s*(?:[1-9][.、)]|-\s*\[\s*\]|✖\s|not\s+ok\s+|---\s*FAIL:|diff\s+--git)|\b(?:do\s+not|don['’]?t|never|review\s+only|read[- ]?only|failed|failing|error:|assertionerror|typeerror|exit\s+code\s+[1-9]|option\s+[A-D1-9]|step\s+[1-9]|P[012]\b|TS\d{4}:|error\[E\d+\])\b|FAIL\s+\S)/iu
+/** 识别单条长消息中不可丢弃的限制、否定、失败结论、报错行、未完成/提问或编号选项片段（中英文，N03 / F02 / R14 / R34）。 */
+const CRITICAL_CLAUSE_RE = /(?:不要|先别|别|暂不|暂不要|禁止|不得|不准|不能合并|只评审|只改|仅改|测试失败|失败|报错|高危|阻塞|回归|待修复|待确认|下一步|剩余|待处理|未完成|遗留|[？?]\s*$|方案\s*[A-D1-9]|选项\s*[A-D1-9]|(?:^|[。；;\n])\s*(?:[1-9][.、)]|-\s*\[\s*\]|✖\s|not\s+ok\s+|---\s*FAIL:|diff\s+--git)|\b(?:do\s+not|don['’]?t|never|review\s+only|read[- ]?only|failed|failing|error:|assertionerror|typeerror|exit\s+code\s+[1-9]|option\s+[A-D1-9]|step\s+[1-9]|next\s+steps?|remaining|todo|fixme|P[012]\b|TS\d{4}:|error\[E\d+\])\b|FAIL\s+\S)/iu
 
 /** 按 grapheme 截断；保留开头与结尾，中间放显式标记。 */
 function truncateText(text, maxGraphemes, headRatio) {
@@ -816,9 +884,17 @@ function smartTruncateText(text, maxGraphemes, headRatio) {
   }
 }
 
-/** 用户消息是否带有需要跨轮保留的约束/限制/解禁/决策（中英文）。 */
-function hasRestrictionOrDecision(text) {
-  return typeof text === 'string' && /(?:不要|先别|别|暂不|暂不要|禁止|不得|不准|只评审|仅评审|只改|仅改|只看|只允许|先给方案|先跑.*再|选方案|就第|按方案|可以改代码|可以提交|可以推送|批准实施|\b(?:do\s+not|don['’]?t|never|review\s+only|read[- ]?only|only\s+(?:edit|update)|go\s+with\s+option|go\s+ahead\s+(?:and|to)|approved\s+to)\b)/iu.test(text)
+/** 用户消息是否带有需要跨轮保留的约束/限制/解禁/决策/多步议程（中英文）。 */
+function hasRestrictionOrDecision(text, isFirstTurn = false) {
+  if (typeof text !== 'string') return false
+  if (/(?:不要|先别|别|暂不|暂不要|禁止|不得|不准|只评审|仅评审|只改|仅改|只看|只允许|先给方案|先跑.*再|选方案|就第|按方案|可以改代码|可以提交|可以推送|批准实施|\b(?:do\s+not|don['’]?t|never|review\s+only|read[- ]?only|only\s+(?:edit|update)|go\s+with\s+option|go\s+ahead\s+(?:and|to)|approved\s+to)\b)/iu.test(text)) {
+    return true
+  }
+  if (isFirstTurn) {
+    // Turn-1 multi-step numbered agenda or checklist ("1. ... 2. ..." / "- [ ]") anchors later turns.
+    if (/(?:(?:^|[\s：:；;。])\s*1[.、)]\s*\S[\s\S]{0,160}\s2[.、)]\s*\S|-\s*\[\s*\])/u.test(text)) return true
+  }
+  return false
 }
 
 /** 最近用户消息是否在回指前文助手给出的选项/列表/方案（R34 镜像测试，中英文）。 */
@@ -1021,7 +1097,7 @@ export function trimMessages(messages, limits) {
         const restrictionCap = earlierUserCount >= 2 ? earlierUserCount - 1 : earlierUserCount
         const restrictionTurns = []
         for (let i = finalIndex - 1; i >= 0; i -= 1) {
-          if (turns[i].user !== null && !users.has(i) && hasRestrictionOrDecision(turns[i].user)) {
+          if (turns[i].user !== null && !users.has(i) && hasRestrictionOrDecision(turns[i].user, i === 0)) {
             restrictionTurns.push(i)
             if (restrictionTurns.length >= restrictionCap) break
           }
@@ -1225,7 +1301,10 @@ export function summarizeTurn(events, turnNumber, options = {}) {
   let backgrounded = 0
   let denied = 0
   let unknownOutcomes = 0
+  let dirtyAfterLastTest = false
+  let lastErrorUnresolved = false
   const callIds = new Set()
+  const testCallIds = new Set()
   const liveResults = options.liveToolResults instanceof Map ? options.liveToolResults : null
 
   const list = Array.isArray(events) ? events : []
@@ -1247,9 +1326,16 @@ export function summarizeTurn(events, turnNumber, options = {}) {
       if (turn !== turnNumber) continue
       toolCalls += 1
       const name = typeof data.name === 'string' ? data.name : ''
-      if (FILE_WRITE_TOOLS.test(name)) fileWrites += 1
-      if (isTestCommandInvocation(name, data.arguments)) testRuns += 1
       const callId = typeof data.callId === 'string' ? data.callId : typeof data.id === 'string' ? data.id : ''
+      if (FILE_WRITE_TOOLS.test(name)) {
+        fileWrites += 1
+        dirtyAfterLastTest = true
+      }
+      if (isTestCommandInvocation(name, data.arguments)) {
+        testRuns += 1
+        dirtyAfterLastTest = false
+        if (callId !== '') testCallIds.add(callId)
+      }
       if (callId !== '') callIds.add(callId)
     } else if (event.type === 'tool/result') {
       const data = event.data !== null && typeof event.data === 'object' ? event.data : {}
@@ -1262,32 +1348,40 @@ export function summarizeTurn(events, turnNumber, options = {}) {
       // Only correlate live structured enum when committed callId matches current turn & branch!
       // Classify each tool/result into AT MOST ONE outcome bucket (no double-counting denied).
       const liveEnum = callId !== '' && liveResults !== null ? liveResults.get(callId) : undefined
+      let failed = false
+      let passedTest = false
       if (liveEnum !== undefined) {
-        if (liveEnum.kind === 'denied') denied += 1
-        else if (liveEnum.kind === 'tool-error') toolErrors += 1
-        else if (liveEnum.kind === 'exit-zero') exitZero += 1
-        else if (liveEnum.kind === 'exit-nonzero') exitNonZero += 1
-        else if (liveEnum.kind === 'timed-out') timedOut += 1
+        if (liveEnum.kind === 'denied') { denied += 1; failed = true }
+        else if (liveEnum.kind === 'tool-error') { toolErrors += 1; failed = true }
+        else if (liveEnum.kind === 'exit-zero') { exitZero += 1; if (testCallIds.has(callId)) passedTest = true }
+        else if (liveEnum.kind === 'exit-nonzero') { exitNonZero += 1; failed = true }
+        else if (liveEnum.kind === 'timed-out') { timedOut += 1; failed = true }
         else if (liveEnum.kind === 'aborted') aborted += 1
-        else if (liveEnum.kind === 'signaled') signaled += 1
+        else if (liveEnum.kind === 'signaled') { signaled += 1; failed = true }
         else if (liveEnum.kind === 'backgrounded') backgrounded += 1
         else if (isError) {
+          failed = true
           if (/denied|reject|permission/iu.test(errCode)) denied += 1
           else toolErrors += 1
         } else unknownOutcomes += 1
       } else if (isError) {
+        failed = true
         if (/denied|reject|permission/iu.test(errCode)) denied += 1
         else toolErrors += 1
       } else {
         // Cold read or non-shell tool without structured foreground exit field -> unknown (never fabricate success!)
         unknownOutcomes += 1
       }
+      if (failed) lastErrorUnresolved = true
+      else if (passedTest || (liveEnum !== undefined && liveEnum.kind === 'exit-zero')) lastErrorUnresolved = false
     }
   }
   return {
     toolCalls,
     fileWrites,
     testRuns,
+    dirtyAfterLastTest,
+    lastErrorUnresolved,
     structured: {
       toolErrors,
       denied,
@@ -1474,6 +1568,8 @@ export function createSessionContextReader(options) {
           toolCalls: 0,
           fileWrites: 0,
           testRuns: 0,
+          dirtyAfterLastTest: false,
+          lastErrorUnresolved: false,
           structured: { toolErrors: 0, denied: 0, exitZero: 0, exitNonZero: 0, timedOut: 0, aborted: 0, signaled: 0, backgrounded: 0, unknownOutcomes: 0 },
         })
         while (state.statsByTurn.size > 8) state.statsByTurn.delete(state.statsByTurn.keys().next().value)
@@ -1489,12 +1585,20 @@ export function createSessionContextReader(options) {
           toolCalls: 0,
           fileWrites: 0,
           testRuns: 0,
+          dirtyAfterLastTest: false,
+          lastErrorUnresolved: false,
           structured: { toolErrors: 0, denied: 0, exitZero: 0, exitNonZero: 0, timedOut: 0, aborted: 0, signaled: 0, backgrounded: 0, unknownOutcomes: 0 },
         }
         stats.toolCalls += 1
         const name = typeof data.name === 'string' ? data.name : ''
-        if (FILE_WRITE_TOOLS.test(name)) stats.fileWrites += 1
-        if (isTestCommandInvocation(name, data.arguments)) stats.testRuns += 1
+        if (FILE_WRITE_TOOLS.test(name)) {
+          stats.fileWrites += 1
+          stats.dirtyAfterLastTest = true
+        }
+        if (isTestCommandInvocation(name, data.arguments)) {
+          stats.testRuns += 1
+          stats.dirtyAfterLastTest = false
+        }
         state.statsByTurn.set(turn, stats)
         while (state.statsByTurn.size > 8) state.statsByTurn.delete(state.statsByTurn.keys().next().value)
       }
@@ -1511,25 +1615,29 @@ export function createSessionContextReader(options) {
           const isError = msg.isError === true || data.error != null
           const errCode = typeof data.error?.code === 'string' ? data.error.code : ''
           const liveEnum = callId !== '' ? state.liveToolResults.get(callId) : undefined
+          let failed = false
           if (liveEnum !== undefined) {
-            if (liveEnum.kind === 'denied') stats.structured.denied += 1
-            else if (liveEnum.kind === 'tool-error') stats.structured.toolErrors += 1
-            else if (liveEnum.kind === 'exit-zero') stats.structured.exitZero += 1
-            else if (liveEnum.kind === 'exit-nonzero') stats.structured.exitNonZero += 1
-            else if (liveEnum.kind === 'timed-out') stats.structured.timedOut += 1
+            if (liveEnum.kind === 'denied') { stats.structured.denied += 1; failed = true }
+            else if (liveEnum.kind === 'tool-error') { stats.structured.toolErrors += 1; failed = true }
+            else if (liveEnum.kind === 'exit-zero') { stats.structured.exitZero += 1; stats.lastErrorUnresolved = false }
+            else if (liveEnum.kind === 'exit-nonzero') { stats.structured.exitNonZero += 1; failed = true }
+            else if (liveEnum.kind === 'timed-out') { stats.structured.timedOut += 1; failed = true }
             else if (liveEnum.kind === 'aborted') stats.structured.aborted += 1
-            else if (liveEnum.kind === 'signaled') stats.structured.signaled += 1
+            else if (liveEnum.kind === 'signaled') { stats.structured.signaled += 1; failed = true }
             else if (liveEnum.kind === 'backgrounded') stats.structured.backgrounded += 1
             else if (isError) {
+              failed = true
               if (/denied|reject|permission/iu.test(errCode)) stats.structured.denied += 1
               else stats.structured.toolErrors += 1
             } else stats.structured.unknownOutcomes += 1
           } else if (isError) {
+            failed = true
             if (/denied|reject|permission/iu.test(errCode)) stats.structured.denied += 1
             else stats.structured.toolErrors += 1
           } else {
             stats.structured.unknownOutcomes += 1
           }
+          if (failed) stats.lastErrorUnresolved = true
         }
       }
       return
@@ -1716,21 +1824,19 @@ export function createSessionContextReader(options) {
     const constraintNote = activeRestrictionsText !== ''
       ? (conversationLanguage === 'en' ? `Active restrictions: ${activeRestrictionsText}.` : `当前仍有效的限制：${activeRestrictionsText}。`)
       : ''
-    // Compact workflow-phase & user-style grounding cues (enhanced mode only, <= 15 tokens, zero extra LLM calls).
+    // Compact chronological workflow-phase cue (enhanced mode with active tool calls only; zero bloat on 0-tool chats).
     let phaseCue = ''
-    if (trimStrategy === 'enhanced' && config?.includeTurnFacts !== false && stats !== null) {
-      const hasError = (stats.structured?.exitNonZero ?? 0) > 0 || (stats.structured?.toolErrors ?? 0) > 0
-      if (hasError) {
-        phaseCue = conversationLanguage === 'en' ? 'Phase: error present.' : '阶段：存在报错待处理。'
-      } else if (stats.fileWrites > 0 && stats.testRuns === 0) {
+    if (trimStrategy === 'enhanced' && config?.includeTurnFacts !== false && turnFactsMode !== 'off' && stats !== null && stats.toolCalls > 0) {
+      const hasUnresolvedError = typeof stats.lastErrorUnresolved === 'boolean'
+        ? stats.lastErrorUnresolved
+        : (stats.structured?.exitNonZero ?? 0) > 0 || (stats.structured?.toolErrors ?? 0) > 0
+      const needsTest = typeof stats.dirtyAfterLastTest === 'boolean'
+        ? stats.dirtyAfterLastTest
+        : stats.fileWrites > 0 && stats.testRuns === 0
+      if (hasUnresolvedError) {
+        phaseCue = conversationLanguage === 'en' ? 'Phase: error unresolved.' : '阶段：存在报错待处理。'
+      } else if (needsTest) {
         phaseCue = conversationLanguage === 'en' ? 'Phase: files edited, untested.' : '阶段：已改文件未跑测试。'
-      }
-    }
-    let styleCue = ''
-    if (trimStrategy === 'enhanced' && config?.includeTurnFacts !== false) {
-      const userLens = redacted.filter((m) => m.role === 'user' && m.text.trim() !== '').slice(-3).map((m) => Array.from(m.text.trim()).length)
-      if (userLens.length >= 2 && userLens.every((n) => n <= 12)) {
-        styleCue = conversationLanguage === 'en' ? 'User style: terse.' : '用户偏好：极简短句。'
       }
     }
     const stateCue = preConstraints.assistantAskingHighImpact
@@ -1742,7 +1848,7 @@ export function createSessionContextReader(options) {
             ? 'User choice pending; do not pick an option—ask a clarifying question or return null.'
             : '待用户二选一，勿代选，可提澄清问题或留空。')
         : ''
-    const turnFacts = [baseTurnFacts, phaseCue, styleCue, constraintNote, stateCue].filter(Boolean).join(' ')
+    const turnFacts = [baseTurnFacts, phaseCue, constraintNote, stateCue].filter(Boolean).join(' ')
     const promptOptions = readOptions?.promptOptions
       ? { ...readOptions.promptOptions, conversationLanguage }
       : { conversationLanguage }

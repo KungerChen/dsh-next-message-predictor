@@ -532,7 +532,8 @@ test('multiple candidates: one model call returns the first as text and the rest
   // The assistant-voice candidate is filtered out on its own.
   assert.deepEqual(response.body.result.alternatives, ['看下 diff']);
   assert.equal(modelProvider.calls.length, 1);
-  assert.ok(modelProvider.calls[0].system.includes('{"suggestions":['));
+  // System prompt stays byte-invariant across auto & manual for KV-cache hits; multi-candidate schema lives in manual suffix.
+  assert.ok(modelProvider.calls[0].input.includes('{"suggestions":['));
   assert.ok(modelProvider.calls[0].config.maxOutputTokens >= 200);
   assert.deepEqual(results.requests[0].alternatives, ['看下 diff']);
 });
@@ -616,7 +617,9 @@ test('manualLimit and candidateCount come from the config', async () => {
   const first = await service.handle(request({ requestId: 'm0', trigger: 'manual' }));
   assert.equal(first.body.result.kind, 'offer');
   assert.equal(1 + first.body.result.alternatives.length, 4);
-  assert.ok(modelProvider.calls[0].system.includes('最多 4 条'));
+  assert.ok(first.body.result.alternatives.length === 3);
+  assert.ok(modelProvider.calls[0].input.includes('4'));
+  assert.ok(modelProvider.calls[0].input.includes('{"suggestions":['));
   assert.ok(modelProvider.calls[0].config.maxOutputTokens >= 260);
   // One manual prediction per reply: the second is refused without a model call.
   const second = await service.handle(request({ requestId: 'm1', trigger: 'manual', attempt: 1 }));
