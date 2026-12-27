@@ -1062,6 +1062,7 @@ export function createPredictorService(options) {
           conversationLanguage,
           activeConstraints: context.activeRestrictionsText ?? '',
           stateCue: context.stateCue ?? '',
+          predReasoningEffort: preparedHandle?.config?.reasoningEffort,
         })
         if (mp.ok) {
           mainPrefixReq = mp.request
@@ -1078,14 +1079,28 @@ export function createPredictorService(options) {
       }
     }
     let baseInput = context.input
-    let input = request.trigger === 'manual' ? `${baseInput}${manualSuffix}` : baseInput
+    let activeManualSuffix = manualSuffix
+    let input = request.trigger === 'manual' ? `${baseInput}${activeManualSuffix}` : baseInput
     const system = mainPrefixReq !== null ? mainPrefixReq.system : buildSystemPrompt(langBasePromptOptions)
     const actualSystemTokens = estimateTokens(buildSystemPrompt(langBasePromptOptions))
-    const manualExtraTokens = estimateTokens(manualSuffix)
+    let manualExtraTokens = estimateTokens(activeManualSuffix)
     let finalInputTokens = mainPrefixReq !== null
       ? mainPrefixReq.estimatedInputTokens
       : Math.max(Number(context.estimatedTokens) || 0, actualSystemTokens + estimateTokens(input) + 24)
-    // N05: If manual suffix / multi-candidate template pushed a fittable request over targetInputTokens,
+    // Upgrade 1 (Prefix-Preserving Manual Fit): If manualSuffix pushed a fittable request over targetInputTokens,
+    // first try capping `earlier` list to newest 3 items so the anchored transcript prefix stays 100% byte-identical (KV-cache hit)!
+    if (mainPrefixReq === null && targetInputTokens > 0 && finalInputTokens > targetInputTokens && earlier.length > 3) {
+      const compactSuffix = buildManualSuffix(earlier.slice(-3), { candidates: candidateCount, formatOverride: candidateCount > 1, conversationLanguage })
+      const compactInput = `${baseInput}${compactSuffix}`
+      const compactTokens = actualSystemTokens + estimateTokens(compactInput) + 24
+      if (compactTokens < finalInputTokens) {
+        activeManualSuffix = compactSuffix
+        input = compactInput
+        manualExtraTokens = estimateTokens(activeManualSuffix)
+        finalInputTokens = compactTokens
+      }
+    }
+    // N05: If manual suffix / multi-candidate template STILL exceeds targetInputTokens,
     // do ONE bounded local re-trim reserving the exact extra overhead (without raising user limits!).
     if (mainPrefixReq === null && targetInputTokens > 0 && finalInputTokens > targetInputTokens && manualExtraTokens > 0 && Array.isArray(context.fullMessages)) {
       const adjustedTarget = targetInputTokens - manualExtraTokens
@@ -1111,7 +1126,7 @@ export function createPredictorService(options) {
         })
         if (retrimmed.messages.length > 0 && retrimmed.messages.at(-1)?.role === 'assistant') {
           baseInput = retrimmed.input
-          input = `${baseInput}${manualSuffix}`
+          input = `${baseInput}${activeManualSuffix}`
           finalInputTokens = actualSystemTokens + estimateTokens(input) + 24
         }
       }
@@ -1296,7 +1311,7 @@ export function createPredictorService(options) {
         effort: outcome.effort ?? 'default',
         usage: outcome.usage === undefined ? 'unknown' : 'reported',
       })
-      // 单条自动在 strictSingleField 下严格要求 {"suggestion": ...}（N04/R37），允许干净整包 ```json 围栏解包以减少快模型误弃权；手动路径与多条候选走 parseCandidatesJson。
+      // 单条自动在 strictSingleField 下严格要求 {"suggestion": ...}（N04/R37），主前缀模式允许干净整包 ```json 围栏解包；手动路径与多条候选走 parseCandidatesJson。
       let parsed
       if (strat.strictSingleField && request.trigger === 'auto' && candidateCount === 1) {
         const single = parsePredictionJson(outcome.text, { maxGraphemes: config.maxSuggestionGraphemes, allowFence: mainPrefixReq !== null })
@@ -1358,20 +1373,24 @@ export function createPredictorService(options) {
         const isQuestion = /[？?]$/u.test(trimmed)
         const targets = new Set()
         for (const m of trimmed.matchAll(/`([^`\n]+)`/gu)) targets.add(m[1].trim().toLowerCase())
-        for (const m of trimmed.matchAll(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/gu)) targets.add(m[0].toLowerCase())
-        for (const m of trimmed.matchAll(/\b[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml)\b/giu)) targets.add(m[0].toLowerCase())
+        const unbackticked = trimmed.replace(/`/gu, '')
+        for (const m of unbackticked.matchAll(/\b(?:npm|pnpm|yarn|bun|npx|pytest|cargo|go|git|node)\s+(?:run\s+)?[a-z0-9_.:/-]+(?:\s+[a-z0-9_.:/-]+)?/giu)) {
+          targets.add(m[0].trim().toLowerCase())
+        }
+        for (const m of unbackticked.matchAll(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/gu)) targets.add(m[0].toLowerCase())
+        for (const m of unbackticked.matchAll(/\b[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml)\b/giu)) targets.add(m[0].toLowerCase())
         const discTokens = new Set([
           ...(trimmed.toLowerCase().match(/(?:\d+|\b(?:test|lint|check|build|diff|status|log|commit|push|fix|run|add|remove)\b)/giu) ?? []),
           ...(trimmed.match(/(?:(?:option|approach|plan|方案|选项)\s*[A-Da-d]\b|(?<![A-Za-z])[A-D](?![A-Za-z]))/gu) ?? []).map((s) => s.toLowerCase().replace(/\s+/gu, '')),
         ])
-        const stripped = trimmed
-          .replace(/`[^`\n]+`/gu, ' ')
+        const stripped = unbackticked
+          .replace(/\b(?:npm|pnpm|yarn|bun|npx|pytest|cargo|go|git|node)\s+(?:run\s+)?[a-z0-9_.:/-]+(?:\s+[a-z0-9_.:/-]+)?/giu, ' ')
           .replace(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/gu, ' ')
           .replace(/\b[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml)\b/giu, ' ')
           .replace(/^(?:请|帮我|麻烦|先|再)+/u, '')
           .replace(/(?:一下|(?<=[看查跑试测改修发提推删等问写读做补核])下|(?<![下每这那哪])个|吧)(?=[\u4e00-\u9fff\s]|$)/gu, '')
           .trim()
-        const leadVerb = (/^(?:[\u4e00-\u9fff]{1,2}|[A-Za-z]{2,12})/u.exec(stripped)?.[0] ?? '').toLowerCase()
+        const leadVerb = (/^(?:[\u4e00-\u9fff]|[A-Za-z]{2,12})/u.exec(stripped)?.[0] ?? '').toLowerCase()
         const chars = Array.from(normalizePhraseKey(stripped || trimmed))
         const bigrams = new Set()
         if (chars.length < 2) {
@@ -2062,8 +2081,10 @@ export function createPredictorService(options) {
     dismissedIds.add(suggestionId)
     if (dismissedMeta !== undefined) {
       offerTextById.delete(suggestionId)
-      const dismissedIdx = Number.isInteger(body.index) && body.index >= 0 && body.index < (dismissedMeta.texts?.length ?? 0) ? body.index : 0
-      const dismissedText = dismissedMeta.texts?.[dismissedIdx] ?? ''
+      const isModelSource = body.source === undefined || body.source === '' || body.source === 'model'
+      const rawIdx = body.index
+      const validModelIdx = isModelSource && (rawIdx === undefined ? 0 : (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < (dismissedMeta.texts?.length ?? 0) ? rawIdx : -1))
+      const dismissedText = validModelIdx >= 0 ? (dismissedMeta.texts?.[validModelIdx] ?? '') : ''
       const normKey = normalizePhraseKey(dismissedText)
       if (normKey !== '' && dismissedMeta.sessionId) {
         const ts = now()
@@ -2095,8 +2116,10 @@ export function createPredictorService(options) {
     const choice = acceptedChoice(body)
     if (acceptedMeta !== undefined) {
       offerTextById.delete(suggestionId)
-      const acceptedIdx = Number.isInteger(choice?.index) && choice.index >= 0 && choice.index < (acceptedMeta.texts?.length ?? 0) ? choice.index : 0
-      const acceptedText = acceptedMeta.texts?.[acceptedIdx] ?? ''
+      const isModelSource = choice == null || choice.source === undefined || choice.source === '' || choice.source === 'model'
+      const rawIdx = choice?.index
+      const validModelIdx = isModelSource && (rawIdx === undefined ? 0 : (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < (acceptedMeta.texts?.length ?? 0) ? rawIdx : -1))
+      const acceptedText = validModelIdx >= 0 ? (acceptedMeta.texts?.[validModelIdx] ?? '') : ''
       const normKey = normalizePhraseKey(acceptedText)
       if (normKey !== '' && acceptedMeta.sessionId) {
         const prev = recentDismissedKeysBySession.get(acceptedMeta.sessionId)

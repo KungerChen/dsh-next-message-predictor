@@ -68,6 +68,7 @@ export function buildMainPrefixRequest(input) {
     conversationLanguage = 'zh',
     activeConstraints = '',
     stateCue = '',
+    predReasoningEffort,
   } = input ?? {}
 
   if (route?.source === 'fallback-session') {
@@ -161,7 +162,7 @@ export function buildMainPrefixRequest(input) {
   // Prevent silent KV-cache bust when parent session ran with extended thinking enabled and
   // prediction route explicitly disables thinking (or vice versa).
   const parentEffortRaw = reqContext?.reasoningEffort ?? header?.reasoningEffort
-  const predEffortRaw = route?.reasoningEffort ?? config?.reasoningEffort
+  const predEffortRaw = predReasoningEffort ?? route?.reasoningEffort ?? config?.reasoningEffort
   const parentMode = classifyReasoningMode(parentEffortRaw)
   const predMode = classifyReasoningMode(predEffortRaw)
   if (parentMode !== 'unspecified' && predMode !== 'unspecified' && parentMode !== predMode) {

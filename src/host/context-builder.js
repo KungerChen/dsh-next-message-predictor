@@ -46,7 +46,7 @@ const ASSIGNMENT_RE = new RegExp(
 )
 /** 赋值右边这些写法不是秘密本身：字面量、占位符、TS/JS 类型名或环境变量引用（仅放行闭合占位符与无硬编码回退值的环境变量读取；2 参硬编码回退值由专用规则先遮蔽）。 */
 const NOT_A_SECRET_VALUE =
-  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|\[REDACTED(?:_[A-Z]+)?\]|\[(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^\]\r\n]{0,40}\]|<(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^>\r\n]{0,40}>|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\.\w+|\[[^\]]*\])|os\.environ(?:\[[A-Za-z0-9_'"-]+\]|\.get\(?)|os\.getenv\(?)$/iu
+  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|\[REDACTED(?:_[A-Z]+)?\]|\[(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^\]\r\n]{0,40}\]|<(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^>\r\n]{0,40}>|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\??\.\w+|\[[^\]]*\])|os\.environ(?:\[[A-Za-z0-9_'"-]+\]|\.get\(?)|os\.getenv\(?)$/iu
 
 /** 仅放行大小写精确匹配的已知代码根对象属性访问或零参方法调用（如 process.cwd() / store.getValue() / env.DB_PASSWORD），避免漏放 password="env.prod_SuperSecret2026"。 */
 const CODE_REF_PROP_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|env\.[A-Z_][A-Z0-9_]*)$/u
@@ -116,20 +116,20 @@ const REDACTION_RULES = [
     /(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/[^/\s:@]{0,64}:)([^/\s]{3,128})(@[^/\s@]+)/gu,
     (match, prefix, secret, suffix) => (secret === '[REDACTED]' ? null : `${prefix}[REDACTED]${suffix}`),
   ],
-  // HTTP Authorization: Digest / OAuth / AWS4-HMAC-SHA256 参数化凭据头（幂等）。
+  // HTTP Authorization: Digest / OAuth / AWS4-HMAC-SHA256 参数化凭据头（支持 JSON 引号包裹与转义引号，幂等）。
   [
-    /\b(Authorization[ \t]*:[ \t]*(?:Digest|OAuth|AWS4-HMAC-SHA256))[ \t]+([^\r\n]+)/giu,
-    (match, prefix, rawParams) => {
+    /(["']?)\b(Authorization)\1[ \t]*:[ \t]*(["']?)(Digest|OAuth|AWS4-HMAC-SHA256)[ \t]+([^\r\n]+)/giu,
+    (match, kq, key, vq, scheme, rawParams) => {
       let changed = false
       const next = rawParams.replace(
-        /\b(nonce|cnonce|response|opaque|oauth_token|oauth_token_secret|oauth_signature|oauth_consumer_key|oauth_nonce|oauth_verifier|Signature|Credential)=("?)([^",\r\n\s]+)\2/giu,
+        /\b(nonce|cnonce|response|opaque|oauth_token|oauth_token_secret|oauth_signature|oauth_consumer_key|oauth_nonce|oauth_verifier|Signature|Credential)=(\\"|"?)([^",\r\n\s\\]+)\2/giu,
         (pair, k, q, v) => {
           if (v === '[REDACTED]') return pair
           changed = true
           return `${k}=${q}[REDACTED]${q}`
         },
       )
-      return changed ? `${prefix} ${next}` : null
+      return changed ? `${kq}${key}${kq}: ${vq}${scheme} ${next}` : null
     },
   ],
   // HTTP Authorization: Basic / Token / ApiKey 凭据头（支持 JSON 引号键与引号值，幂等，避免重复匹配 [REDACTED]）。
@@ -137,13 +137,13 @@ const REDACTION_RULES = [
     /(["']?)\b(Authorization)\1[ \t]*:[ \t]*(["']?)(Basic|Token|ApiKey)[ \t]+(["']?)([^\s"',;\[\]}]{6,})\5\3/giu,
     (match, kq, key, vq, scheme, innerQ, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : `${kq}${key}${kq}: ${vq}${scheme} [REDACTED]${vq}`),
   ],
-  // HTTP Cookie / Set-Cookie 多键值头：逐项遮蔽疑似会话/鉴权 Cookie 值（含双引号与单引号值），放行标准属性（Domain/Path/SameSite 等），保持幂等。
+  // HTTP Cookie / Set-Cookie 多键值头（支持 JSON 引号键/值、双引号与单引号值）：逐项遮蔽疑似会话/鉴权 Cookie 值，放行标准属性（Domain/Path/SameSite 等），保持幂等。
   [
-    /\b((?:Set-)?Cookie)[ \t]*:[ \t]*([^\r\n]+)/giu,
-    (match, header, rawVal) => {
+    /(["']?)\b((?:Set-)?Cookie)\1[ \t]*:[ \t]*(["']?)([^\r\n]+)/giu,
+    (match, kq, header, vq, rawVal) => {
       let changed = false
       const next = rawVal.replace(
-        /\b([A-Za-z0-9_.-]{1,48})=((?:"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^;\r\n\s]+))/gu,
+        /\b([A-Za-z0-9_.-]{1,48})=((?:"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^;\r\n\s"',}]+))/gu,
         (pair, k, v) => {
           const cleanV = ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) ? v.slice(1, -1) : v
           if (cleanV === '[REDACTED]' || COOKIE_STANDARD_ATTRS.has(String(k).toLowerCase())) return pair
@@ -156,7 +156,7 @@ const REDACTION_RULES = [
           return pair
         },
       )
-      return changed ? `${header}: ${next}` : null
+      return changed ? `${kq}${header}${kq}: ${vq}${next}` : null
     },
   ],
   // Bearer 令牌（支持引号包裹）：纯字母令牌也要遮，但“Bearer authentication”这类说明文字不是令牌。
@@ -172,7 +172,7 @@ const REDACTION_RULES = [
       return `${prefix}[REDACTED]`
     },
   ],
-  // 环境变量读取中的硬编码默认回退密文（Python `os.environ.get(KEY, default="secret")` / JS `process.env.DB_PASS || "secret"`）。
+  // 环境变量读取中的硬编码默认回退密文（Python `os.environ.get(KEY, default="secret")` / `os.getenv(...) or "secret"` / JS `process.env?.DB_PASS || "secret"`）。
   [
     /\b(os\.environ\.get|os\.getenv)\s*\(\s*((?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*))\s*,\s*(?:default\s*=\s*)?(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')\s*\)/giu,
     (match, fn, envKey, dqVal, sqVal) => {
@@ -183,7 +183,16 @@ const REDACTION_RULES = [
     },
   ],
   [
-    /\b(process\.env(?:\.[A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_]*|\[\s*["'][A-Za-z0-9_.-]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_.-]*["']\s*\]))[ \t]*(\|\||\?\?)[ \t]*(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|`([^`\r\n]{4,256})`)/giu,
+    /\b(os\.environ\.get|os\.getenv)\s*\(([^)\r\n]{1,120})\)[ \t]+or[ \t]+(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')/giu,
+    (match, fn, envArgs, dqVal, sqVal) => {
+      const value = dqVal ?? sqVal
+      const trimmed = value.trim()
+      if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed)) return null
+      return `${fn}(${envArgs}) or [REDACTED]`
+    },
+  ],
+  [
+    /\b(process\.env(?:\??\.[A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_]*|\??\[\s*["'][A-Za-z0-9_.-]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_.-]*["']\s*\]))[ \t]*(\|\||\?\?)[ \t]*(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|`([^`\r\n]{4,256})`)/giu,
     (match, envExpr, op, dqVal, sqVal, btVal) => {
       const value = dqVal ?? sqVal ?? btVal
       const trimmed = value.trim()
@@ -414,7 +423,8 @@ function redactYamlMultilineBlocks(text) {
       if (
         lastContentIdx < 0 ||
         firstNonBlank === null ||
-        (nonBlankCount === 1 && (firstNonBlank === '[REDACTED]' || NOT_A_SECRET_VALUE.test(firstNonBlank)))
+        (nonBlankCount === 1 && (firstNonBlank === '[REDACTED]' || NOT_A_SECRET_VALUE.test(firstNonBlank))) ||
+        (nonBlankCount === 1 && /^pwd$/iu.test(keyName) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(firstNonBlank))
       ) {
         out.push(line + seps[i])
         i += 1
@@ -430,17 +440,31 @@ function redactYamlMultilineBlocks(text) {
       const leadPrefix = plainMatch[1]
       const keyName = plainMatch[2]
       const baseIndentLen = leadPrefix.length
+      // Skip indented YAML comment lines (`# ...`) without skipping blank lines (which indicate prose sections).
       let j = i + 1
-      while (j < lines.length && /^[ \t]*$/u.test(lines[j])) j += 1
-      if (j < lines.length) {
+      while (j < lines.length && /^[ \t]+#/u.test(lines[j])) j += 1
+      if (j < lines.length && !/^[ \t]*$/u.test(lines[j])) {
         const nextLine = lines[j]
         const nextIndentLen = (/^[ \t]*/u.exec(nextLine)?.[0] ?? '').length
         const trimmedNext = nextLine.trim()
-        const isNestedStructure = /^-[ \t]/.test(trimmedNext) || /^[^:\r\n]+:[ \t]*(?:\S|$)/.test(trimmedNext)
-        const unquotedNext = trimmedNext.replace(/^["'`]|["'`]$/gu, '')
+        // Only classify as nested YAML mapping when unquoted and `:` is followed by space/tab/EOL (so `whsec:Abc123` & `"key:Secret"` are redacted!).
+        const isNestedMapping = /^(?!["'`#])[^:\r\n]+:(?:[ \t]|$)/u.test(trimmedNext)
+        const isNestedStructure = /^-[ \t]/u.test(trimmedNext) || isNestedMapping
+        const isQuoted = (trimmedNext.startsWith('"') && trimmedNext.endsWith('"')) ||
+          (trimmedNext.startsWith("'") && trimmedNext.endsWith("'")) ||
+          (trimmedNext.startsWith('`') && trimmedNext.endsWith('`'))
+        const unquotedNext = isQuoted ? trimmedNext.slice(1, -1) : trimmedNext
+        const isProseOrCode = !isQuoted && (
+          isCodeRefValue(unquotedNext, '') ||
+          /[\u3400-\u9fff]/u.test(trimmedNext) ||
+          (trimmedNext.split(/\s+/u).length >= 3 && !/[0-9+/=_-]{6,}/u.test(trimmedNext))
+        )
+        const isPwdPath = /^pwd$/iu.test(keyName) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(unquotedNext)
         if (
           nextIndentLen > baseIndentLen &&
           !isNestedStructure &&
+          !isProseOrCode &&
+          !isPwdPath &&
           unquotedNext.length >= 4 &&
           unquotedNext !== '[REDACTED]' &&
           !NOT_A_SECRET_VALUE.test(unquotedNext)
@@ -452,7 +476,7 @@ function redactYamlMultilineBlocks(text) {
             if (/^[ \t]*$/u.test(cur)) break
             const curIndentLen = (/^[ \t]*/u.exec(cur)?.[0] ?? '').length
             const curTrim = cur.trim()
-            if (curIndentLen <= baseIndentLen || /^-[ \t]/.test(curTrim) || /^[^:\r\n]+:[ \t]*(?:\S|$)/.test(curTrim)) break
+            if (curIndentLen <= baseIndentLen || /^-[ \t]/u.test(curTrim) || /^(?!["'`#])[^:\r\n]+:(?:[ \t]|$)/u.test(curTrim)) break
             lastIdx = k
             k += 1
           }
@@ -763,9 +787,10 @@ export function extractTurnConstraints(messages, options = {}) {
     const isQuestionClause = (rawClause, cleanClause) =>
       /[？?]\s*$/u.test(rawClause) ||
       /(?:吗|么|呢)$/u.test(cleanClause) ||
+      /(?:是否|能否|能不能|可不可以|是不是|不确定|看看[^，,。；;\n]{0,12}能否)/u.test(cleanClause) ||
       (/^(?:能|可以|能否|是否|是不是|\b(?:can|could|should|may|is\s+it|are\s+we)\b)/iu.test(cleanClause) && /[？?]/u.test(rawClause))
     const hasClauseNegation = (clause) =>
-      /(?:不要|别|先别|暂不|不|未|还没|不能|不可|\b(?:don['’]?t|do\s+not|not\s+yet|not|no|cannot|can['’]?t|mustn['’]?t|shouldn['’]?t|won['’]?t|never)\b)/iu.test(clause)
+      /(?:不要|别|先别|暂不|不(?!(?:错|过|管|妨|急|用客气|要紧))|未|还没|不能|不可|\b(?:don['’]?t|do\s+not|not\s+yet|not|no|cannot|can['’]?t|mustn['’]?t|shouldn['’]?t|won['’]?t|never)\b)/iu.test(clause)
     for (const rawClause of rawClauses) {
       const clause = rawClause.replace(/[，,。；;！？!?\n]+$/u, '').trim()
       if (clause === '' || isHypotheticalOrQuestion(clause)) continue
@@ -1322,10 +1347,22 @@ export function trimMessages(messages, limits) {
     }
   }
 
-  const reanchorHeadroomTokens = prefixAnchorOpt !== null && strideTurns > 1 && finalIndex >= 2
-    ? Math.min(Math.floor(targetTokens * 0.15), 250)
-    : 0
-  const secondaryTokenLimit = Math.max(200, targetTokens - reanchorHeadroomTokens)
+  // Adaptive headroom for monotonic KV-cache prefix anchoring (scales with actual turn cost + manualSuffix buffer,
+  // covering BOTH token and code-point caps so Quality 4000-tok and Default 2000-tok presets sustain full stride=3).
+  let secondaryTokenLimit = targetTokens
+  let secondaryMaxCodePoints = maxCodePoints
+  if (prefixAnchorOpt !== null && strideTurns > 1) {
+    const turnSample = []
+    if (finalTurn.user !== null) turnSample.push({ role: 'user', text: clip(finalTurn.user, Math.max(120, recentUserChars), 0.4).text })
+    turnSample.push({ role: 'assistant', text: clip(finalTurn.assistant, finalAssistantChars, finalHeadRatio).text })
+    const turnMeasured = measure(turnSample)
+    const estTurnTokens = clampInt(turnMeasured.messageTokens, 240, Math.max(240, Math.floor(targetTokens * 0.35)), 350)
+    const headroomTokens = Math.min(Math.floor(targetTokens * 0.42), (strideTurns - 1) * estTurnTokens + 120)
+    secondaryTokenLimit = Math.max(200, targetTokens - headroomTokens)
+    const estTurnCP = clampInt(turnMeasured.codePoints, 300, Math.max(300, Math.floor(maxCodePoints * 0.35)), 600)
+    const headroomCP = Math.min(Math.floor(maxCodePoints * 0.42), (strideTurns - 1) * estTurnCP)
+    secondaryMaxCodePoints = Math.max(400, maxCodePoints - headroomCP)
+  }
   // Reserve room for (strideTurns - 1) appended turns (2 msgs/turn) during re-anchor Steps 2–3 so long
   // sessions (Turn 7..100) keep hitting append-hit instead of immediately filling maxMessages!
   const secondaryMaxMessages = prefixAnchorOpt !== null && strideTurns > 1 && maxMessages >= 6
@@ -1461,16 +1498,16 @@ export function trimMessages(messages, limits) {
       }
       let added = 0
       for (const i of candidateIndices) {
-        if (added >= earlierUserCount || users.size + assistants.size >= secondaryMaxMessages || maxCodePoints - usedCodePoints < 4 || secondaryTokenLimit - usedTokens < 6) break
+        if (added >= earlierUserCount || users.size + assistants.size >= secondaryMaxMessages || secondaryMaxCodePoints - usedCodePoints < 4 || secondaryTokenLimit - usedTokens < 6) break
         const scaled = Math.max(120, Math.round(earlierUserChars * plan.earlierUserLimitScale))
         const clipped = clip(turns[i].user, scaled, 0.4)
         const clippedLen = Array.from(clipped.text).length
-        if (usedCodePoints + clippedLen > maxCodePoints) continue
+        if (usedCodePoints + clippedLen > secondaryMaxCodePoints) continue
         if (usedTokens + Math.max(1, estimateTokens(clipped.text) - 2) > secondaryTokenLimit) continue
         users.set(i, clipped.text)
         const candidate = flatten(users, assistants)
         const measured = measure(candidate)
-        if (!withinLimits(candidate, measured) || measured.estimatedTokens > secondaryTokenLimit) {
+        if (!withinLimits(candidate, measured) || measured.estimatedTokens > secondaryTokenLimit || measured.codePoints > secondaryMaxCodePoints) {
           users.delete(i)
           continue
         }
@@ -1500,17 +1537,17 @@ export function trimMessages(messages, limits) {
       }
     }
     for (const i of assistantOrder) {
-      if (users.size + assistants.size >= secondaryMaxMessages || maxCodePoints - usedCodePoints < 4 || secondaryTokenLimit - usedTokens < 6) break
+      if (users.size + assistants.size >= secondaryMaxMessages || secondaryMaxCodePoints - usedCodePoints < 4 || secondaryTokenLimit - usedTokens < 6) break
       const text = turns[i].assistant
       if (text === null) continue
       const clipped = clip(text, earlierAssistantChars, finalHeadRatio)
       const clippedLen = Array.from(clipped.text).length
-      if (usedCodePoints + clippedLen > maxCodePoints) continue
+      if (usedCodePoints + clippedLen > secondaryMaxCodePoints) continue
       if (usedTokens + Math.max(1, estimateTokens(clipped.text) - 2) > secondaryTokenLimit) continue
       assistants.set(i, clipped.text)
       const candidate = flatten(users, assistants)
       const measured = measure(candidate)
-      if (!withinLimits(candidate, measured) || measured.estimatedTokens > secondaryTokenLimit) {
+      if (!withinLimits(candidate, measured) || measured.estimatedTokens > secondaryTokenLimit || measured.codePoints > secondaryMaxCodePoints) {
         assistants.delete(i)
         continue
       }
@@ -2310,6 +2347,44 @@ export function createSessionContextReader(options) {
           if (prevStats.testRuns > 0) break
         }
       }
+      // Zero-LLM Redacted-Transcript Command & Failing-Target Recall (strictly from already-redacted messages; post-prefix -> 0 KV-cache cost).
+      if (phaseCue !== '') {
+        const recentRedacted = redacted.slice(-4)
+        const isErrorPhase = phaseCue.includes('报错') || phaseCue.includes('error')
+        const isUntestedPhase = !isErrorPhase && (phaseCue.includes('未跑测试') || phaseCue.includes('尚未验证') || phaseCue.includes('untested'))
+        if (isUntestedPhase) {
+          let recalledCmd = ''
+          for (let i = recentRedacted.length - 1; i >= 0 && recalledCmd === ''; i -= 1) {
+            const txt = recentRedacted[i]?.text ?? ''
+            const matches = [...txt.matchAll(/`([^`\r\n]{4,48})`/gu)]
+            for (let m = matches.length - 1; m >= 0; m -= 1) {
+              const cand = matches[m][1].trim()
+              if (TEST_RUNNER_CMD_RE.test(cand) && redactSecrets(cand).redactions === 0) {
+                recalledCmd = cand
+                break
+              }
+            }
+          }
+          if (recalledCmd !== '') {
+            phaseCue = conversationLanguage === 'en'
+              ? `${phaseCue.replace(/\.$/u, '')} (prior command: \`${recalledCmd}\`).`
+              : `${phaseCue.replace(/。$/u, '')}（前文命令：\`${recalledCmd}\`）。`
+          }
+        } else if (isErrorPhase) {
+          let recalledTarget = ''
+          for (let i = recentRedacted.length - 1; i >= 0 && recalledTarget === ''; i -= 1) {
+            const txt = recentRedacted[i]?.text ?? ''
+            const errHit = /(?:FAIL\s+([A-Za-z0-9_./-]{3,48})|\b(TS\d{4}|error\[E\d+\])\b|`([A-Za-z0-9_./-]{3,48}\.(?:[cm]?js|tsx?|py|go|rs|java))`)/u.exec(txt)
+            const cand = (errHit?.[1] ?? errHit?.[2] ?? errHit?.[3] ?? '').trim()
+            if (cand !== '' && redactSecrets(cand).redactions === 0) recalledTarget = cand
+          }
+          if (recalledTarget !== '') {
+            phaseCue = conversationLanguage === 'en'
+              ? `${phaseCue.replace(/\.$/u, '')} (target: \`${recalledTarget}\`).`
+              : `${phaseCue.replace(/。$/u, '')}（目标：\`${recalledTarget}\`）。`
+          }
+        }
+      }
       // Zero-LLM User Style Fingerprint (language-aware: English uses word count, CJK uses char count; requires >= 3 user turns).
       const userTextsForStyle = redacted
         .filter((m) => m.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '')
@@ -2385,8 +2460,9 @@ export function createSessionContextReader(options) {
           }
         : {}),
     })
-    if (liveStateForAnchor !== null && trimmed.nextPrefixAnchor !== undefined && verified.isCurrent()) {
-      liveStateForAnchor.excerptPrefixAnchor = trimmed.nextPrefixAnchor
+    if (liveStateForAnchor !== null && verified.isCurrent()) {
+      if (trimmed.hardCapped === true) liveStateForAnchor.excerptPrefixAnchor = null
+      else if (trimmed.nextPrefixAnchor !== undefined) liveStateForAnchor.excerptPrefixAnchor = trimmed.nextPrefixAnchor
     }
     const constraints = {
       ...preConstraints,
