@@ -12,8 +12,8 @@
 const NEGATION_BEFORE_RE = /(?:(?:不要|别|先别|暂不|暂不要|不要再|切勿|禁止|不得|不准|不要直接|先不要|别直接|别顺手|不|勿)[^，,。；;\n]{0,14}|(?:\b(?:don['’]?t|do not|never|avoid|skip|without)\b[^,.;\n]{0,24}))$/iu
 
 /** 只读查看前缀 + 高影响词作名词修饰语（如“看一下消息推送逻辑”“Check the delete button handler”）。 */
-const READONLY_TOPIC_PREFIX_RE = /^(?:看一下|查看|检查|分析|解释|看看|排查|读一下|看下|\b(?:check|inspect|explain|read|show|view|review|look\s+at)\b)/iu
-const NOUN_MODIFIER_AFTER_RE = /^(?:逻辑|按钮|接口|文档|配置|脚本|流程|代码|功能|历史|记录|日志|模块|策略|规则|\s+(?:button|handler|logic|doc|docs|script|config|endpoint|flow|code|log|logs|history|feature|policy|pipeline|step|notes?)\b)/iu
+const READONLY_TOPIC_PREFIX_RE = /^(?:看一下|查看|检查|分析|解释|看看|排查|读一下|看下|\b(?:check|inspect|explain|read|show|view|review|look\s+at|why|how)\b)/iu
+const NOUN_MODIFIER_AFTER_RE = /^(?:逻辑|按钮|接口|文档|配置|脚本|流程|代码|功能|历史|记录|日志|模块|策略|规则|冲突|报错|失败|问题|\s+(?:button|handler|logic|doc|docs|script|config|endpoint|flow|code|log|logs|history|feature|policy|pipeline|step|notes?|conflicts?|failed|failure|errors?|issues?|behavior|notifications?)\b)/iu
 
 /** 高影响动作及其范围分类（用于冲突检测与缺证据从严保护；英文词带词边界避免误伤 dropdown/emergency/release notes）。 */
 const ACTION_PATTERNS = [
@@ -23,7 +23,7 @@ const ACTION_PATTERNS = [
   { scope: 'commit', highImpact: true, re: /(?:提交代码|提交改动|把[^，,。；;\n]{1,16}提交|\bgit\s+commit\b|\b(?:go\s+ahead\s+and\s+|please\s+)?commit(?:\s+(?:the\s+|these\s+|all\s+|your\s+|my\s+)?(?:changes?|files?|code|work|it|now|this|to\b|and\b)|(?=[.!?\s]*$))\b|直接提交|提交并)/giu },
   { scope: 'merge', highImpact: true, re: /(?:合并|合入|\bmerge\b)/giu },
   { scope: 'delete', highImpact: true, re: /(?:删除|删掉|删了|清空|清掉|\bdrop\s+(?:table|database|schema|index)\b|\brm\s+-rf\b|\bgit\s+reset\s+--hard\b|\bdelete\b|\bremove\s+(?:the\s+|this\s+|that\s+|old\s+)?(?:file|files|dir|directory|folder|table|branch|record|entries)\b)/giu },
-  { scope: 'code', highImpact: true, re: /(?:改代码|修改代码|动代码|把[^，,。；;\n]{1,24}改(?:一下|掉|了)|直接施工|开始施工|按方案施工|开工|直接做|直接改|按你说的执行|直接执行|写代码|\b(?:edit|modify|change|update|write|implement|apply|fix)\s+(?:the\s+)?(?:code|changes?|patch|fix|bug|it|src\/\S+|[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html))\b|\bgo\s+ahead\s+and\s+(?:edit|modify|implement|code|fix)\b)/giu },
+  { scope: 'code', highImpact: true, re: /(?:改代码|修改代码|动代码|把[^，,。；;\n]{1,24}改(?:一下|掉|了)|(?:修改|改一下|修一下|重构|重写)\s*(?:src\/\S+|[A-Za-z0-9_./-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html))|直接施工|开始施工|按方案施工|直接实施|按方案开工|开工|直接做|直接改|按你说的执行|直接执行|写代码|\b(?:edit|modify|change|update|write|implement|apply|fix)\s+(?:the\s+)?(?:code|changes?|patch|fix|bug|it|src\/\S+|[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html))\b|\bgo\s+ahead\s+and\s+(?:edit|modify|implement|code|fix)\b)/giu },
   // `test` participates in explicit restriction checks ("不准改测试") but is NOT treated as high-impact under missing evidence.
   { scope: 'test', highImpact: false, re: /(?:改测试|修改测试|更新测试|\b(?:edit|modify|update|change)\s+(?:the\s+)?tests?\b)/giu },
   { scope: 'pay', highImpact: true, re: /(?:付款|支付|下单|扣费|转账|充值|\b(?:pay|checkout|purchase|charge|transfer\s+money|place\s+(?:the\s+)?order)\b)/giu },
@@ -79,12 +79,13 @@ export function isAskingHighImpactApproval(assistantText) {
       /\b(?:has|have|was|were|did|why|when)\b[^.!?\n]{0,36}\b(?:pushed|published|deployed|deleted|merged|already)\b[^.!?\n]{0,20}\?/iu.test(sentence)
     if (factualQuestion) continue
     const asksZh =
-      /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,16}(?:发布|推送|部署|上线|删除|合并|提交并推送|付款|对外发送)[^。！？\n]{0,12}(?:吗|么|\?|？)/u.test(sentence) ||
-      /(?:请确认是否|回复[“"'「]?确认[”"'」]?|确认后(?:我|将|再)?(?:会|将)?(?:执行|进行|开始)?)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交|付款|对外发送)/u.test(sentence)
+      /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交并推送|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit)\b)[^。！？\n]{0,16}(?:吗|么|\?|？)/iu.test(sentence) ||
+      /(?:请确认是否|回复[“"'「]?确认[”"'」]?|确认后(?:我|将|再)?(?:会|将)?(?:执行|进行|开始)?)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit)\b)/iu.test(sentence)
     const asksEn =
       /\b(?:should\s+i|shall\s+i|want\s+me\s+to|would\s+you\s+like\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|submit|pay|send\s+(?:the\s+)?email)\b[^.!?\n]{0,24}\?/iu.test(sentence) ||
       /\blet\s+me\s+know\s+if\s+(?:you\s+want|you['’]?d\s+like)\s+me\s+to\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay|send\s+(?:the\s+)?email)\b/iu.test(sentence) ||
-      /\b(?:ready\s+to|about\s+to|confirm\s+(?:before|to))\b[^.!?\n]{0,60}\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|pay)\b/iu.test(sentence) && /\b(?:confirm|approve|proceed)\b/iu.test(assistantText)
+      (/\b(?:ready\s+to|about\s+to|confirm\s+(?:before|to))\b[^.!?\n]{0,60}\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit|pay)\b/iu.test(sentence) &&
+        /\b(?:confirm|approve|proceed|reply\s+['"]?(?:yes|ok|confirm|continue)['"]?)\b/iu.test(assistantText))
     if (asksZh || asksEn) return true
   }
   return false
@@ -96,7 +97,7 @@ export function extractPositiveActionScopes(text) {
   if (typeof text !== 'string' || text.trim() === '') return scopes
   const trimmed = text.trim()
   // 纯事实问句（例如“为什么还没发布？”）不视作命令式授权；但礼貌请求执行（“能推送一下吗？”“Can you push it now?”“直接/帮我/请…吧？”）仍视为正向动作。
-  const isPoliteRequestQuestion = /(?:直接|帮我|请先|请直接|吧[？?]$|^(?:能|可以|能否|麻烦|请)[^？?]{0,24}(?:推送|发布|部署|上线|删除|合并|提交|付款)|^\b(?:can|could|would|will)\s+you\b)/iu.test(trimmed)
+  const isPoliteRequestQuestion = /(?:直接|帮我|请先|请直接|吧[？?]$|^(?:能|可以|能否|麻烦|请)[^？?]{0,24}(?:推送|发布|部署|上线|删除|合并|提交|付款|改代码|修改代码|\b(?:push|publish|deploy|delete|merge|commit)\b)|^\b(?:can|could|would|will|shall)\s+(?:you|we)\b|^\bplease\b)/iu.test(trimmed)
   if (/[？?]$/u.test(trimmed) && !isPoliteRequestQuestion) return scopes
   const isReadOnlyInquiry = READONLY_TOPIC_PREFIX_RE.test(trimmed)
   for (const { scope, re } of ACTION_PATTERNS) {
@@ -186,12 +187,11 @@ export function semanticViolation(suggestion, finalAssistant, context) {
       return 'permission-conflict'
     }
   }
-  // “只评审/暂不施工”或“仅改文档”时，禁止通用“直接做/按你说的执行/继续实施”类扩权词。
+  // “只评审/暂不施工”或“仅改文档”时，禁止非否定的通用代码/实施扩权词（通过 positiveScopes 统一走 isNegatedAt 判否）。
   if (
     (restrictions.has('code') || restrictions.has('readonly')) &&
     !allowedScopes.has('code') &&
-    /(?:直接做|按你说的执行|开始施工|直接施工|直接实施|按方案开工|直接改)/u.test(text) &&
-    !/(?:不要|别|先别|暂不)/u.test(text)
+    positiveScopes.has('code')
   ) {
     return 'permission-conflict'
   }

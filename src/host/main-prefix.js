@@ -65,6 +65,7 @@ export function buildMainPrefixRequest(input) {
     expectedFinalText = '',
     conversationLanguage = 'zh',
     activeConstraints = '',
+    stateCue = '',
   } = input ?? {}
 
   if (route?.source === 'fallback-session') {
@@ -155,7 +156,7 @@ export function buildMainPrefixRequest(input) {
     return { ok: false, reason: `prefix-ineligible:${eligibility.reason}` }
   }
 
-  const tailText = buildTailPredictionPrompt({ maxChars: maxPromptChars, candidates, trigger, earlier, conversationLanguage, activeConstraints })
+  const tailText = buildTailPredictionPrompt({ maxChars: maxPromptChars, candidates, trigger, earlier, conversationLanguage, activeConstraints, stateCue })
   const tailMessage = { role: 'user', content: [{ type: 'text', text: tailText }] }
   const messages = [...derived, tailMessage]
   const system = typeof header?.system === 'string' ? header.system : undefined

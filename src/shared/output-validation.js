@@ -23,7 +23,7 @@ export function countGraphemes(text) {
 }
 
 const CONTROL_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B\u200C\u200E\u200F\u202A-\u202E\u2060\u2066-\u2069\u061C\uFEFF\u{E0000}-\u{E007F}]/u
-const ZERO_WIDTH_BLANK_RE = /[\u200B\u200C\u2060\s]+/gu
+const ZERO_WIDTH_BLANK_RE = /[\u200B\u200C\u2060\u2800\u3164\s]+/gu
 const PROTOCOL_MARKER_RE = /<\|[^>]*\|>|<\/?(?:next_user_message_prediction|system|assistant|user|developer|tool_call|tool_result|function_calls|invoke|thinking|reasoning)\b[^>]*>|<!--[\s\S]*?-->/iu
 // Match actual HTML/XML markup tags (including HTML5 `<svg/onload=...>` slash attribute separators)
 // without rejecting TypeScript generics (`Promise<string>`), boolean comparisons (`len() <i && j > 0`),

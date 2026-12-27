@@ -447,6 +447,13 @@ export function createPredictorService(options) {
       taken.add(key)
       out.push({ text: validated.text, source })
     }
+    const turnStats = ctx.turnStats
+    const needsTest = turnStats
+      ? (typeof turnStats.dirtyAfterLastTest === 'boolean' ? turnStats.dirtyAfterLastTest : turnStats.fileWrites > 0 && turnStats.testRuns === 0)
+      : false
+    const hasError = turnStats
+      ? (typeof turnStats.lastErrorUnresolved === 'boolean' ? turnStats.lastErrorUnresolved : ((turnStats.structured?.exitNonZero ?? 0) > 0 || (turnStats.structured?.toolErrors ?? 0) > 0))
+      : false
     if (config.habitSuggestions === true) {
       let habits = []
       if (Array.isArray(fullMessages)) {
@@ -472,18 +479,24 @@ export function createPredictorService(options) {
           habits = []
         }
       }
-      for (const text of Array.isArray(habits) ? habits : []) add(text, SOURCE_HABIT)
+      const habitList = Array.isArray(habits) ? habits : []
+      const BARE_ACK_HABIT_RE = /^(?:好的|好吧|可以|行|收到|明白|了解|嗯|嗯嗯|ok|okay|yes|yeah|yep|sure|got it|roger)[。．.！!～~]*$/iu
+      const rankedHabits = habitList.length > 1
+        ? habitList
+            .map((text, idx) => {
+              let score = BARE_ACK_HABIT_RE.test(String(text).trim()) ? -4 : 0
+              if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
+              if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
+              return { text, idx, score }
+            })
+            .sort((a, b) => b.score - a.score || a.idx - b.idx)
+            .map((entry) => entry.text)
+        : habitList
+      for (const text of rankedHabits) add(text, SOURCE_HABIT)
     }
     const rawPinned = Array.isArray(config.pinnedPhrases) ? config.pinnedPhrases : []
     // Language- & chronological-workflow-aware pinned phrase reranking (preserves user order in Chinese chats so English CLI pins like `npm run check` stay in place).
     const lang = ctx.conversationLanguage === 'en' ? 'en' : ctx.conversationLanguage === 'zh' ? 'zh' : ''
-    const turnStats = ctx.turnStats
-    const needsTest = turnStats
-      ? (typeof turnStats.dirtyAfterLastTest === 'boolean' ? turnStats.dirtyAfterLastTest : turnStats.fileWrites > 0 && turnStats.testRuns === 0)
-      : false
-    const hasError = turnStats
-      ? (typeof turnStats.lastErrorUnresolved === 'boolean' ? turnStats.lastErrorUnresolved : ((turnStats.structured?.exitNonZero ?? 0) > 0 || (turnStats.structured?.toolErrors ?? 0) > 0))
-      : false
     const rankedPinned = rawPinned.length > 1 && (lang === 'en' || needsTest || hasError)
       ? rawPinned
           .map((text, idx) => {
@@ -775,6 +788,7 @@ export function createPredictorService(options) {
           expectedFinalText,
           conversationLanguage,
           activeConstraints: context.activeRestrictionsText ?? '',
+          stateCue: context.stateCue ?? '',
         })
         if (mp.ok) {
           mainPrefixReq = mp.request
@@ -1009,7 +1023,7 @@ export function createPredictorService(options) {
         effort: outcome.effort ?? 'default',
         usage: outcome.usage === undefined ? 'unknown' : 'reported',
       })
-      // 单条自动在 strictSingleField 下严格要求 {"suggestion": ...}（N04/R37）；手动路径与多条候选走 parseCandidatesJson。
+      // 单条自动在 strictSingleField 下严格要求 {"suggestion": ...}（N04/R37），允许干净整包 ```json 围栏解包以减少快模型误弃权；手动路径与多条候选走 parseCandidatesJson。
       let parsed
       if (strat.strictSingleField && request.trigger === 'auto' && candidateCount === 1) {
         const single = parsePredictionJson(outcome.text, { maxGraphemes: config.maxSuggestionGraphemes, allowFence: mainPrefixReq !== null })
@@ -1059,42 +1073,99 @@ export function createPredictorService(options) {
       const fresh = earlierKeys !== null
         ? passed.filter((candidate) => !earlierKeys.has(normalizePhraseKey(candidate)))
         : passed
-      // Post-parse semantic diversity dedup across multi-candidate outputs (character-bigram Dice >= 0.65).
+      // Intent-preserving semantic diversity dedup across multi-candidate outputs:
+      // NEVER prune candidates with opposite negation polarity, question vs imperative difference,
+      // distinct numbers/option labels/command tail tokens, or distinct leading action verbs on shared filenames!
       const distinct = []
-      const bigramCache = []
-      const bigramsOf = (text) => {
-        const chars = Array.from(normalizePhraseKey(text))
-        if (chars.length < 2) return new Set(chars)
-        const set = new Set()
-        for (let i = 0; i < chars.length - 1; i += 1) set.add(chars[i] + chars[i + 1])
-        return set
+      const dedupMeta = []
+      const NEG_POLARITY_RE = /(?:不要|先别|别|暂不|禁止|不得|不准|\b(?:don['’]?t|do\s+not|never|not|skip|avoid)\b)/iu
+      const extractMeta = (text) => {
+        const trimmed = text.trim()
+        const negated = NEG_POLARITY_RE.test(trimmed)
+        const isQuestion = /[？?]$/u.test(trimmed)
+        const discTokens = new Set((trimmed.toLowerCase().match(/(?:\d+|\b[a-d]\b|\b(?:test|lint|check|build|diff|status|log|commit|push|fix|run|add|remove)\b)/giu) ?? []))
+        const stripped = trimmed
+          .replace(/`[^`\n]+`/gu, ' ')
+          .replace(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/gu, ' ')
+          .replace(/\b[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml)\b/giu, ' ')
+          .trim()
+        const leadVerb = (/^(?:[\u4e00-\u9fff]{1,2}|[A-Za-z]{2,12})/u.exec(stripped)?.[0] ?? '').toLowerCase()
+        const chars = Array.from(normalizePhraseKey(stripped || trimmed))
+        const bigrams = new Set()
+        if (chars.length < 2) {
+          for (const ch of chars) bigrams.add(ch)
+        } else {
+          for (let i = 0; i < chars.length - 1; i += 1) bigrams.add(chars[i] + chars[i + 1])
+        }
+        return { negated, isQuestion, discTokens, leadVerb, bigrams }
+      }
+      const sameTokenSet = (a, b) => {
+        if (a.size !== b.size) return false
+        for (const t of a) if (!b.has(t)) return false
+        return true
       }
       for (const candidate of fresh) {
-        const cur = bigramsOf(candidate)
+        const cur = extractMeta(candidate)
         let nearDup = false
-        for (const prev of bigramCache) {
-          if (cur.size === 0 || prev.size === 0) continue
+        for (const prev of dedupMeta) {
+          if (cur.negated !== prev.negated || cur.isQuestion !== prev.isQuestion) continue
+          if (!sameTokenSet(cur.discTokens, prev.discTokens)) continue
+          if (cur.leadVerb !== '' && prev.leadVerb !== '' && cur.leadVerb !== prev.leadVerb) continue
+          if (cur.bigrams.size === 0 || prev.bigrams.size === 0) continue
           let inter = 0
-          for (const bg of cur) if (prev.has(bg)) inter += 1
-          if ((2 * inter) / (cur.size + prev.size) >= 0.65) {
+          for (const bg of cur.bigrams) if (prev.bigrams.has(bg)) inter += 1
+          if ((2 * inter) / (cur.bigrams.size + prev.bigrams.size) >= 0.78) {
             nearDup = true
             break
           }
         }
         if (!nearDup) {
           distinct.push(candidate)
-          bigramCache.push(cur)
+          dedupMeta.push(cur)
         }
       }
       if (distinct.length === 0) {
         diagnostics.record('model-abstained', { elapsedMs, reason: 'repeated' })
         return { kind: 'abstain', reason: 'repeated-suggestion', filterContext, fullMessages: context.fullMessages }
       }
+      // Grounded specificity reranker (0 extra LLM calls): prefer candidates anchored in real files/commands
+      // from finalAssistantText & aligned with chronological turn phase over bare generic "继续"/"continue".
+      let ranked = distinct
+      if (distinct.length > 1) {
+        const assistantEntities = new Set()
+        for (const m of finalAssistantText.matchAll(/`([^`\n]{2,48})`/gu)) assistantEntities.add(m[1].trim().toLowerCase())
+        for (const m of finalAssistantText.matchAll(/\b([A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml))\b/giu)) {
+          assistantEntities.add(m[1].toLowerCase())
+        }
+        const turnStats = context.turnStats
+        const needsTest = turnStats?.dirtyAfterLastTest === true || (turnStats?.fileWrites > 0 && turnStats?.testRuns === 0)
+        const hasError = turnStats?.lastErrorUnresolved === true
+        const BARE_GENERIC_RE = /^(?:继续|继续吧|继续做|往下做|下一步|continue|go on|keep going|next)[。．.!！]*$/iu
+        const groundedFlags = distinct.map((cand) => {
+          const lc = cand.toLowerCase()
+          for (const ent of assistantEntities) {
+            if (ent.length >= 3 && lc.includes(ent)) return true
+          }
+          return false
+        })
+        const anyGrounded = groundedFlags.some(Boolean)
+        ranked = distinct
+          .map((text, idx) => {
+            let score = Math.max(0, 3 - idx * 1.5)
+            if (groundedFlags[idx]) score += 2.0
+            if (needsTest && /(?:测试|回归|验证|检查|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 1.5
+            if (hasError && /(?:报错|日志|原因|排查|修复|修一下|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 1.5
+            if ((needsTest || hasError || anyGrounded) && BARE_GENERIC_RE.test(text.trim())) score -= 2.0
+            return { text, idx, score }
+          })
+          .sort((a, b) => b.score - a.score || a.idx - b.idx)
+          .map((e) => e.text)
+      }
       diagnostics.count('offers')
       return {
         kind: 'offer',
-        text: distinct[0],
-        alternatives: distinct.slice(1),
+        text: ranked[0],
+        alternatives: ranked.slice(1),
         filterContext,
         fullMessages: context.fullMessages,
         meta: { provider: outcome.route?.provider ?? route.provider, model: outcome.route?.model ?? route.model, effort: outcome.effort, elapsedMs },
