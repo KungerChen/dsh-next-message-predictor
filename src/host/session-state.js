@@ -32,6 +32,7 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
   const origSnapshot = typeof state.snapshot === 'function' ? state.snapshot.bind(state) : null
   const origIsOfferValid = typeof state.isOfferValid === 'function' ? state.isOfferValid.bind(state) : null
   const origSendableOffer = typeof state.sendableOffer === 'function' ? state.sendableOffer.bind(state) : null
+  const origClaimSend = typeof state.claimSend === 'function' ? state.claimSend.bind(state) : null
   const origFinishOffer = typeof state.finishOffer === 'function' ? state.finishOffer.bind(state) : null
   const isInvalidated = (suggestionId, sessionId) => {
     const stamped = offerEpochs.get(suggestionId)
@@ -56,7 +57,13 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
     state.registerOffer = function registerOffer(offer, sessionId, turn, snap, anchor, configRevision) {
       pruneTracked()
       if (offer != null && typeof offer.suggestionId === 'string') {
-        if (isInvalidated(offer.suggestionId, sessionId)) return false
+        const curEpoch = invalidatedEpochs.get(sessionId) ?? 0
+        const stamped = offerEpochs.get(offer.suggestionId)
+        if (stamped !== undefined) {
+          if (stamped.epoch < curEpoch) return false
+        } else if (curEpoch > 0 && origIsOfferValid !== null && origIsOfferValid(offer.suggestionId, sessionId) === true) {
+          return false
+        }
         if (tracked.has(offer.suggestionId)) return true
       }
       const ok = origRegister(offer, sessionId, turn, snap, anchor, configRevision)
@@ -107,6 +114,12 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
     state.sendableOffer = function sendableOffer(suggestionId, sessionId, expected, configRevision) {
       if (isInvalidated(suggestionId, sessionId)) return null
       return origSendableOffer(suggestionId, sessionId, expected, configRevision)
+    }
+  }
+  if (origClaimSend !== null) {
+    state.claimSend = function claimSend(suggestionId, sessionId, expected, configRevision) {
+      if (isInvalidated(suggestionId, sessionId)) return false
+      return origClaimSend(suggestionId, sessionId, expected, configRevision)
     }
   }
   if (origFinishOffer !== null) {
@@ -227,7 +240,8 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
   }
 
   function registerOffer(offer, sessionId, turn, state, anchor, configRevision) {
-    if (projectedOffers.has(offer.suggestionId)) return true
+    const existing = projectedOffers.get(offer.suggestionId)
+    if (existing !== undefined && existing.expiresAt > now()) return true
     prune(projectedOffers)
     prune(terminals)
     const timestamp = now()

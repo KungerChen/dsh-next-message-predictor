@@ -83,6 +83,13 @@ export function createRequestRegistry(options = {}) {
     return production?.abort.signal.aborted === false ? production : undefined
   }
 
+  /** Whether an in-flight requestId already belongs to a different production than `cacheKey`. */
+  function hasRequestForOtherProduction(requestId, cacheKey) {
+    const group = byRequest.get(requestId)
+    if (group === undefined) return false
+    return productions.get(cacheKey) !== group.production
+  }
+
   /** Whether any aborted production on this turnKey is still asynchronously unwinding. */
   function hasUnwindingForTurn(turnKey) {
     for (const production of allProductions) {
@@ -180,19 +187,21 @@ export function createRequestRegistry(options = {}) {
       if (group.waiters.size === 0 && byRequest.get(requestId) === group) byRequest.delete(requestId)
     }
     const cancel = () => {
+      if (detached) return false
       detach()
       resolve({ kind: 'unavailable', reason: 'cancelled' })
-      if (production.settled || production.foregroundWaiters > 0) return false
+      if (production.settled || production.abort.signal.aborted || production.foregroundWaiters > 0) return false
       if (production.keepAliveOnLastWaiter === true) {
         if (production.waiters.size > 0) return false
         const currentKeepAlive = activeCount((_o, p) => p !== production && p.keepAliveOnLastWaiter === true && p.waiters.size === 0)
         if (currentKeepAlive < maxKeepAlive) return false
         production.keepAliveOnLastWaiter = false
-      } else if (production.waiters.size > 0) {
-        // Last foreground waiter left before LLM dispatch: passive cacheOnly waiters must never keep an undispatched call alive.
+      }
+      // Abort BEFORE draining remaining passive waiters so nested passive cancels exit in O(1).
+      production.abort.abort()
+      if (production.waiters.size > 0) {
         for (const passiveCancel of [...production.waiters]) passiveCancel()
       }
-      production.abort.abort()
       return true
     }
     production.waiters.add(cancel)
@@ -271,6 +280,7 @@ export function createRequestRegistry(options = {}) {
     consumeCredit,
     refundCredit,
     findProduction,
+    hasRequestForOtherProduction,
     hasUnwindingForTurn,
     awaitUnwindingForTurn,
     startProduction,

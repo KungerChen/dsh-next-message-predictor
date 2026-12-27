@@ -20,10 +20,10 @@
 // 保存设置会让插件在同一进程里重启：index.js 用 shareWithinProcess 让新旧实例
 // 共用内存里的待匹配建议，屏幕上那条建议的去向和匹配不因重启而丢失。
 
-import { appendFile, mkdir, readFile, readdir, stat, unlink } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, stat, unlink } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { renameWithRetry, writeJsonAtomic } from './atomic-json.js'
+import { readFileWithRetry, renameWithRetry, writeJsonAtomic } from './atomic-json.js'
 
 import { normalizePhraseKey } from '../shared/output-validation.js'
 import { normalizeAdapterUsage, sanitizeReasonCode } from './usage-accounting.js'
@@ -283,7 +283,7 @@ export function createResultsLog(options) {
         store.pausedSince ??= null
         store.gaps ??= []
         try {
-          const state = JSON.parse(await readFile(recordingStatePath, 'utf8'))
+          const state = JSON.parse(await readFileWithRetry(recordingStatePath, 'utf8'))
           if (state.schemaVersion !== 1 || !Array.isArray(state.gaps) ||
               !Number.isFinite(state.nextRotateAt) || typeof state.rotationFailing !== 'boolean' ||
               (state.pausedSince !== null && !Number.isFinite(state.pausedSince)) ||
@@ -908,7 +908,7 @@ export function createResultsLog(options) {
           const rotatedAt = rotationTime(candidate.name)
           if (rotatedAt !== null && rotatedAt < windowStart) continue
         }
-        text = await readFile(path, 'utf8')
+        text = await readFileWithRetry(path, 'utf8')
       } catch {
         result.unreadableFiles += 1
         continue

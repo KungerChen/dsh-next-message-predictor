@@ -47,8 +47,16 @@ export function createHostAdapter(ctx) {
   let cachedBuild = null
   let cachedBuildAt = 0
   let inflightBuildInspect = null
+  let buildInspectGen = 0
   const monotonicNow = () => (typeof performance === 'object' && typeof performance.now === 'function' ? performance.now() : Date.now())
-  const storeBuildCache = (result) => {
+  const invalidateBuildCache = () => {
+    buildInspectGen += 1
+    cachedBuild = null
+    cachedBuildAt = 0
+    inflightBuildInspect = null
+  }
+  const storeBuildCache = (result, gen) => {
+    if (gen !== buildInspectGen) return result
     if (result?.state !== 'unknown') {
       cachedBuild = result
       cachedBuildAt = monotonicNow()
@@ -59,21 +67,25 @@ export function createHostAdapter(ctx) {
     return result
   }
   const inspectLocalBuildFresh = () => {
+    const gen = ++buildInspectGen
+    inflightBuildInspect = null
     const hmr = tryGetService(ctx, 'hmr')
     const available = typeof hmr?.runExclusive === 'function' && typeof hmr?.reconcileProfile === 'function'
-    return storeBuildCache(inspectLocalBuild(tryGetService(ctx, 'profileContext')?.dir, available, undefined, PLUGIN_BUILD_ID))
+    return storeBuildCache(inspectLocalBuild(tryGetService(ctx, 'profileContext')?.dir, available, undefined, PLUGIN_BUILD_ID), gen)
   }
   const localBuild = (options) => {
     if (options?.fresh !== true && cachedBuild !== null && monotonicNow() - cachedBuildAt < 3000) return cachedBuild
     return inspectLocalBuildFresh()
   }
   const localBuildAsync = async (options) => {
-    if (options?.fresh !== true && cachedBuild !== null && monotonicNow() - cachedBuildAt < 3000) return cachedBuild
-    if (inflightBuildInspect !== null) return inflightBuildInspect
+    const isFresh = options?.fresh === true
+    if (!isFresh && cachedBuild !== null && monotonicNow() - cachedBuildAt < 3000) return cachedBuild
+    if (!isFresh && inflightBuildInspect !== null) return inflightBuildInspect
+    const gen = isFresh ? ++buildInspectGen : buildInspectGen
     const hmr = tryGetService(ctx, 'hmr')
     const available = typeof hmr?.runExclusive === 'function' && typeof hmr?.reconcileProfile === 'function'
     const promise = inspectLocalBuildAsync(tryGetService(ctx, 'profileContext')?.dir, available, undefined, PLUGIN_BUILD_ID)
-      .then((res) => storeBuildCache(res))
+      .then((res) => storeBuildCache(res, gen))
       .finally(() => {
         if (inflightBuildInspect === promise) inflightBuildInspect = null
       })
@@ -81,9 +93,7 @@ export function createHostAdapter(ctx) {
     return promise
   }
   async function applyLocalUpdate(targetBuildId, signal, isActive) {
-    cachedBuild = null
-    cachedBuildAt = 0
-    inflightBuildInspect = null
+    invalidateBuildCache()
     return applyBuildUpdate({ hmr: tryGetService(ctx, 'hmr'), inspect: inspectLocalBuildFresh, entryId: ENTRY_ID, targetBuildId, signal, isActive })
   }
 
@@ -163,8 +173,7 @@ export function createHostAdapter(ctx) {
         : 'config-write-failed'
       return { ok: false, error: code }
     }
-    cachedBuild = null
-    cachedBuildAt = 0
+    invalidateBuildCache()
     return { ok: true, config: next ?? {}, restarted: true }
   }
 

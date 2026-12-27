@@ -141,7 +141,10 @@ export function createModelProvider(deps) {
       return { ok: false, reason: `prepare-failed:${primaryErrorMessage.slice(0, 120)}` }
     }
     if (fallbackOnly && route.source === 'fixed') {
-      const fbErr = await runFallbackPrepare('primary-unavailable')
+      const rawReason = typeof call.primaryErrorReason === 'string' && call.primaryErrorReason !== ''
+        ? call.primaryErrorReason.replace(/^prepare-failed:/u, '')
+        : 'primary-unavailable'
+      const fbErr = await runFallbackPrepare(rawReason)
       if (fbErr !== null) return fbErr
     } else {
       try {
@@ -234,7 +237,6 @@ export function createModelProvider(deps) {
     const MAX_STREAM_CHARS = 8192
     let scanPos = 0
     let scanStarted = false
-    let scanFenced = false
     let scanDepth = 0
     let scanInStr = false
     let scanEsc = false
@@ -245,7 +247,6 @@ export function createModelProvider(deps) {
         const leading = text.replace(/^[\uFEFF\s]+/u, '')
         if (leading === '') return ''
         if (leading.startsWith('```')) {
-          scanFenced = true
           const nl = leading.indexOf('\n')
           if (nl < 0) {
             if (leading.length > 16 || (leading.length >= 8 && !/^```(?:json)?[ \t]*\r?$/iu.test(leading))) {

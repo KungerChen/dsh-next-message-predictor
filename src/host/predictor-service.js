@@ -435,12 +435,7 @@ export function createPredictorService(options) {
         if (resolvedRoute.ok === true && typeof modelProvider?.prepareOnly === 'function') {
           const resolvedKey = `${resolvedRoute.provider}\u0000${resolvedRoute.model}\u0000${resolvedRoute.reasoningEffort ?? ''}`
           let prep = eagerPrep !== null && eagerRouteKey === resolvedKey ? await eagerPrep : null
-          const nonFallbackFail = prep !== null && prep.ok !== true && (
-            (typeof prep.reason === 'string' && prep.reason.includes('unsupported-reasoning-effort') && resolvedRoute.source === 'fixed') ||
-            prep.reason === 'cancelled' ||
-            prep.reason === 'llm-service-unavailable'
-          )
-          const shouldRetryFallback = prep === null || (prep.ok !== true && resolvedRoute.source === 'fixed' && !nonFallbackFail)
+          const shouldRetryFallback = prep === null || (prep.ok !== true && prep.fallbackEligible === true && resolvedRoute.source === 'fixed')
           if (shouldRetryFallback && !prewarmSignal.aborted) {
             prep = await modelProvider.prepareOnly({
               route: resolvedRoute,
@@ -449,6 +444,7 @@ export function createPredictorService(options) {
               signal: prewarmSignal,
               allowFallback: true,
               fallbackOnly: prep?.fallbackEligible === true,
+              primaryErrorReason: prep?.reason,
             }).catch(() => null)
           }
           if (prep?.ok === true) {
@@ -988,12 +984,7 @@ export function createPredictorService(options) {
         } else {
           abortEager()
         }
-        const nonFallbackEagerFail = prep !== null && prep.ok !== true && (
-          (typeof prep.reason === 'string' && prep.reason.includes('unsupported-reasoning-effort') && resolvedRoute.source === 'fixed') ||
-          prep.reason === 'cancelled' ||
-          prep.reason === 'llm-service-unavailable'
-        )
-        const shouldRetryFallback = prep === null || (prep.ok !== true && resolvedRoute.source === 'fixed' && !nonFallbackEagerFail)
+        const shouldRetryFallback = prep === null || (prep.ok !== true && prep.fallbackEligible === true && resolvedRoute.source === 'fixed')
         if (shouldRetryFallback) {
           prep = await modelProvider.prepareOnly({
             route: resolvedRoute,
@@ -1002,6 +993,7 @@ export function createPredictorService(options) {
             signal: combinedSignal,
             allowFallback: true,
             fallbackOnly: prep?.fallbackEligible === true,
+            primaryErrorReason: prep?.reason,
           })
         }
         if (timeoutSignal?.aborted && !signal?.aborted) {
@@ -1773,6 +1765,9 @@ export function createPredictorService(options) {
         return { status: 200, body: remembered }
       }
     }
+    if (registry.hasRequestForOtherProduction(request.requestId, cacheKey)) {
+      return operationError(OPERATION_PREDICT, 'request-id-reused', 'request id already belongs to a different in-flight production', 400)
+    }
     const cached = cachedOffer(cacheKey)
     if (cached !== undefined) {
       diagnostics.count('cacheHits')
@@ -1810,7 +1805,7 @@ export function createPredictorService(options) {
         const preemptableAuto = (owner, prod) => {
           if (owner?.sessionId !== sessionId || owner?.trigger !== 'auto') return false
           if (prod.keepAliveOnLastWaiter !== true || prod.waiters.size === 0) return true
-          return prod.waiterViews?.size === 1 && prod.waiterViews.has(request.viewId)
+          return prod.waiterViews?.size === 1 && prod.waiterViews.get(request.viewId) === prod.waiters.size
         }
         if (registry.activeCount(preemptableAuto) > 0) {
           registry.cancelWhere(preemptableAuto)
@@ -1819,6 +1814,12 @@ export function createPredictorService(options) {
           if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
           const afterPreemptStale = staleReason()
           if (afterPreemptStale) return respond({ kind: RESULT_STALE, reason: afterPreemptStale })
+          const afterPreemptCached = cachedOffer(cacheKey)
+          if (afterPreemptCached !== undefined) {
+            diagnostics.count('cacheHits')
+            diagnostics.record('offer', { trigger: request.trigger, source: 'cache' })
+            return respond(afterPreemptCached, { cached: true })
+          }
           production = registry.findProduction(cacheKey)
         }
       }
@@ -1947,6 +1948,9 @@ export function createPredictorService(options) {
       }, { sessionId, turn, turnKey, trigger: request.trigger, request, dispatchKey, startedAt: requestStartedAt })
     }
     const result = await registry.attach(production, request.requestId, signal, { viewId: request.viewId })
+    if (result?.reason === 'request-id-reused' && production.waiters.size === 0 && !production.keepAliveOnLastWaiter) {
+      production.abort.abort()
+    }
     meta = production.meta
     if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
     const after = staleReason()
