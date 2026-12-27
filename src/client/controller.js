@@ -18,6 +18,7 @@ import {
   isPlainObject,
   nmpPrefixMatches,
 } from '../shared/config.js'
+import { normalizePhraseKey } from '../shared/output-validation.js'
 import {
   OPERATION_ACCEPTED,
   OPERATION_CONFIG_SET,
@@ -34,6 +35,7 @@ import {
   OPERATION_STATUS,
   OPERATION_UPDATE_APPLY,
   OPERATION_LEDGER_RECOVER,
+  SOURCE_HABIT,
   SOURCE_MODEL,
   SOURCE_PINNED,
   offerRing,
@@ -310,6 +312,10 @@ export function createClientRuntime(options) {
   const OPPORTUNITY_LIMIT = 200
   /** Flag set briefly while markAccepted executes so programmatic insertion is never counted as self-input. */
   let programmaticInsertTurnKey = ''
+  /** Turn key where the user explicitly pressed Esc to dismiss a 0ms local type-ahead ghost (reset on empty draft/turn change). */
+  let dismissedLocalPinTurn = ''
+  /** Verified Host session habit phrases cached in RAM per sessionId for 0ms local type-ahead (cleared on dispose). */
+  const sessionHabitsBySession = new Map()
   /** V3.2 #1 (N18/N19/R09/R28): anchors explicitly invalidated by Host BEFORE a new view arrives. */
   const invalidatedAnchors = new Set()
 
@@ -484,7 +490,7 @@ export function createClientRuntime(options) {
 
   /** 上报某一条建议的去向；同一条建议的同一种去向只报一次。 */
   function reportOutcome(suggestionId, sessionId, event) {
-    if (typeof suggestionId !== 'string' || suggestionId === '' || suggestionId.startsWith('debug-')) return
+    if (typeof suggestionId !== 'string' || suggestionId === '' || suggestionId.startsWith('debug-') || suggestionId.startsWith('local-pin:')) return
     const seen = reportedOutcomes.get(suggestionId)
     if (seen !== undefined && seen.has(event)) return
     const set = seen ?? new Set()
@@ -698,6 +704,32 @@ export function createClientRuntime(options) {
     if (candidates.length === 0) {
       candidates = [result.text]
       sources = [SOURCE_MODEL]
+    }
+    // Cache verified Host session habit phrases in RAM for 0ms local type-ahead autocomplete.
+    if (env?.sessionId) {
+      const habits = []
+      for (let i = 0; i < candidates.length; i += 1) {
+        if (sources[i] === SOURCE_HABIT && typeof candidates[i] === 'string' && candidates[i] !== '') {
+          habits.push(candidates[i])
+        }
+      }
+      if (habits.length > 0) {
+        const prev = sessionHabitsBySession.get(env.sessionId) ?? []
+        const seenKeys = new Set()
+        const merged = []
+        for (const phrase of [...habits, ...prev]) {
+          const k = normalizePhraseKey(phrase)
+          if (k === '' || seenKeys.has(k)) continue
+          seenKeys.add(k)
+          merged.push(phrase)
+          if (merged.length >= 12) break
+        }
+        sessionHabitsBySession.delete(env.sessionId)
+        sessionHabitsBySession.set(env.sessionId, merged)
+        while (sessionHabitsBySession.size > SESSION_CACHE_LIMIT) {
+          sessionHabitsBySession.delete(sessionHabitsBySession.keys().next().value)
+        }
+      }
     }
     const candidateIndex = Number.isInteger(result.candidateIndex) && result.candidateIndex >= 0 && result.candidateIndex < candidates.length ? result.candidateIndex : 0
     setAssist({
@@ -957,12 +989,13 @@ export function createClientRuntime(options) {
     if (!env.sessionId) return { ok: false, reason: 'no-session' }
     const sessionReason = sessionStateReason(env)
     if (sessionReason) return { ok: false, reason: sessionReason }
-    if (env.turnId === '') return { ok: false, reason: 'no-completed-turn' }
+    const allowBlankTurn = options?.allowBlankTurn === true
+    if (!allowBlankTurn && env.turnId === '') return { ok: false, reason: 'no-completed-turn' }
     if (env.running) return { ok: false, reason: 'turn-running' }
-    if (env.hasFinalText !== true) return { ok: false, reason: 'no-final-assistant-text' }
-    if (env.sessionBlank === true) return { ok: false, reason: 'blank-session' }
+    if (!allowBlankTurn && env.hasFinalText !== true) return { ok: false, reason: 'no-final-assistant-text' }
+    if (!allowBlankTurn && env.sessionBlank === true) return { ok: false, reason: 'blank-session' }
     if (env.sessionRemoved === true) return { ok: false, reason: 'session-removed' }
-    if (env.awaitingFirstTurn === true) return { ok: false, reason: 'awaiting-first-turn' }
+    if (!allowBlankTurn && env.awaitingFirstTurn === true) return { ok: false, reason: 'awaiting-first-turn' }
     if (env.canEdit !== true) return { ok: false, reason: 'not-editable' }
     if (options?.allowMatchedPrefix === true) {
       if ((env.occurrencesCount ?? 0) > 0 || (env.attachmentCount ?? 0) > 0 || (env.queuedCount ?? 0) > 0 || env.claimed === true) {
@@ -1587,6 +1620,7 @@ export function createClientRuntime(options) {
     if (disposed) return
     const previous = latestEnv
     latestEnv = env
+    if (env?.sessionId) lastSessionId = env.sessionId
     updateSessionControl(env)
     if (assistStore.getSnapshot().status === 'offered') {
       const blocker = displayBlocker(env)
@@ -1647,6 +1681,7 @@ export function createClientRuntime(options) {
       }
       boundSessionId = env.sessionId
       lastSessionId = env.sessionId
+      dismissedLocalPinTurn = ''
       clearManualFallback(true)
       // 记下来等着恢复的建议还没有结束，不上报“已关闭”。
       clearWork('closed', remembered ? undefined : 'closed')
@@ -1660,6 +1695,7 @@ export function createClientRuntime(options) {
       return
     }
     if (env.running === true) {
+      dismissedLocalPinTurn = ''
       if (completionArm === null || completionArm.idleAt !== null) {
         completionArm = { turnIdAtArm: env.turnId, idleAt: null, configRevision: configState.revision }
       }
@@ -1669,6 +1705,105 @@ export function createClientRuntime(options) {
       clearManualFallback(true)
       clearWork('idle', 'overwritten')
       return
+    }
+    // Helper: 0ms local pinned + verified session habit type-ahead (idempotent, zero-RPC, zero-send, works even on Turn 0).
+    const tryLocalTypeAhead = (tkey, active, activeIsRealOffer, allowBlankTurn) => {
+      if (dismissedLocalPinTurn === tkey) return false
+      const draftStr = typeof env.draft === 'string' ? env.draft : ''
+      const pinnedMinMet = draftStr.length >= 2 || (draftStr.length === 1 && /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(draftStr))
+      if (
+        !pinnedMinMet ||
+        draftStr.includes('\n') ||
+        env.canEdit !== true ||
+        env.phase !== 'plain' ||
+        (env.occurrencesCount ?? 0) > 0 ||
+        (env.attachmentCount ?? 0) > 0 ||
+        (env.queuedCount ?? 0) > 0 ||
+        env.claimed === true ||
+        !eligibility(env, { allowMatchedPrefix: true, allowBlankTurn }).ok
+      ) {
+        return false
+      }
+      const seenKeys = new Set()
+      const matchedTexts = []
+      const matchedSources = []
+      const addPool = (list, source) => {
+        if (!Array.isArray(list)) return
+        for (const p of list) {
+          if (typeof p !== 'string' || !nmpPrefixMatches(p, draftStr)) continue
+          const k = normalizePhraseKey(p)
+          if (k === '' || seenKeys.has(k)) continue
+          seenKeys.add(k)
+          matchedTexts.push(p)
+          matchedSources.push(source)
+        }
+      }
+      addPool(configState.config.pinnedPhrases, SOURCE_PINNED)
+      if (configState.config.habitSuggestions === true) {
+        addPool(sessionHabitsBySession.get(env.sessionId), SOURCE_HABIT)
+      }
+      if (matchedTexts.length === 0) return false
+      // Preserve any real model offer in suspendedOffers before temporarily showing a local match.
+      if (activeIsRealOffer && !suspendedOffers.has(tkey)) {
+        suspendedOffers.set(tkey, { record: offerRecord(active), at: now() })
+        while (suspendedOffers.size > SESSION_CACHE_LIMIT) suspendedOffers.delete(suspendedOffers.keys().next().value)
+      }
+      const pinId = `local-pin:${tkey}`
+      const isSamePin = active.status === 'offered' && active.suggestionId === pinId
+      if (!isSamePin) {
+        clearTimer()
+        abortInflight()
+        clearManualFallback(true)
+        if (completionArm !== null) completionArm = null
+      }
+      const prevIdx = isSamePin ? matchedTexts.indexOf(active.text) : -1
+      const curIdx = prevIdx >= 0 ? prevIdx : 0
+      const sameCandidates =
+        isSamePin &&
+        active.candidates.length === matchedTexts.length &&
+        active.candidates.every((text, i) => text === matchedTexts[i] && active.sources[i] === matchedSources[i])
+      if (
+        sameCandidates &&
+        active.text === matchedTexts[curIdx] &&
+        active.candidateIndex === curIdx &&
+        active.matchedPrefix === draftStr &&
+        active.offerDraftRev === env.draftRev &&
+        active.contextRevision === env.contextRevision &&
+        active.configRevision === configState.revision &&
+        active.expiresAt > now()
+      ) {
+        return true
+      }
+      if (sameCandidates && active.expiresAt > now() && active.configRevision === configState.revision) {
+        setAssist({
+          text: matchedTexts[curIdx],
+          candidateIndex: curIdx,
+          matchedPrefix: draftStr,
+          offerDraftRev: env.draftRev,
+          contextRevision: env.contextRevision,
+        })
+        return true
+      }
+      setAssist({
+        ...INITIAL_ASSIST,
+        status: 'offered',
+        text: matchedTexts[curIdx],
+        candidates: matchedTexts,
+        sources: matchedSources,
+        candidateIndex: curIdx,
+        matchedPrefix: draftStr,
+        suggestionId: pinId,
+        expiresAt: now() + OFFER_TTL_MS,
+        sessionId: env.sessionId,
+        turnId: env.turnId,
+        turnKey: tkey,
+        completedEventSeq: env.completedEventSeq,
+        contextRevision: env.contextRevision,
+        configRevision: configState.revision,
+        offerDraftRev: env.draftRev,
+        sessionVersion: coordinating() ? sessionStore.getSnapshot() : null,
+      })
+      return true
     }
     // If we previously observed this session running before switching away and it completed while away,
     // arm completion once the hydrated new turnId arrives (never drop it on Frame 1 empty/stale hydration).
@@ -1693,6 +1828,11 @@ export function createClientRuntime(options) {
     }
     if (!env.turnId) {
       const currentState = assistStore.getSnapshot()
+      if (semanticEmpty(env)) {
+        dismissedLocalPinTurn = ''
+      } else if (!env.composing && tryLocalTypeAhead(turnKeyOf(env), currentState, false, true)) {
+        return
+      }
       let remembered = false
       if (
         currentState.status === 'offered' &&
@@ -1797,53 +1937,9 @@ export function createClientRuntime(options) {
           }
           return
         }
-        // 100x UX: 0ms local pinned-phrase type-ahead autocomplete (strictly draft-only, 0 RPC, 0 tokens).
-        // Triggers when user types >=2 chars (or >=1 CJK char) with no active model continuation match.
-        const draftStr = typeof env.draft === 'string' ? env.draft : ''
-        const pinnedMinMet = draftStr.length >= 2 || (draftStr.length === 1 && /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(draftStr))
-        if (
-          pinnedMinMet &&
-          !draftStr.includes('\n') &&
-          env.canEdit === true &&
-          env.phase === 'plain' &&
-          (env.occurrencesCount ?? 0) === 0 &&
-          (env.attachmentCount ?? 0) === 0 &&
-          (env.queuedCount ?? 0) === 0 &&
-          env.claimed !== true &&
-          Array.isArray(configState.config.pinnedPhrases) &&
-          configState.config.pinnedPhrases.length > 0 &&
-          eligibility(env, { allowMatchedPrefix: true }).ok
-        ) {
-          const matchedPins = configState.config.pinnedPhrases.filter((p) => typeof p === 'string' && nmpPrefixMatches(p, draftStr))
-          if (matchedPins.length > 0) {
-            // Preserve any real model offer in suspendedOffers before temporarily showing a local pinned match.
-            if (activeIsRealOffer && !suspendedOffers.has(tkey)) {
-              suspendedOffers.set(tkey, { record: offerRecord(active), at: now() })
-              while (suspendedOffers.size > SESSION_CACHE_LIMIT) suspendedOffers.delete(suspendedOffers.keys().next().value)
-            }
-            const pinId = `local-pin:${tkey}`
-            const curIdx = active.suggestionId === pinId && matchedPins[active.candidateIndex] ? active.candidateIndex : 0
-            setAssist({
-              ...INITIAL_ASSIST,
-              status: 'offered',
-              text: matchedPins[curIdx],
-              candidates: matchedPins,
-              sources: matchedPins.map(() => SOURCE_PINNED),
-              candidateIndex: curIdx,
-              matchedPrefix: draftStr,
-              suggestionId: pinId,
-              expiresAt: now() + OFFER_TTL_MS,
-              sessionId: env.sessionId,
-              turnId: env.turnId,
-              turnKey: tkey,
-              completedEventSeq: env.completedEventSeq,
-              contextRevision: env.contextRevision,
-              configRevision: configState.revision,
-              offerDraftRev: env.draftRev,
-              sessionVersion: coordinating() ? sessionStore.getSnapshot() : null,
-            })
-            return
-          }
+        // 100x UX: 0ms local pinned + session-habit type-ahead autocomplete (strictly draft-only, 0 RPC, 0 tokens).
+        if (tryLocalTypeAhead(tkey, active, activeIsRealOffer, false)) {
+          return
         }
       }
       if (!terminalSameTurn) noteSelfInput(tkey)
@@ -1860,6 +1956,13 @@ export function createClientRuntime(options) {
       clearManualFallback(true)
       if (!terminalSameTurn) clearWork('suppressed', suspendedNow ? undefined : 'overwritten')
       return
+    }
+    // Draft is now semantically empty: reset local-pin dismissal and clear any active local-pin
+    // BEFORE suspendedOffers restoration so local-pin NEVER promotes to an empty-composer offer!
+    dismissedLocalPinTurn = ''
+    if (assistStore.getSnapshot().suggestionId.startsWith('local-pin:')) {
+      clearTimer()
+      clearOffer('idle')
     }
     if (coordinating() && !coordinated.available && sessionRead !== null) return
     // B06：草稿已清空 → 恢复用户开始输入前的那条建议。
@@ -2061,7 +2164,8 @@ export function createClientRuntime(options) {
     }
     // During active prefix continuation, Alt+\ cycles locally through candidates matching the typed prefix.
     if (status === 'offered' && currentAssist.matchedPrefix !== '' && env !== null && env.draft === currentAssist.matchedPrefix) {
-      const prefixCheck = eligibility(env, { allowMatchedPrefix: true })
+      const isLocalPin = currentAssist.suggestionId.startsWith('local-pin:')
+      const prefixCheck = eligibility(env, { allowMatchedPrefix: true, allowBlankTurn: isLocalPin })
       if (!prefixCheck.ok) return { ok: false, reason: prefixCheck.reason }
       const cands = currentAssist.candidates
       const matching = []
@@ -2118,7 +2222,7 @@ export function createClientRuntime(options) {
     clearManualFallback(true)
     if (status === 'offered') {
       const state = assistStore.getSnapshot()
-      if (state.suggestionId !== '') manualFallback = { record: offerRecord(state) }
+      if (state.suggestionId !== '' && !state.suggestionId.startsWith('local-pin:')) manualFallback = { record: offerRecord(state) }
       clearOffer('idle')
     }
     suppressedTurns.delete(tkey)
@@ -2164,7 +2268,8 @@ export function createClientRuntime(options) {
   function stepPreviousCandidate() {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered' || state.candidates.length <= 1) return false
-    if (latestEnv === null || !eligibility(latestEnv, state.matchedPrefix !== '' ? { allowMatchedPrefix: true } : undefined).ok) return false
+    const isLocalPin = state.suggestionId.startsWith('local-pin:')
+    if (latestEnv === null || !eligibility(latestEnv, state.matchedPrefix !== '' ? { allowMatchedPrefix: true, allowBlankTurn: isLocalPin } : undefined).ok) return false
     const total = state.candidates.length
     if (state.matchedPrefix !== '') {
       const matching = []
@@ -2179,6 +2284,18 @@ export function createClientRuntime(options) {
     }
     const prev = (state.candidateIndex - 1 + total) % total
     setAssist({ ...state, text: state.candidates[prev], candidateIndex: prev })
+    return true
+  }
+
+  /** Jump directly to candidate index `target` in the current local ring (0 extra LLM calls). */
+  function selectCandidateIndex(target) {
+    const state = assistStore.getSnapshot()
+    if (state.status !== 'offered' || !Number.isInteger(target) || target < 0 || target >= state.candidates.length) return false
+    if (target === state.candidateIndex) return true
+    const isLocalPin = state.suggestionId.startsWith('local-pin:')
+    if (latestEnv === null || !eligibility(latestEnv, state.matchedPrefix !== '' ? { allowMatchedPrefix: true, allowBlankTurn: isLocalPin } : undefined).ok) return false
+    if (state.matchedPrefix !== '' && !nmpPrefixMatches(state.candidates[target], state.matchedPrefix)) return false
+    setAssist({ ...state, text: state.candidates[target], candidateIndex: target })
     return true
   }
 
@@ -2210,15 +2327,17 @@ export function createClientRuntime(options) {
     const state = assistStore.getSnapshot()
     if (conflictSource !== '' || state.status !== 'offered' || state.text === '') return 'no-current-offer'
     if (env != null && invalidatedAnchors.has(anchorIdentityKey(env))) return 'stale-context'
+    const isLocalPin = state.suggestionId.startsWith('local-pin:')
     const isMatchedContinuation =
       state.matchedPrefix !== '' &&
       env != null &&
       env.draft === state.matchedPrefix &&
       nmpPrefixMatches(state.text, env.draft)
-    const check = eligibility(env, isMatchedContinuation ? { allowMatchedPrefix: true } : undefined)
+    if (isLocalPin && !isMatchedContinuation) return 'no-current-offer'
+    const check = eligibility(env, isMatchedContinuation ? { allowMatchedPrefix: true, allowBlankTurn: isLocalPin } : undefined)
     if (!check.ok) return check.reason
     if (state.expiresAt <= now()) return 'offer-expired'
-    if (!offerMatches(state, env) || !currentSessionVersion(state.sessionVersion)) return 'stale-view'
+    if (!offerMatches(state, env) || (!isLocalPin && !currentSessionVersion(state.sessionVersion))) return 'stale-view'
     if (configStore.getSnapshot().config.requireInputFocus === true && env.focused !== true) return 'input-not-focused'
     return ''
   }
@@ -2235,6 +2354,7 @@ export function createClientRuntime(options) {
   async function claimSend(painted, signal) {
     const { revision, config, capabilities } = configStore.getSnapshot()
     const sessionVersion = painted.sessionVersion
+    if (typeof painted?.suggestionId === 'string' && painted.suggestionId.startsWith('local-pin:')) return 'send-unavailable'
     if (!canRunBuild() || config.sendOnTab !== true || !validSessionVersion(sessionVersion) ||
       !currentSessionVersion(sessionVersion)) return 'session-state-changed'
     if (capabilities.sendClaim !== true) return 'send-unavailable'
@@ -2361,6 +2481,7 @@ export function createClientRuntime(options) {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered' || !prepareAdoption(env)) return false
     if (state.suggestionId.startsWith('local-pin:')) {
+      dismissedLocalPinTurn = state.turnKey
       clearTimer()
       setAssist({ ...INITIAL_ASSIST, status: 'idle', sessionId: state.sessionId, turnKey: state.turnKey, turnId: state.turnId })
       return true
@@ -2483,6 +2604,7 @@ export function createClientRuntime(options) {
     cancelStatusRetry()
     abortInflight()
     stopSessionTracking()
+    sessionHabitsBySession.clear()
   }
 
   /**
@@ -2496,6 +2618,7 @@ export function createClientRuntime(options) {
     const state = assistStore.getSnapshot()
     const remembered = saveDepartingView(latestEnv, state)
     latestEnv = null
+    dismissedLocalPinTurn = ''
     noteComposing(false)
     const lastDisplay = displayStore.getSnapshot()
     if (lastDisplay.reason !== '' || lastDisplay.shown) displayStore.set({ detached: true })
@@ -2527,6 +2650,7 @@ export function createClientRuntime(options) {
     eligibility,
     predictNow,
     stepPreviousCandidate,
+    selectCandidateIndex,
     cancelInflight,
     refreshSessionState,
     toggleSessionPause,

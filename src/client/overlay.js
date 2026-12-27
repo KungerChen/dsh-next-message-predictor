@@ -85,13 +85,14 @@ export function nmpNextPartialChunk(text) {
         const seg = segs[i].segment
         const nextSeg = segs[i + 1]?.segment ?? ''
         const nextNextSeg = segs[i + 2]?.segment ?? ''
-        const prevEndsConnector = /[./_:\-?=&%#]$/u.test(acc)
+        const prevEndsConnector = /[./_:\\\-?=&%#@`(["']$/u.test(acc)
         const isUrlPunctGlue = /^[:?=&%#]+$/u.test(seg) && nextSeg !== '' && !/^\s+$/u.test(nextSeg)
         const nextIsUrlPunctGlue = /^[:?=&%#]+$/u.test(nextSeg) && nextNextSeg !== '' && !/^\s+$/u.test(nextNextSeg)
-        const isConnector = /^[./_-]+$/u.test(seg) || isUrlPunctGlue
+        const isPrefixGlue = /^[@`(["']+$/u.test(seg) && nextSeg !== '' && !/^\s+$/u.test(nextSeg)
+        const isConnector = /^[./_\\-]+$/u.test(seg) || isUrlPunctGlue || isPrefixGlue
         acc += seg
         if (!isConnector && !prevEndsConnector && seg.trim() !== '') wordCount += 1
-        if (isConnector || /^[./_-]+$/u.test(nextSeg) || nextIsUrlPunctGlue) continue
+        if (isConnector || /^[./_\\-]+$/u.test(nextSeg) || nextIsUrlPunctGlue) continue
         if ((wordCount >= 2 && Array.from(acc).length >= 3) || Array.from(acc).length >= 6) {
           if (i + 1 < segs.length && /^[ \t]+$/u.test(segs[i + 1].segment)) acc += segs[i + 1].segment
           break
@@ -200,17 +201,18 @@ export function nmpMeasureCaretPosition(anchor, input, expectedDraft, lineHeight
   const borderLeft = Number.parseFloat(cs.borderLeftWidth) || 0
   const borderRight = Number.parseFloat(cs.borderRightWidth) || 0
   const borderBottom = Number.parseFloat(cs.borderBottomWidth) || 0
+  const scrollbarW = input.clientWidth > 0 ? Math.max(0, input.offsetWidth - borderLeft - borderRight - input.clientWidth) : 0
   const contentLeft = inputRect.left + borderLeft + padLeft
-  const contentWidth = Math.max(48, inputRect.width - borderLeft - borderRight - padLeft - padRight)
+  const contentWidth = Math.max(48, inputRect.width - borderLeft - borderRight - scrollbarW - padLeft - padRight)
   if (rect.top < inputRect.top - 4 || rect.bottom > inputRect.bottom + 4) return null
-  if (rect.left < contentLeft - 2 || rect.left > inputRect.right - borderRight - padRight + 2) return null
+  if (rect.left < contentLeft - 2 || rect.left > inputRect.right - borderRight - scrollbarW - padRight + 2) return null
   const lh = Number.isFinite(lineHeightPx) && lineHeightPx > 0 ? lineHeightPx : rect.height
   const lineTop = rect.top - Math.max(0, (lh - rect.height) / 2)
   const maxHeightPx = Math.min(lh * 2 + 4, Math.max(0, inputRect.bottom - borderBottom - padBottom - lineTop))
   if (maxHeightPx < lh * 0.8) return null
   const indentPx = Math.max(0, rect.left - contentLeft)
   const singleLine = maxHeightPx < lh * 1.8
-  if (indentPx > contentWidth - 40 && singleLine) return null
+  if (indentPx > contentWidth - 56 && singleLine) return null
   const topPx = lineTop - anchorRect.top
   return { topPx, indentPx, maxHeightPx, singleLine }
 }
@@ -406,7 +408,7 @@ export function createOverlayComponent(react, runtime, t) {
     const subagent = typeof useSession === 'function' ? useSession((state) => state.subagent ?? null) : null
     // Single primitive-string useChat selector: observes in-place DSH 0.4+ `turn-tail` mutations
     // while avoiding React re-renders during streaming token frames.
-    const chatTurnKey = typeof useChat === 'function' ? useChat(selectChatTurnKey) : 'T:0:0:0:0'
+    const chatTurnKey = typeof useChat === 'function' ? useChat(selectChatTurnKey) : 'T:0:-'
     const chatParsed = useMemo(() => parseChatTurnKey(chatTurnKey), [chatTurnKey])
     const candidate = chatParsed.candidate
     const nodeCount = chatParsed.nodeCount
@@ -603,6 +605,7 @@ export function createOverlayComponent(react, runtime, t) {
     // A "no suggestion" notice leaves by itself (longer on retryable errors so user can click Retry); typing or a new turn clears it sooner.
     const isRetryableNoticeReason = notice.kind === 'none' && ['timeout', 'transport', 'busy', 'stream-failed'].includes(notice.reason)
     const [partialModHeld, setPartialModHeld] = useState(false)
+    const [clampedHover, setClampedHover] = useState(false)
     useEffect(() => {
       if (notice.kind !== 'none' && notice.kind !== 'send-feedback') return undefined
       const delayMs = isRetryableNoticeReason ? 6000 : 3500
@@ -829,8 +832,9 @@ export function createOverlayComponent(react, runtime, t) {
       // N20 (R23 / R46): Never upgrade a draft-only preview or continuation to direct send in the same operation;
       // check painted.matchedPrefix too so rapid Ctrl+→ -> Tab never races post-paint render!
       const paintedContinuation = isContinuation || (typeof painted.matchedPrefix === 'string' && painted.matchedPrefix !== '')
-      const previewCompleteNow = !paintedContinuation && fullPreview && nmpIsFullPreviewVisible(textRef.current)
-      const send = !draftOnly && !paintedContinuation && config.config.sendOnTab === true && previewCompleteNow
+      const paintedLocalPin = typeof painted.suggestionId === 'string' && painted.suggestionId.startsWith('local-pin:')
+      const previewCompleteNow = !paintedContinuation && !paintedLocalPin && fullPreview && nmpIsFullPreviewVisible(textRef.current)
+      const send = !draftOnly && !paintedContinuation && !paintedLocalPin && config.config.sendOnTab === true && previewCompleteNow
       const stopKey = () => {
         event?.preventDefault()
         event?.stopPropagation()
@@ -961,21 +965,30 @@ export function createOverlayComponent(react, runtime, t) {
             event.stopPropagation()
             return
           }
-          // 100x UX: Fluid throttled (~90ms) word-glide when holding Ctrl+→ / Option+→ while a suggestion is visible.
-          if (partialChord && visibleRef.current && !isComposingEvent(event)) {
+          // 100x UX: Fluid throttled (~90ms) word-glide when holding Ctrl+→ / Option+→ while a suggestion is adoptable.
+          if (partialChord && visibleRef.current && !isComposingEvent(event) && runtime.signalsStore.getSnapshot().composing !== true) {
             const target = event.target
             const ownCard = findCard(anchorRef.current)
             const input = ownCard ? findInput(ownCard) : null
-            if (target && input && editorHasFocus(input) && input.contains(target)) {
-              event.preventDefault()
-              event.stopPropagation()
-              const ts = Date.now()
-              if (ts - lastPartialRepeatAt >= 90) {
-                lastPartialRepeatAt = ts
-                sendingRef.current?.abort()
-                if (nmpAdoptPartialSuggestion({ runtime, painted: visibleRef.current, card: ownCard, actions: inputActionsRef.current })) {
-                  const nextAssist = runtime.assistStore.getSnapshot()
-                  visibleRef.current = nextAssist.status === 'offered' ? nextAssist : null
+            const expectedDraftNow = typeof visibleRef.current.matchedPrefix === 'string' ? visibleRef.current.matchedPrefix : ''
+            if (
+              target && input && editorHasFocus(input) && input.contains(target) &&
+              !readComposing(input) && !hasOpenMenuOrDialog(ownCard) &&
+              nmpReadPlainInputText(input) === expectedDraftNow
+            ) {
+              const sel = window.getSelection()
+              const range = sel !== null && sel.rangeCount > 0 ? sel.getRangeAt(0) : null
+              if (range !== null && range.collapsed && (range.startContainer === input || input.contains(range.startContainer))) {
+                event.preventDefault()
+                event.stopPropagation()
+                const ts = Date.now()
+                if (ts - lastPartialRepeatAt >= 90) {
+                  lastPartialRepeatAt = ts
+                  sendingRef.current?.abort()
+                  if (nmpAdoptPartialSuggestion({ runtime, painted: visibleRef.current, card: ownCard, actions: inputActionsRef.current })) {
+                    const nextAssist = runtime.assistStore.getSnapshot()
+                    visibleRef.current = nextAssist.status === 'offered' ? nextAssist : null
+                  }
                 }
               }
             }
@@ -983,11 +996,13 @@ export function createOverlayComponent(react, runtime, t) {
           return
         }
         // The predict shortcut (Alt+\ unless changed in settings) asks for one
-        // prediction now; Shift+shortcut steps backward in the current candidate ring.
+        // prediction now; Shift+shortcut steps backward; Alt+1..5 jumps directly to candidate 1..5.
         const { parsedShortcut, reverseShortcut } = readParsedShortcut()
         const manualChord = eventMatchesShortcut(event, parsedShortcut)
         const reverseChord = !manualChord && reverseShortcut !== null && eventMatchesShortcut(event, reverseShortcut)
-        if (!manualChord && !reverseChord && !partialChord && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return
+        const directDigitMatch = !manualChord && !reverseChord && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+          typeof event.code === 'string' && /^Digit([1-5])$/.exec(event.code)
+        if (!manualChord && !reverseChord && !partialChord && !directDigitMatch && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return
         if (isComposingEvent(event)) return
         if (runtime.signalsStore.getSnapshot().composing === true) return
         const target = event.target
@@ -1005,6 +1020,16 @@ export function createOverlayComponent(react, runtime, t) {
           event.stopPropagation()
           runtime.stepPreviousCandidate()
           return
+        }
+        if (directDigitMatch && visibleRef.current && Array.isArray(visibleRef.current.candidates) && visibleRef.current.candidates.length > 1) {
+          const idx = Number(directDigitMatch[1]) - 1
+          if (idx < visibleRef.current.candidates.length && !readComposing(input) && !hasOpenMenuOrDialog(ownCard)) {
+            if (runtime.selectCandidateIndex?.(idx)) {
+              event.preventDefault()
+              event.stopPropagation()
+              return
+            }
+          }
         }
         if (manualChord) {
           // Off means off: with the feature disabled the key is left alone.
@@ -1040,6 +1065,7 @@ export function createOverlayComponent(react, runtime, t) {
               if (isPartialModifier) {
                 sendingRef.current?.abort()
                 if (nmpAdoptPartialSuggestion({ runtime, painted: visibleRef.current, card: ownCard, actions: inputActionsRef.current })) {
+                  lastPartialRepeatAt = Date.now()
                   const nextAssist = runtime.assistStore.getSnapshot()
                   visibleRef.current = nextAssist.status === 'offered' ? nextAssist : null
                   event.preventDefault()
@@ -1081,10 +1107,12 @@ export function createOverlayComponent(react, runtime, t) {
 
     useEffect(() => {
       if (!showGhost || !env?.focused) setPartialModHeld(false)
-    }, [showGhost, env?.focused])
+      if (!showGhost || fullPreview) setClampedHover(false)
+    }, [showGhost, env?.focused, fullPreview])
 
     const sendOnTab = configState.config.sendOnTab === true
-    const willSend = !isContinuation && sendOnTab && fullPreview && configState.capabilities.sendClaim === true &&
+    const isLocalPinOffer = typeof assist.suggestionId === 'string' && assist.suggestionId.startsWith('local-pin:')
+    const willSend = !isContinuation && !isLocalPinOffer && sendOnTab && fullPreview && configState.capabilities.sendClaim === true &&
       typeof inputActions?.submit === 'function' && !assist.text.trimStart().startsWith('/')
     const announce = configState.config.announceSuggestions !== false
     // Nothing left to switch to and no manual predictions left on this reply.
@@ -1123,6 +1151,8 @@ export function createOverlayComponent(react, runtime, t) {
     const continuationNextChunk = isContinuation && partialModHeld ? nmpNextPartialChunk(continuationSuffix) : ''
     const fullNextChunk = !isContinuation && partialModHeld && env?.focused ? nmpNextPartialChunk(assist.text) : ''
     const partialShortcutLabel = formatPartialShortcut()
+    const continuationAvailWidth = caretPos !== null && geometry !== null ? Math.max(0, geometry.width - caretPos.indentPx) : 0
+    const showSingleLineChips = continuationAvailWidth >= (continuationMatchList.length > 1 ? 136 : 96)
     const ghost = visible && geometry !== null && isContinuation
       ? (caretPos !== null
           ? h(
@@ -1137,7 +1167,7 @@ export function createOverlayComponent(react, runtime, t) {
                       position: 'absolute',
                       top: `${caretPos.topPx}px`,
                       left: `${geometry.left + caretPos.indentPx}px`,
-                      width: `${Math.max(48, geometry.width - caretPos.indentPx)}px`,
+                      width: `${continuationAvailWidth}px`,
                       maxHeight: `${caretPos.maxHeightPx ?? ((geometry.lineHeightPx || 20) + 4)}px`,
                       display: 'flex',
                       alignItems: 'center',
@@ -1188,39 +1218,41 @@ export function createOverlayComponent(react, runtime, t) {
                     ]
                   : continuationSuffix,
               ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  'data-nmp-adopt': '',
-                  tabIndex: -1,
-                  title: `${t('ghost.adoptHint')} · ${partialShortcutLabel} ${t('settings.keyPartial')}`,
-                  'aria-label': t('ghost.adoptHint'),
-                  onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
-                  onClick: (event) => { event.stopPropagation(); adopt(undefined, assist, true) },
-                  style: {
-                    display: 'inline-block',
-                    flex: 'none',
-                    marginLeft: '6px',
-                    padding: '0 4px',
-                    borderRadius: '4px',
-                    border: '1px solid var(--dsw-alias-border-l2)',
-                    background: 'var(--dsw-alias-bg-layer-1)',
-                    color: 'var(--dsw-alias-label-tertiary)',
-                    font: 'inherit',
-                    fontSize: '10px',
-                    lineHeight: '15px',
-                    verticalAlign: 'middle',
-                    textIndent: 0,
-                    pointerEvents: 'auto',
-                    cursor: 'pointer',
-                  },
-                },
-                continuationMatchList.length > 1
-                  ? `Tab ${continuationMatchList.indexOf(assist.candidateIndex) + 1}/${continuationMatchList.length}`
-                  : 'Tab',
-              ),
-              continuationMatchList.length > 1
+              caretPos.singleLine !== true || showSingleLineChips
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      'data-nmp-adopt': '',
+                      tabIndex: -1,
+                      title: `${t('ghost.adoptHint')} · ${partialShortcutLabel} ${t('settings.keyPartial')}`,
+                      'aria-label': t('ghost.adoptHint'),
+                      onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
+                      onClick: (event) => { event.stopPropagation(); adopt(undefined, assist, true) },
+                      style: {
+                        display: 'inline-block',
+                        flex: 'none',
+                        marginLeft: '6px',
+                        padding: '0 4px',
+                        borderRadius: '4px',
+                        border: '1px solid var(--dsw-alias-border-l2)',
+                        background: 'var(--dsw-alias-bg-layer-1)',
+                        color: 'var(--dsw-alias-label-tertiary)',
+                        font: 'inherit',
+                        fontSize: '10px',
+                        lineHeight: '15px',
+                        verticalAlign: 'middle',
+                        textIndent: 0,
+                        pointerEvents: 'auto',
+                        cursor: 'pointer',
+                      },
+                    },
+                    continuationMatchList.length > 1
+                      ? `Tab ${continuationMatchList.indexOf(assist.candidateIndex) + 1}/${continuationMatchList.length}`
+                      : 'Tab',
+                  )
+                : null,
+              continuationMatchList.length > 1 && (caretPos.singleLine !== true || showSingleLineChips)
                 ? h(
                     'button',
                     {
@@ -1288,6 +1320,8 @@ export function createOverlayComponent(react, runtime, t) {
           h('span', {
             ref: textRef,
             title: !fullPreview ? assist.text : undefined,
+            onMouseEnter: !fullPreview ? () => setClampedHover(true) : undefined,
+            onMouseLeave: !fullPreview ? () => setClampedHover(false) : undefined,
             onMouseDown: !fullPreview
               ? (event) => {
                   event.preventDefault()
@@ -1377,6 +1411,37 @@ export function createOverlayComponent(react, runtime, t) {
                   },
                 },
                 '‹',
+              )
+            : null,
+          assist.candidates.length > 1 && !compactChips
+            ? h(
+                'span',
+                {
+                  'data-nmp-candidate-dots': '',
+                  style: { display: 'inline-flex', alignItems: 'center', gap: '3px', flex: 'none', pointerEvents: 'auto', alignSelf: 'center' },
+                },
+                assist.candidates.slice(0, 5).map((cand, idx) =>
+                  h('button', {
+                    key: idx,
+                    type: 'button',
+                    'data-nmp-dot': String(idx),
+                    tabIndex: -1,
+                    title: `${idx + 1}/${assist.candidates.length}: ${cand}`,
+                    'aria-label': `${idx + 1}/${assist.candidates.length}`,
+                    onMouseDown: (event) => event.preventDefault(),
+                    onClick: () => runtime.selectCandidateIndex?.(idx),
+                    style: {
+                      width: idx === assist.candidateIndex ? '10px' : '5px',
+                      height: '5px',
+                      padding: 0,
+                      border: 'none',
+                      borderRadius: '999px',
+                      background: idx === assist.candidateIndex ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-border-l2)',
+                      cursor: 'pointer',
+                      transition: 'width 120ms ease',
+                    },
+                  }),
+                ),
               )
             : null,
           // "Another one": same as pressing Alt+\ while the suggestion is showing.
@@ -1510,6 +1575,36 @@ export function createOverlayComponent(react, runtime, t) {
         )
       : null
 
+    const clampedPreviewCard = clampedHover && showGhost && !isContinuation && !fullPreview && geometry !== null
+      ? h(
+          'div',
+          {
+            'data-nmp-full-preview': '',
+            role: 'tooltip',
+            style: {
+              position: 'absolute',
+              bottom: 'calc(100% + 6px)',
+              left: `${geometry.left}px`,
+              maxWidth: `${Math.max(180, geometry.width)}px`,
+              padding: '6px 10px',
+              borderRadius: '8px',
+              border: '1px solid var(--dsw-alias-border-l2)',
+              background: 'var(--dsw-alias-bg-layer-1)',
+              color: 'var(--dsw-alias-label-secondary)',
+              boxShadow: '0 4px 14px rgba(0,0,0,0.16)',
+              fontFamily: geometry.fontFamily,
+              fontSize: geometry.fontSize,
+              lineHeight: geometry.lineHeight,
+              whiteSpace: 'pre-wrap',
+              overflowWrap: 'anywhere',
+              pointerEvents: 'none',
+              zIndex: 5,
+            },
+          },
+          assist.text,
+        )
+      : null
+
     return h(
       'div',
       {
@@ -1518,6 +1613,7 @@ export function createOverlayComponent(react, runtime, t) {
         style: { position: 'absolute', top: 0, left: 0, right: 0, height: 0, pointerEvents: 'none' },
       },
       srLiveRegion,
+      clampedPreviewCard,
       ghost,
       noticeNode,
       notice.kind === 'send-feedback' && notice.sessionId === sessionId

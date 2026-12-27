@@ -151,9 +151,10 @@ test('Wave 10B 100x UX: 0ms local pinned-phrase type-ahead triggers with 0 RPCs 
   assert.equal(runtime.assistStore.getSnapshot().status, 'idle')
   assert.equal(rpcs.length, 0, 'local-pin dismiss must not emit Host RPCs')
 
-  // Typing again re-shows local-pin immediately and accepting clears ghost WITHOUT closing turn
-  runtime.sync({ ...env, draft: '请先跑', draftRev: 3 })
-  const offer = runtime.prepareAdoption({ ...env, draft: '请先跑', draftRev: 3 })
+  // Clearing draft resets local-pin dismissal; typing again re-shows local-pin immediately and accepting clears ghost WITHOUT closing turn
+  runtime.sync({ ...env, draft: '', draftRev: 3 })
+  runtime.sync({ ...env, draft: '请先跑', draftRev: 4 })
+  const offer = runtime.prepareAdoption({ ...env, draft: '请先跑', draftRev: 4 })
   assert.equal(offer.insertText, '全量回归测试')
   assert.equal(offer.partial, true)
   runtime.markAccepted(offer)

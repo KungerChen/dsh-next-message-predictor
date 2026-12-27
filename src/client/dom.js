@@ -153,10 +153,11 @@ export function measureEditor(anchor, card, input) {
   const borderTop = Number.parseFloat(style.borderTopWidth) || 0
   const borderLeft = Number.parseFloat(style.borderLeftWidth) || 0
   const borderRight = Number.parseFloat(style.borderRightWidth) || 0
+  const scrollbarW = input.clientWidth > 0 ? Math.max(0, input.offsetWidth - borderLeft - borderRight - input.clientWidth) : 0
   return {
     top: Math.round(inputRect.top - hostRect.top + borderTop + paddingTop),
     left: Math.round(inputRect.left - hostRect.left + borderLeft + paddingLeft),
-    width: Math.max(48, Math.round(inputRect.width - borderLeft - borderRight - paddingLeft - paddingRight)),
+    width: Math.max(48, Math.round(inputRect.width - borderLeft - borderRight - scrollbarW - paddingLeft - paddingRight)),
     fontFamily: style.fontFamily,
     fontSize: style.fontSize,
     fontWeight: style.fontWeight,

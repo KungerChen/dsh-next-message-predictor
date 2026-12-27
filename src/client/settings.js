@@ -229,7 +229,7 @@ function createHelpComponent(react) {
         'data-nmp-help': props.name,
         tabIndex: 0,
         role: 'button',
-        'aria-label': `${props.name} help`,
+        'aria-label': props.label ? `${props.label} (?)` : `${props.name} (?)`,
         'aria-describedby': open ? tipId : undefined,
         onClick: (event) => {
           event.preventDefault()
@@ -406,10 +406,16 @@ export function createSettingsComponent(react, runtime, t) {
       setBusy(true)
       // Hide banner locally while saving without wiping any valid sessionStorage Undo patch in case the save fails.
       setMessageState(null)
+      const currentCfg = runtime.configStore.getSnapshot().config
+      let undo = options?.undo ?? null
+      if (options?.withUndo === true && patch !== null && typeof patch === 'object') {
+        const dynUndo = {}
+        for (const key of Object.keys(patch)) dynUndo[key] = currentCfg[key]
+        undo = dynUndo
+      }
       const result = await runtime.saveConfig(patch)
       // A note about a shortcut that was just changed must name the new one.
       const label = typeof patch.predictShortcut === 'string' ? formatShortcut(patch.predictShortcut) : keyLabel
-      const undo = options?.undo ?? null
       const ttl = undo ? 10000 : 4000
       const savedRevision = typeof result?.value?.configRevision === 'number' && Number.isFinite(result.value.configRevision)
         ? result.value.configRevision
@@ -433,6 +439,9 @@ export function createSettingsComponent(react, runtime, t) {
       if (nextMsg.ok === true) nmpWriteSavedMessage(nextMsg)
       if (!mountedRef.current) return result
       setBusy(false)
+      if (result.ok === true && typeof options?.onSuccess === 'function') {
+        options.onSuccess(result)
+      }
       setMessageState(nextMsg)
       return result
     }
@@ -486,6 +495,22 @@ export function createSettingsComponent(react, runtime, t) {
       if (confirmMainPrefix && config.reuseMainPrefix === true) setConfirmMainPrefix(false)
     }, [recording, config.enabled, confirmSend, config.sendOnTab, confirmRedact, config.redactSecrets, confirmMainPrefix, config.reuseMainPrefix])
 
+    // Allow Escape anywhere in the window to dismiss any open confirmation dialog (even when focus stayed on toggle button).
+    const anyConfirmOpen = confirmSend || confirmRedact || confirmMainPrefix || confirmLedgerReset
+    useEffect(() => {
+      if (!anyConfirmOpen) return undefined
+      const onEsc = (event) => {
+        if (event.key !== 'Escape') return
+        event.preventDefault()
+        setConfirmSend(false)
+        setConfirmRedact(false)
+        setConfirmMainPrefix(false)
+        setConfirmLedgerReset(false)
+      }
+      window.addEventListener('keydown', onEsc)
+      return () => window.removeEventListener('keydown', onEsc)
+    }, [anyConfirmOpen])
+
     // Shortcut recorder: the next key combination becomes the predict shortcut;
     // clicking outside the recorder cancels recording cleanly so other inputs aren't hijacked.
     useEffect(() => {
@@ -532,9 +557,7 @@ export function createSettingsComponent(react, runtime, t) {
     const saveFake = () => {
       if (busy) return
       const value = fakeText === null ? config.fakeSuggestion : fakeText
-      void save({ fakeSuggestion: value }, 'settings.saved').then((result) => {
-        if (result.ok === true) setFakeText(null)
-      })
+      void save({ fakeSuggestion: value }, 'settings.saved', { onSuccess: () => setFakeText(null) })
     }
 
     /** Range-check one numeric option against SETTING_LIMITS, then save it. */
@@ -557,9 +580,7 @@ export function createSettingsComponent(react, runtime, t) {
       setError('')
       // The character cap follows the token target so the two limits never disagree.
       const patch = field === 'targetInputTokens' ? { targetInputTokens: value, maxContextCodePoints: Math.min(60000, value * 3) } : { [field]: value }
-      void save(patch, 'settings.saved').then((result) => {
-        if (result.ok === true) clearDraft()
-      })
+      void save(patch, 'settings.saved', { onSuccess: clearDraft })
     }
 
     // Model route form: pending values fall back to the saved config.
@@ -620,9 +641,7 @@ export function createSettingsComponent(react, runtime, t) {
     const saveRoute = () => {
       if (busy || !routeDirty || routeIncomplete) return
       cancelRouteTest()
-      void save(pendingRoute, 'settings.saved').then((result) => {
-        if (result.ok === true) resetRouteForm()
-      })
+      void save(pendingRoute, 'settings.saved', { onSuccess: resetRouteForm })
     }
 
     /**
@@ -657,29 +676,31 @@ export function createSettingsComponent(react, runtime, t) {
       if (busy || id === activePreset) return
       const patch = presetPatch(id, config)
       if (patch === null) return
-      const undo = {}
-      for (const key of Object.keys(patch)) undo[key] = config[key]
+      cancelRouteTest()
       const name = t(`preset.${id}.name`)
       const text = `${t('preset.applied').split('{name}').join(name)}${config.enabled === true ? '' : t('preset.appliedWhileOff')}`
-      void save(patch, 'settings.saved', { text, undo }).then((result) => {
-        if (result.ok === true) {
+      void save(patch, 'settings.saved', {
+        text,
+        withUndo: true,
+        onSuccess: () => {
           resetRouteForm()
           setDrafts({})
           setFieldErrors({})
-        }
+        },
       })
     }
     const undoLast = () => {
       if (busy || message === null || !message.undo) return
-      void save(message.undo, 'settings.undone').then((result) => {
-        if (result.ok === true) {
+      cancelRouteTest()
+      void save(message.undo, 'settings.undone', {
+        onSuccess: () => {
           resetRouteForm()
           setDrafts({})
           setFieldErrors({})
           setPinnedDraft(null)
           setPinnedText('')
           setPinnedError('')
-        }
+        },
       })
     }
 
@@ -701,17 +722,15 @@ export function createSettingsComponent(react, runtime, t) {
     /** The recommended route is complete and known: one click applies it, with undo. */
     const useRecommended = () => {
       if (busy) return
-      const undo = { modelMode: config.modelMode, provider: config.provider, model: config.model, reasoningEffort: config.reasoningEffort }
-      void save({ ...RECOMMENDED_ROUTE }, 'settings.routeRecommendedSaved', { undo }).then((result) => {
-        if (result.ok === true) resetRouteForm()
-      })
+      cancelRouteTest()
+      void save({ ...RECOMMENDED_ROUTE }, 'settings.routeRecommendedSaved', { withUndo: true, onSuccess: resetRouteForm })
     }
 
     const onEnter = (action) => (event) => {
       if (event.key === 'Enter') action()
     }
 
-    const help = (name, align) => h(NmpHelp, { name, text: tk(`help.${name}`), align })
+    const help = (name, align, label) => h(NmpHelp, { name, text: tk(`help.${name}`), align, label })
 
     /**
      * One option row: title + "?" on the left, a control on the right, and an
@@ -737,7 +756,7 @@ export function createSettingsComponent(react, runtime, t) {
         h(
           'div',
           { style: { minWidth: 0 } },
-          h('div', { style: { ...(opts.strong ? NMP_TITLE_STYLE : NMP_ROW_TITLE_STYLE), display: 'flex', alignItems: 'center' } }, title, help(opts.help ?? name)),
+          h('div', { style: { ...(opts.strong ? NMP_TITLE_STYLE : NMP_ROW_TITLE_STYLE), display: 'flex', alignItems: 'center' } }, title, help(opts.help ?? name, undefined, typeof title === 'string' ? title : '')),
           opts.note ? h('div', { 'data-nmp-note': name, style: { ...NMP_HINT_STYLE, color: opts.noteColor ?? NMP_HINT_STYLE.color } }, opts.note) : null,
         ),
         control,
@@ -1285,12 +1304,13 @@ export function createSettingsComponent(react, runtime, t) {
       }
       const changed = listToSave.length !== savedPinned.length || listToSave.some((text, index) => text !== savedPinned[index])
       if (!changed) return
-      void save({ pinnedPhrases: listToSave }, 'settings.pinnedSaved', { undo: { pinnedPhrases: [...savedPinned] } }).then((result) => {
-        if (result.ok === true) {
+      void save({ pinnedPhrases: listToSave }, 'settings.pinnedSaved', {
+        withUndo: true,
+        onSuccess: () => {
           setPinnedDraft(null)
           setPinnedText('')
           setPinnedError('')
-        }
+        },
       })
     }
     const pinnedButton = (attribute, index, glyph, label, disabled, onClick) =>
