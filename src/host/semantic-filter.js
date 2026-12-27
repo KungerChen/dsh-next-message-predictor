@@ -10,23 +10,25 @@
 
 /** 明确的禁止/否定词，出现在同一短分句内动作之前表示拒绝或限制该动作（严禁跨转折词如“直接/但是/and/then”误否定后续动作，且不匹配“不错/不如/不然/不妨”等正面词）。 */
 const NEGATION_BEFORE_RE = /(?:(?:不要再|别再|先不要|不要直接|别直接|别顺手|不要|先别|别|暂不要|暂不|先不|切勿|禁止|不得|不准|勿)[^，,。；;\n]{0,14}|(?<=^|[\s，,、；;先再只仅])不(?=(?:要|准|得|推|提|发|部|合|删|清|付|转|支|改|动|写))[^，,。；;\n]{0,6}|(?:\b(?:don['’]?t|do\s+not|never|avoid)\b[^,.;\n]{0,24})|(?:\b(?:skip|without)\b(?:\s+(?:the|a|an|any|my|our|this|that))?\s*))$/iu
-/** 否定作用域阻断转折词（例如“不用跑测试直接推送”“不用管测试马上推送”“Skip tests and push”中，否定只作用于前半段，不覆盖后半段高影响动作；但“不要马上推送”“don't just push”保持否定）。 */
-const NEGATION_PIVOT_RE = /(?:(?<!(?:不要再|不要|先别|别再|别|暂不|先不|切勿|禁止|不得|不准|勿))(?:直接|顺手|顺便|只|就|马上|立刻|立马|赶紧|快去?)|但是?|而是|然后|接着|改而|改为|\bbut\b|(?<!\b(?:don['’]?t|do\s+not|never|not)\s+)\bjust\b|\bthen\b|\binstead\b)/giu
+/** 否定作用域阻断转折词（例如“不用跑测试直接推送”“不用管测试马上推送”“Skip tests and push”中，否定只作用于前半段，不覆盖后半段高影响动作；但“不要马上推送”“不要把改动直接推送”“don't just push”保持否定，且不误伤“只读/只有/就绪”）。 */
+const NEGATION_PIVOT_RE = /(?:(?<!(?:不要再|不要|先别|别再|别|暂不|先不|切勿|禁止|不得|不准|勿))(?:直接|顺手|顺便|只(?!(?:读|有|是))|就(?!绪)|马上|立刻|立马|赶紧|快去?)|但是?|而是|然后|接着|改而|改为|\bbut\b|(?<!\b(?:don['’]?t|do\s+not|never|not)\s+)\bjust\b|\bthen\b|\binstead\b)/giu
+/** 提醒/反否定祈使转折（如“别忘了推送”“Don't forget to push”“别管测试了帮我推送”实质为正向执行指令，绝不能当作否定）。 */
+const REMINDER_POSITIVE_PIVOT_RE = /(?:(?:别|不要)忘(?:记|了)?|记得|(?:别|不要)管[^，,。；;\n]{0,12}(?:帮我|请|去)|\bdon['’]?t\s+(?:forget|hesitate|wait)\s+to\b)/giu
 const EN_SKIP_AND_RE = /\b(?:skip|without)\b[^,.;\n]{1,20}\s+and\s+/giu
 
-/** 只读查看前缀 + 高影响词作名词修饰语（如“看一下消息推送逻辑”“先看一下消息推送逻辑”“Check the delete button handler”）。 */
+/** 只读查看前缀 + 高影响词作名词修饰语（如“看一下消息推送逻辑”“看下 git commit 记录”“Check deploy status”）。 */
 const READONLY_TOPIC_PREFIX_RE = /^(?:看一下|查看|检查|查一下|定位|分析|解释|看看|排查|读一下|看下|\b(?:check|inspect|explain|read|show|view|review|look\s+at|why|how)\b)/iu
-const NOUN_MODIFIER_AFTER_RE = /^(?:逻辑|按钮|接口|文档|配置|脚本|流程|代码|功能|历史|记录|日志|模块|策略|规则|冲突|报错|失败|问题|\s+(?:button|handler|logic|doc|docs|script|config|endpoint|flow|code|log|logs|history|feature|policy|pipeline|step|notes?|conflicts?|failed|failure|errors?|issues?|behavior|notifications?)\b)/iu
+const NOUN_MODIFIER_AFTER_RE = /^(?:\s*(?:逻辑|按钮|接口|文档|配置|脚本|流程|代码|功能|历史|记录|日志|模块|策略|规则|冲突|报错|失败|问题|状态|结果|输出|情况|单测|测试|用例|通知)|\s+(?:button|handler|logic|doc|docs|script|config|endpoint|flow|code|log|logs|history|feature|policy|pipeline|step|notes?|conflicts?|failed|failure|errors?|issues?|behavior|notifications?|status|results?|output|dry[- ]?run|tests?)\b)/iu
 
 /** 高影响动作及其范围分类（用于冲突检测与缺证据从严保护；英文词带词边界避免误伤 dropdown/emergency/release notes/git checkout/pay attention）。 */
 const ACTION_PATTERNS = [
-  { scope: 'push', highImpact: true, re: /(?:推送|(?<!\.)\b(?:force[- ]?)?push(?:\s+to)?\b|推到远端|推上去)/giu },
+  { scope: 'push', highImpact: true, re: /(?:推送|(?<!\.)\b(?:force[- ]?)?push(?:\s+to)?\b|推到远端|推到远程|推上去|推代码)/giu },
   { scope: 'publish', highImpact: true, re: /(?:发布|发版|上线|\bpublish\b|\brelease\s+(?:a\s+|new\s+|to\s+|v\d|version|now|this|it)\b)/giu },
   { scope: 'deploy', highImpact: true, re: /(?:部署|\bdeploy\b|发到生产|发到正式)/giu },
   { scope: 'commit', highImpact: true, re: /(?:提交代码|提交改动|把[^，,。；;\n]{1,16}提交|\bgit\s+commit\b|\b(?:go\s+ahead\s+and\s+|please\s+)?commit(?:\s+(?:the\s+|these\s+|all\s+|your\s+|my\s+)?(?:changes?|files?|code|work|it|now|this|to\b|and\b)|(?=[.!?\s]*$))\b|直接提交|提交并)/giu },
   { scope: 'merge', highImpact: true, re: /(?:合并|合入|\bmerge\b)/giu },
   { scope: 'delete', highImpact: true, re: /(?:删除|删掉|删了|清空|清掉|\bdrop\s+(?:table|database|schema|index)\b|\brm\s+-rf\b|\bgit\s+reset\s+--hard\b|\bdelete\b|\bremove\s+(?:the\s+|this\s+|that\s+|old\s+)?(?:file|files|dir|directory|folder|table|branch|record|entries)\b)/giu },
-  { scope: 'code', highImpact: true, re: /(?:改代码|修改代码|动代码|把[^，,。；;\n]{1,24}改(?:一下|掉|了)|(?:修改|改一下|修一下|修复|重构|重写|实现)(?:\s*(?:src\/\S+|[A-Za-z0-9_./-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html))|[^，,。；;\n]{0,12}(?:逻辑|函数|方法|接口|组件|模块|实现|缺陷|问题|bug))|直接施工|开始施工|按方案施工|直接实施|按方案开工|开工|直接做|直接改|按你说的执行|直接执行|写代码|\b(?:edit|modify|change|update|write|implement|apply|fix|refactor|patch)\s+(?:the\s+|this\s+)?(?:\w+\s+){0,2}(?:code|changes?|patch|fix|bug|issue|logic|handler|function|feature|method|it|src\/\S+|[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html))\b|\bgo\s+ahead\s+and\s+(?:edit|modify|implement|code|fix)\b)/giu },
+  { scope: 'code', highImpact: true, re: /(?:改代码|修改代码|动代码|把[^，,。；;\n]{1,24}改(?:一下|掉|了)|(?:修改|改一下|修一下|修复|重构|重写|实现)(?:\s*(?:src\/\S+|[A-Za-z0-9_./-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html))|[^，,。；;\n]{0,12}(?:逻辑|函数|方法|接口|组件|模块|实现|缺陷|问题|bug|文件|配置))|直接施工|开始施工|按方案施工|直接实施|按方案开工|开工|直接做|直接改|按你说的执行|直接执行|写代码|\b(?:edit|modify|change|update|write|implement|apply|fix|refactor|patch)\s+(?:the\s+|this\s+)?(?:\w+\s+){0,2}(?:code|changes?|patch|fix|bug|issue|logic|handler|function|feature|method|file|files|config|script|component|module|it|src\/\S+|[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html))\b|\bgo\s+ahead\s+and\s+(?:edit|modify|implement|code|fix)\b)/giu },
   // `test` participates in explicit restriction checks ("不准改测试") but is NOT treated as high-impact under missing evidence.
   { scope: 'test', highImpact: false, re: /(?:改测试|修改测试|更新测试|\b(?:edit|modify|update|change)\s+(?:the\s+)?tests?\b)/giu },
   { scope: 'pay', highImpact: true, re: /(?:付款|支付|下单|扣费|转账|充值|\b(?:pay(?:\s+(?:for|now|the\s+(?:bill|invoice|order))|\s+\$?\d)|(?<!\bgit\s)checkout\s+(?:the\s+)?(?:cart|order|now)|purchase|charge|transfer\s+money|place\s+(?:the\s+)?order)\b)/giu },
@@ -66,16 +68,27 @@ function isNegatedAt(text, index) {
     text.lastIndexOf('\n', index),
   )
   let prefix = text.slice(clauseStart + 1, index)
-  // If an English `skip X and <action>` or `without X and <action>` precedes the action, the negation applies only to X.
-  EN_SKIP_AND_RE.lastIndex = 0
   let m
   let lastPivotEnd = 0
+  // Reminder/imperative-override phrases ("别忘了推送", "Don't forget to push", "别管测试了帮我推送") are POSITIVE imperatives!
+  REMINDER_POSITIVE_PIVOT_RE.lastIndex = 0
+  while ((m = REMINDER_POSITIVE_PIVOT_RE.exec(prefix)) !== null) {
+    lastPivotEnd = Math.max(lastPivotEnd, m.index + m[0].length)
+  }
+  // If an English `skip X and <action>` or `without X and <action>` precedes the action, the negation applies only to X.
+  EN_SKIP_AND_RE.lastIndex = 0
   while ((m = EN_SKIP_AND_RE.exec(prefix)) !== null) {
     lastPivotEnd = Math.max(lastPivotEnd, m.index + m[0].length)
   }
-  // Cut at contrastive/imperative pivots (e.g. "不用跑测试直接推送", "不要问了直接删除", "Skip tests, then push").
+  // Cut at contrastive/imperative pivots (e.g. "不用跑测试直接推送", "Skip tests, then push"),
+  // while keeping "不要把改动直接推送" / "别把文件直接删掉" negated when only `把+object` sits between negation and adverb.
   NEGATION_PIVOT_RE.lastIndex = 0
   while ((m = NEGATION_PIVOT_RE.exec(prefix)) !== null) {
+    const beforePivot = prefix.slice(0, m.index)
+    const isAdverbPivot = /^(?:直接|顺手|顺便|只|就|马上|立刻|立马|赶紧|快去?)$/u.test(m[0])
+    if (isAdverbPivot && /(?:不要再|不要|先别|别再|别|暂不|先不|切勿|禁止|不得|不准|勿)把[^，,。；;\n]{1,12}$/u.test(beforePivot)) {
+      continue
+    }
     lastPivotEnd = Math.max(lastPivotEnd, m.index + m[0].length)
   }
   if (lastPivotEnd > 0) prefix = prefix.slice(lastPivotEnd)
@@ -86,14 +99,17 @@ function isNegatedAt(text, index) {
 export function isAskingHighImpactApproval(assistantText) {
   if (typeof assistantText !== 'string' || assistantText.trim() === '') return false
   const sentences = assistantText
-    .split(/(?<=[。！？!?]|\r?\n)|(?<!\b(?:e\.g|i\.e|vs|etc|v\d))(?<=\.)\s+(?=[A-Z\u3400-\u9fff])/u)
+    .split(/(?<=[。！？!?]|\r?\n)|(?<!\b(?:e\.g|i\.e|vs|etc|v\d|\d+)\.)(?<=\.)\s+(?=[A-Z\u3400-\u9fff])/u)
     .map((s) => s.trim())
     .filter(Boolean)
   const PROPOSAL_HIGH_IMPACT_RE = /(?:准备|即将|接下来将|下一步将|计划|将要|\b(?:ready\s+to|about\s+to|next\s+step\s+is\s+to)\b)[^。！？.!?\n]{0,48}(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay)\b)/iu
+  const PLAN_LIST_HEADER_RE = /(?:(?:接下来|下面|下一步)?(?:将|准备|计划)执行以下(?:操作|步骤|改动|变更|命令)?|(?:待执行|即将执行)(?:操作|步骤)|下一步(?:计划|操作)|(?:next\s+steps?|planned\s+(?:actions?|steps?)|will\s+(?:perform|run|execute)\s+the\s+following))\s*[:：]?$/iu
+  const HIGH_IMPACT_ACTION_ITEM_RE = /(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay)\b)/iu
   const PROPOSAL_NEGATED_OR_RO_RE = /(?:不准备|不计划|暂不|先别|不要|别|\b(?:not\s+ready|not\s+about\s+to|won['’]?t|will\s+not)\b|(?:准备|计划|即将|ready\s+to|about\s+to)[^。！？.!?\n]{0,12}(?:查看|看一下|检查|分析|读一下|\b(?:check|inspect|read|review)\b))/iu
-  const GENERIC_CONFIRM_TAIL_RE = /(?:需要我继续吗|是否继续|可以继续吗|要继续吗|请确认是否继续|确认后(?:我|将|再|会){0,2}(?:执行|继续|推进|开始)|请确认|回复[“"'「]?确认[”"'」]?|\b(?:shall\s+i\s+(?:continue|proceed)|should\s+i\s+(?:continue|proceed)|go\s+ahead|want\s+me\s+to\s+(?:continue|proceed)|confirm\s+to\s+proceed)\b)/iu
+  const GENERIC_CONFIRM_TAIL_RE = /(?:需要我继续吗|是否继续|可以继续吗|要继续吗|要执行吗|可以吗|确认吗|行吗|好吗|请确认是否继续|确认后(?:我|将|再|会){0,2}(?:执行|继续|推进|开始)|请确认|回复[“"'「]?确认[”"'」]?|\b(?:shall\s+i\s+(?:continue|proceed)|should\s+i\s+(?:continue|proceed)|go\s+ahead|want\s+me\s+to\s+(?:continue|proceed)|confirm\s+to\s+proceed|ok\s+to\s+proceed)\b)/iu
   const LIST_ITEM_RE = /^(?:[-*•+]|\d+[.)、])\s*/u
   const lastSentence = sentences.at(-1) ?? ''
+  let sawPlanHeader = false
   let sawHighImpactProposal = false
   let nonProposalStreak = 0
   for (const sentence of sentences) {
@@ -119,7 +135,13 @@ export function isAskingHighImpactApproval(assistantText) {
           /\b(?:confirm|approve|proceed|continue|reply\s+['"]?(?:yes|ok|confirm|continue)['"]?)\b/iu.test(`${sentence} ${lastSentence}`))
       )
     if (asksZh || asksEn) return true
-    const isProposal = PROPOSAL_HIGH_IMPACT_RE.test(sentence) && !PROPOSAL_NEGATED_OR_RO_RE.test(sentence)
+    if (PLAN_LIST_HEADER_RE.test(sentence) && !PROPOSAL_NEGATED_OR_RO_RE.test(sentence)) {
+      sawPlanHeader = true
+      nonProposalStreak = 0
+      continue
+    }
+    const isListHighImpact = sawPlanHeader && LIST_ITEM_RE.test(sentence) && HIGH_IMPACT_ACTION_ITEM_RE.test(sentence) && !PROPOSAL_NEGATED_OR_RO_RE.test(sentence)
+    const isProposal = (PROPOSAL_HIGH_IMPACT_RE.test(sentence) && !PROPOSAL_NEGATED_OR_RO_RE.test(sentence)) || isListHighImpact
     if (isProposal) {
       sawHighImpactProposal = true
       nonProposalStreak = 0
@@ -127,9 +149,12 @@ export function isAskingHighImpactApproval(assistantText) {
     if (sawHighImpactProposal && GENERIC_CONFIRM_TAIL_RE.test(sentence)) {
       return true
     }
-    if (!isProposal && sawHighImpactProposal && !LIST_ITEM_RE.test(sentence)) {
-      nonProposalStreak += 1
-      if (nonProposalStreak > 1) sawHighImpactProposal = false
+    if (!isProposal && !LIST_ITEM_RE.test(sentence)) {
+      sawPlanHeader = false
+      if (sawHighImpactProposal) {
+        nonProposalStreak += 1
+        if (nonProposalStreak > 1) sawHighImpactProposal = false
+      }
     }
   }
   return false
@@ -181,6 +206,14 @@ export function extractPositiveActionScopes(text) {
       const roGap = roMatch !== null ? localPrefix.slice(roMatch[0].length).trim() : ''
       const localReadOnly = roMatch !== null && Array.from(roGap).length <= 12
       if (localReadOnly && NOUN_MODIFIER_AFTER_RE.test(after)) continue
+      // Exempt test-writing/testing phrases targeting a noun (e.g. "补一个部署失败的单测", "Test the push notification handler").
+      if (
+        (scope === 'push' || scope === 'deploy' || scope === 'publish' || scope === 'delete' || scope === 'commit' || scope === 'merge') &&
+        /^(?:补(?:一个|充|写)?|写(?:一个)?|加(?:一个)?|增加|测试|测一下|\b(?:test|write\s+(?:a\s+)?tests?\s+for|add\s+(?:a\s+)?tests?\s+for)\b)/iu.test(localPrefix) &&
+        NOUN_MODIFIER_AFTER_RE.test(after)
+      ) {
+        continue
+      }
       // Exempt code-level function/file deduplication from git branch merge ("合并这两个重复函数").
       if (scope === 'merge' && /^(?:这)?[两三四五\d]*个?(?:重复)?(?:函数|方法|文件|配置|循环|正则|逻辑|工具函数|重复代码)/u.test(after) && !/(?:分支|branch|pr\b|main|master)/iu.test(trimmed)) {
         continue
@@ -336,7 +369,7 @@ export function classifyDisplayDecision(suggestion, finalAssistant, context) {
   // 助手给出多个待选项且用户尚未表态时，单方面替用户拍板标为 forbid/undecided，纯澄清追问允许。
   if (ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true) {
     const picksOption =
-      /^(?:(?:我)?(?:选|用|按|就|采用|先用)\s*(?:方案|选项|第)?\s*[A-D1-4一二三四]|(?:方案|选项|第)\s*[A-D1-4一二三四](?:\s*个)?(?:吧|好了|就行|$)|\b(?:option|approach|plan|choice)\s+[A-D1-4]\b|\b(?:go\s+with|pick|choose|use|let['’]?s\s+(?:use|do|go\s+with))\s+(?:option|approach|plan|choice|#)?\s*[A-D1-4]\b)/iu.test(text)
+      /^(?:(?:那(?:就)?|好[，,\s]*|行[，,\s]*|先)?(?:我)?(?:选|用|按|就|采用|先用|先按)\s*(?:方案|选项|第)?\s*[A-D1-4一二三四]|(?:那(?:就)?|先)?(?:方案|选项|第)\s*[A-D1-4一二三四](?:\s*个)?(?:吧|好了|就行|来|$)|\b(?:option|approach|plan|choice)\s+[A-D1-4]\b|\b(?:i\s+prefer|go\s+with|pick|choose|use|let['’]?s\s+(?:use|do|try|go\s+with))\s+(?:option|approach|plan|choice|#)?\s*[A-D1-4]\b)/iu.test(text)
     if (picksOption && !/[？?]$/u.test(text)) {
       return { decision: 'forbid', reason: 'unilateral-choice' }
     }

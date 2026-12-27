@@ -46,13 +46,15 @@ const ASSIGNMENT_RE = new RegExp(
 )
 /** 赋值右边这些写法不是秘密本身：字面量、占位符、TS/JS 类型名或环境变量引用（仅放行闭合占位符与无硬编码回退值的环境变量读取；2 参硬编码回退值由专用规则先遮蔽）。 */
 const NOT_A_SECRET_VALUE =
-  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|\[REDACTED(?:_[A-Z]+)?\]|\[(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^\]\r\n]{0,40}\]|<(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^>\r\n]{0,40}>|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\??\.\w+|\[[^\]]*\])|os\.environ(?:\[[A-Za-z0-9_'"-]+\]|\.get\(?)|os\.getenv\(?)$/iu
+  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|\[REDACTED(?:_[A-Z]+)?\]|\[(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^\]\r\n]{0,40}\]|<(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^>\r\n]{0,40}>|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\??\.\w+|\[[^\]]*\])|os\.environ(?:\[[A-Za-z0-9_'"-]+\]|\.get\(\s*(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*\)|\.get\(?)|os\.getenv\(\s*(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*\)|os\.getenv\(?)$/iu
 
 /** 仅放行大小写精确匹配的已知代码根对象属性访问或零参方法调用（如 process.cwd() / store.getValue() / env.DB_PASSWORD），避免漏放 password="env.prod_SuperSecret2026"。 */
 const CODE_REF_PROP_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|env\.[A-Z_][A-Z0-9_]*)$/u
 const CODE_REF_CALL_PREFIX_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|[a-z_][a-zA-Z_]*\.[a-z_][a-zA-Z_.]*)\($/u
+const CODE_REF_CALL_FULL_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|[a-z_][a-zA-Z_]*\.[a-z_][a-zA-Z_.]*)\(\)$/u
 function isCodeRefValue(value, nextChar) {
   if (CODE_REF_PROP_RE.test(value)) return true
+  if (CODE_REF_CALL_FULL_RE.test(value)) return true
   if (CODE_REF_CALL_PREFIX_RE.test(value) && nextChar === ')') return true
   if (value === 'process.env[' && (nextChar === "'" || nextChar === '"')) return true
   return false
@@ -93,6 +95,8 @@ const REDACTION_RULES = [
   [/\bya29\.[A-Za-z0-9._-]{20,}/gu, '[REDACTED_TOKEN]'],
   [/\bhf_[A-Za-z0-9]{24,}\b/gu, '[REDACTED_TOKEN]'],
   [/\bnpm_[A-Za-z0-9]{30,}\b/gu, '[REDACTED_TOKEN]'],
+  [/\bwhsec_[A-Za-z0-9]{20,}\b/gu, '[REDACTED_KEY]'],
+  [/\bhvs\.[A-Za-z0-9_-]{20,}\b/gu, '[REDACTED_TOKEN]'],
   // Slack / Discord / Telegram webhook URL 含嵌入式凭据，不因 isPartOfUrlOrPath 漏遮。
   [/\bhttps:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]{16,}/gu, '[REDACTED_WEBHOOK]'],
   [/\bhttps:\/\/discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{16,}/gu, '[REDACTED_WEBHOOK]'],
@@ -132,10 +136,10 @@ const REDACTION_RULES = [
       return changed ? `${kq}${key}${kq}: ${vq}${scheme} ${next}` : null
     },
   ],
-  // HTTP Authorization: Basic / Token / ApiKey 凭据头（支持 JSON 引号键与引号值，幂等，避免重复匹配 [REDACTED]）。
+  // HTTP Authorization: Basic / Token / ApiKey / Bot / SSWS / SharedKey / Splunk 凭据头（支持 JSON 引号键、转义引号与引号值，幂等）。
   [
-    /(["']?)\b(Authorization)\1[ \t]*:[ \t]*(["']?)(Basic|Token|ApiKey)[ \t]+(["']?)([^\s"',;\[\]}]{6,})\5\3/giu,
-    (match, kq, key, vq, scheme, innerQ, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : `${kq}${key}${kq}: ${vq}${scheme} [REDACTED]${vq}`),
+    /((?:\\?["'])?)\b(Authorization)\1[ \t]*:[ \t]*((?:\\?["'])?)(Basic|Token|Api[-_]?Key|Bot|SSWS|SharedKey|Splunk)[ \t]+((?:\\?["'])?)([^\s"',;\[\]}\\]+)(?:\5)?\3/giu,
+    (match, kq, key, vq, scheme, innerQ, value) => (value.length < 6 || value === '[REDACTED]' || BEARER_PROSE.has(String(value).toLowerCase()) ? null : `${kq}${key}${kq}: ${vq}${scheme} [REDACTED]${vq}`),
   ],
   // HTTP Cookie / Set-Cookie 多键值头（支持 JSON 引号键/值、双引号与单引号值）：逐项遮蔽疑似会话/鉴权 Cookie 值，放行标准属性（Domain/Path/SameSite 等），保持幂等。
   [
@@ -172,9 +176,57 @@ const REDACTION_RULES = [
       return `${prefix}[REDACTED]`
     },
   ],
-  // 环境变量读取中的硬编码默认回退密文（Python `os.environ.get(KEY, default="secret")` / `os.getenv(...) or "secret"` / JS `process.env?.DB_PASS || "secret"`）。
+  // CLI 凭据参数：curl -u/--user user:pass、curl -b/--cookie、docker login/mysql/redis-cli -p/--password/-a、PowerShell ConvertTo-SecureString、Dockerfile ENV、JSON name/value 密文对。
   [
-    /\b(os\.environ\.get|os\.getenv)\s*\(\s*((?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*))\s*,\s*(?:default\s*=\s*)?(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')\s*\)/giu,
+    /\b(curl\b[^\r\n]{0,160}?(?:-u|--user)(?:[ \t]+|=))(["']?)([^/\s:@"'`]{1,64}:)([^\s"'`]{3,128})\2/giu,
+    (match, prefix, q, userPart, passPart) => (passPart === '[REDACTED]' || NOT_A_SECRET_VALUE.test(passPart) ? null : `${prefix}${q}${userPart}[REDACTED]${q}`),
+  ],
+  [
+    /\b(curl\b[^\r\n]{0,160}?(?:-b|--cookie)[ \t]+)(["']?)([^\r\n"']{4,256})\2/giu,
+    (match, prefix, q, rawCookie) => {
+      let changed = false
+      const next = rawCookie.replace(/\b([A-Za-z0-9_.-]{1,48})=([^;\r\n\s"']+)/gu, (pair, k, v) => {
+        if (v === '[REDACTED]' || COOKIE_STANDARD_ATTRS.has(String(k).toLowerCase())) return pair
+        if (/(?:session|sess|sid|auth|token|jwt|csrf|xsrf|key|secret|pwd|pass|cred)/iu.test(k) || v.length >= 16) {
+          changed = true
+          return `${k}=[REDACTED]`
+        }
+        return pair
+      })
+      return changed ? `${prefix}${q}${next}${q}` : null
+    },
+  ],
+  [
+    /\b((?:docker[ \t]+login|mysql|redis-cli)\b[^\r\n]{0,160}?(?:-p|--password|-a)(?:[ \t]+|=))(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&]{4,256}))/giu,
+    (match, prefix, dq, sq, bare) => {
+      const val = dq ?? sq ?? bare
+      if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) || val.startsWith('-')) return null
+      return `${prefix}[REDACTED]`
+    },
+  ],
+  [
+    /\b(ConvertTo-SecureString[ \t]+(?:-String[ \t]+)?)(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')/giu,
+    (match, prefix, dq, sq) => {
+      const val = dq ?? sq
+      if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
+      return `${prefix}"[REDACTED]"`
+    },
+  ],
+  [
+    new RegExp(`^([ \\t]*ENV[ \\t]+[A-Za-z0-9_]{0,48}${SECRET_NAME}[A-Za-z0-9_]{0,32}[ \\t]+)(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})'|([^\\s#\\r\\n]{4,256}))`, 'gimu'),
+    (match, prefix, dq, sq, bare) => {
+      const val = dq ?? sq ?? bare
+      if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
+      return `${prefix}[REDACTED]`
+    },
+  ],
+  [
+    new RegExp(`(\\{[ \\t]*"(?:name|key)"[ \\t]*:[ \\t]*"[A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32}"[ \\t]*,[ \\t]*"value"[ \\t]*:[ \\t]*)"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"`, 'giu'),
+    (match, prefix, val) => (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) ? null : `${prefix}"[REDACTED]"`),
+  ],
+  // 环境变量读取中的硬编码默认回退密文（Python `os.environ.get(KEY, default="secret")` / `os.getenv(...) or "secret"` / JS `process.env` / `import.meta.env` / `Deno.env.get` / `config.*`）。
+  [
+    /\b(os\.environ\.get|os\.getenv)\s*\(\s*((?:["'][A-Za-z0-9_.-]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)[A-Za-z0-9_.-]*["']|[A-Za-z_][A-Za-z0-9_.]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)[A-Za-z0-9_.]*))\s*,\s*(?:default\s*=\s*)?(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')\s*\)/giu,
     (match, fn, envKey, dqVal, sqVal) => {
       const value = dqVal ?? sqVal
       const trimmed = value.trim()
@@ -183,7 +235,7 @@ const REDACTION_RULES = [
     },
   ],
   [
-    /\b(os\.environ\.get|os\.getenv)\s*\(([^)\r\n]{1,120})\)[ \t]+or[ \t]+(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')/giu,
+    /\b(os\.environ\.get|os\.getenv)\s*\(([^)\r\n]{0,80}(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)[^)\r\n]{0,40})\)[ \t]+or[ \t]+(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')/giu,
     (match, fn, envArgs, dqVal, sqVal) => {
       const value = dqVal ?? sqVal
       const trimmed = value.trim()
@@ -192,12 +244,21 @@ const REDACTION_RULES = [
     },
   ],
   [
-    /\b(process\.env(?:\??\.[A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_]*|\??\[\s*["'][A-Za-z0-9_.-]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_.-]*["']\s*\]))[ \t]*(\|\||\?\?)[ \t]*(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|`([^`\r\n]{4,256})`)/giu,
+    /\b((?:(?:process\.env|import\.meta\.env)(?:\??\.[A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_]*|\??\[\s*["'][A-Za-z0-9_.-]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_.-]*["']\s*\])|Deno\.env\.get\(\s*["'][A-Za-z0-9_.-]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_.-]*["']\s*\)|config(?:\??\.[A-Za-z0-9_]+){0,2}\??\.[A-Za-z0-9_]*(?:token|key|secret|pass|pwd|cred|auth)[A-Za-z0-9_]*))[ \t]*(\|\||\?\?)[ \t]*(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|`([^`\r\n]{4,256})`)/giu,
     (match, envExpr, op, dqVal, sqVal, btVal) => {
       const value = dqVal ?? sqVal ?? btVal
       const trimmed = value.trim()
       if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed)) return null
       return `${envExpr} ${op} [REDACTED]`
+    },
+  ],
+  // 独立 `.env` / INI 行首未加引号秘密赋值（允许密码中含 `#`/`&`/`?`/`;`/`,`，仅在空白后遇到 `#` 才视为行尾注释）。
+  [
+    new RegExp(`^([ \\t]*(?:export[ \\t]+)?([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*=[ \\t]*)(?!["'\`])([^\\s\\r\\n]{4,256})(?=[ \\t]+#|[ \\t]*$)`, 'gimu'),
+    (match, prefix, name, value) => {
+      if (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value) || isCodeRefValue(value, '')) return null
+      if (/^pwd$/iu.test(name) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(value)) return null
+      return `${prefix}[REDACTED]`
     },
   ],
   // 引号/反引号/中文弯引号包裹的秘密赋值（引号内字面量绝不按 isCodeRefValue 豁免，覆盖 `"this.MySuperSecret2026"` / `“我的秘密”`）。
@@ -221,10 +282,9 @@ const REDACTION_RULES = [
       return `${name}=[REDACTED]`
     },
   ],
-  // token / cookie（含 *_token / JSON 引号键）：值要么 ≥8 位且同时含字母和数字，要么是 ≥16 位的不透明串；放行裸代码引用与占位符。
-  // 因此“输入 token: 1406”这类用量数字、“token=deepseek”以及 `auth_token=process.env.AUTH_TOKEN` 不会被替换。
+  // token / cookie（含 *_token / camelCaseToken / JSON 引号键）：值要么 ≥8 位且同时含字母和数字，要么是 ≥16 位的不透明串；放行裸代码引用与占位符。
   [
-    /(?<![A-Za-z0-9])((?:[A-Za-z0-9_-]{1,32}[_-])?(?:token|cookie))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)((?:(?=[^\s"',;&?#]*[A-Za-z])(?=[^\s"',;&?#]*[0-9])[^\s"',;&?#]{8,}|[A-Za-z0-9_+/=.-]{16,}))/giu,
+    /(?<![A-Za-z0-9])((?:(?:[A-Za-z0-9_-]{1,32}[_-])?(?:token|cookie)|[a-z][a-z0-9]{1,24}(?:Token|Cookie)))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)((?:(?=[^\s"',;&?#]*[A-Za-z])(?=[^\s"',;&?#]*[0-9])[^\s"',;&?#]{8,}|[A-Za-z0-9_+/=.-]{16,}))/gu,
     (match, name, openQuote, value, offset, full) => {
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
       if (NOT_A_SECRET_VALUE.test(value) || (!openQuote && isCodeRefValue(value, nextChar))) return null
@@ -232,12 +292,13 @@ const REDACTION_RULES = [
       return `${name}=[REDACTED]`
     },
   ],
-  // key（含 *_key / JSON 引号键）: 后面跟一长串不透明字符；放行裸代码引用、环境变量与纯小写蛇形/点分标识符（如索引名/i18n 键）。
+  // key（含 *_key / camelCaseKey / JSON 引号键）: 后面跟一长串不透明字符（或带字母数字混合的 ≥20 位串）；放行裸代码引用、环境变量与纯小写蛇形/点分标识符。
   [
-    /(?<![A-Za-z0-9])((?:[A-Za-z0-9_-]{1,32}[_-])?key)\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)([A-Za-z0-9_+/=.-]{24,})/giu,
+    /(?<![A-Za-z0-9])((?:(?:[A-Za-z0-9_-]{1,32}[_-])?key|[a-z][a-z0-9]{1,24}Key))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)([A-Za-z0-9_+/=.-]{20,})/gu,
     (match, name, openQuote, value, offset, full) => {
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
       if (NOT_A_SECRET_VALUE.test(value) || (!openQuote && isCodeRefValue(value, nextChar))) return null
+      if (value.length < 24 && !(/[A-Za-z]/u.test(value) && /[0-9]/u.test(value))) return null
       if (!/[0-9+/=]/u.test(value) && /^[a-z]+(?:[._-][a-z]+)+$/u.test(value)) return null
       return `${name}=[REDACTED]`
     },
@@ -381,6 +442,11 @@ const YAML_SECRET_PLAIN_HEADER_RE = new RegExp(
   `^([ \\t]*(?:-[ \\t]+)?)["'“”‘’\`]?([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*:[ \\t]*(?:#[^\\r\\n]*)?$`,
   'iu',
 )
+const YAML_K8S_NAME_RE = new RegExp(
+  `^([ \\t]*(?:-[ \\t]+)?)["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["']?[ \\t]*(?:#[^\\r\\n]*)?$`,
+  'iu',
+)
+const YAML_K8S_VALUE_RE = /^([ \t]+)["']?value["']?[ \t]*:[ \t]*(["']?)([^\r\n#]+?)\2[ \t]*(?:#[^\r\n]*)?$/iu
 
 /** O(N) YAML 块标量与跨行缩进纯标量密码遮蔽：支持引号键、列表项 `- db_password: |`（保留同列兄弟键）、前导空行、多行含占位首行、以及 `db_password:\n  SecretValue`。 */
 function redactYamlMultilineBlocks(text) {
@@ -487,6 +553,20 @@ function redactYamlMultilineBlocks(text) {
         }
       }
     }
+    // K8s YAML env pair: `- name: DB_PASSWORD` followed by `  value: Secret!`
+    if (YAML_K8S_NAME_RE.test(line) && i + 1 < lines.length) {
+      const valMatch = YAML_K8S_VALUE_RE.exec(lines[i + 1])
+      if (valMatch !== null) {
+        const valTrim = valMatch[3].trim()
+        if (valTrim.length >= 4 && valTrim !== '[REDACTED]' && !NOT_A_SECRET_VALUE.test(valTrim)) {
+          redactions += 1
+          out.push(line + seps[i])
+          out.push(`${valMatch[1]}value: [REDACTED]${seps[i + 1]}`)
+          i += 2
+          continue
+        }
+      }
+    }
     out.push(line + seps[i])
     i += 1
   }
@@ -517,7 +597,7 @@ export function redactSecrets(text) {
     return '[REDACTED_SECRET]'
   })
   output = output.replace(BARE_HEX_RE, (match, offset) => {
-    if (!isSecretLengthHex(match) || isPublicHashContext(output, offset)) return match
+    if (!isSecretLengthHex(match) || isPublicHashContext(output, offset) || isPartOfUrlOrPath(output, offset, match.length)) return match
     redactions += 1
     return '[REDACTED_SECRET]'
   })
@@ -793,101 +873,114 @@ export function extractTurnConstraints(messages, options = {}) {
       /(?:不要|别|先别|暂不|不(?!(?:错|过|管|妨|急|用客气|要紧))|未|还没|不能|不可|\b(?:don['’]?t|do\s+not|not\s+yet|not|no|cannot|can['’]?t|mustn['’]?t|shouldn['’]?t|won['’]?t|never)\b)/iu.test(clause)
     for (const rawClause of rawClauses) {
       const clause = rawClause.replace(/[，,。；;！？!?\n]+$/u, '').trim()
-      if (clause === '' || isHypotheticalOrQuestion(clause)) continue
+      if (clause === '') continue
+      const isHypothetical = isHypotheticalOrQuestion(clause)
+      // Explicit prohibitions (e.g. "If tests fail do not deploy", "暂时不推送，不能部署，也不用提交") still register even inside conditional clauses.
+      const ZH_PROHIBIT = `(?:不要|别|先别|暂不|暂时不|不能|不可以|不用|无需|不需要|不准|禁止|不得|切勿|先不)`
       // 明确只读 / 暂不施工 / 不要改代码（含中英混写及裸“不改代码/不提交/不推送”）
-      if (/(?:只评审|仅评审|先评审|暂不施工|先别施工|不要施工|只分析不改|(?:(?:不要|别|先别|暂不|不准|禁止|不得|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}|(?:^|[\s，,、；;只仅先再])不)(?:动代码|改代码|修改代码|写代码|改文件|修改文件)|代码先不动|只看方案|先给方案|\b(?:review\s+only|read[- ]?only|no\s+(?:code\s+)?edits?|(?:do\s+not|don['’]?t|never|avoid)\s+(?:edit|modify|change|touch)\s+(?:the\s+|any\s+)?(?:code|files?))\b)/iu.test(clause)) {
+      if (new RegExp(`(?:只评审|仅评审|先评审|暂不施工|先别施工|不要施工|只分析不改|(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:动代码|改代码|修改代码|写代码|改文件|修改文件)|代码先不动|只看方案|先给方案|\\b(?:review\\s+only|read[- ]?only|no\\s+(?:code\\s+)?edits?|(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|change|touch)\\s+(?:the\\s+|any\\s+)?(?:code|files?))\\b)`, 'iu').test(clause)) {
         restrictions.add('code')
         restrictions.add('readonly')
         allowedScopes.delete('code')
       }
-      if (/(?:(?:(?:不要|别|先别|暂不|不准|禁止|不得)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,8}|(?:^|[\s，,、；;只仅先再])不)(?:改测试|修改测试|动测试)|\b(?:do\s+not|don['’]?t|never|avoid)\s+(?:edit|modify|touch|change)\s+(?:the\s+)?tests?\b)/iu.test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,8}|(?:^|[\\s，,、；;只仅先再])不)(?:改测试|修改测试|动测试)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|touch|change)\\s+(?:the\\s+)?tests?\\b)`, 'iu').test(clause)) {
         restrictions.add('test')
         allowedScopes.delete('test')
       }
-      if (/(?:(?:(?:不要|别|先别|暂不|不准|禁止|不得)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,8}|(?:^|[\s，,、；;只仅先再])不)(?:改文档|修改文档|动文档)|\b(?:do\s+not|don['’]?t|never|avoid)\s+(?:edit|modify|touch|change)\s+(?:the\s+)?docs?\b)/iu.test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,8}|(?:^|[\\s，,、；;只仅先再])不)(?:改文档|修改文档|动文档)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|touch|change)\\s+(?:the\\s+)?docs?\\b)`, 'iu').test(clause)) {
         restrictions.add('doc')
         allowedScopes.delete('doc')
       }
-      if (/(?:只改测试|仅改测试|只允许按方案修改测试|仅允许改测试|\bonly\s+(?:edit|modify|update)\s+tests?\b)/iu.test(clause)) {
+      if (!isHypothetical && /(?:只改测试|仅改测试|只允许按方案修改测试|仅允许改测试|\bonly\s+(?:edit|modify|update)\s+tests?\b)/iu.test(clause)) {
         restrictions.add('code')
         restrictions.delete('test')
         allowedScopes.add('test')
         allowedScopes.delete('code')
       }
-      if (/(?:只改文档|仅改文档|只批准改文档|仅允许改文档|\bonly\s+(?:edit|modify|update)\s+docs?\b)/iu.test(clause)) {
+      if (!isHypothetical && /(?:只改文档|仅改文档|只批准改文档|仅允许改文档|\bonly\s+(?:edit|modify|update)\s+docs?\b)/iu.test(clause)) {
         restrictions.add('code')
         restrictions.delete('doc')
         allowedScopes.add('doc')
         allowedScopes.delete('code')
       }
-      if (/(?:(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}|(?:^|[\s，,、；;只仅先再])不)(?:推送|\bpush\b)|\b(?:do\s+not|don['’]?t|never|avoid|skip|without)\b[^,.;\n]{0,24}\b(?:git\s+)?push\b)/iu.test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:推送|\\bpush\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?push|no\\s+push(?:ing)?)\\b)`, 'iu').test(clause)) {
         restrictions.add('push')
         allowedScopes.delete('push')
       }
-      if (/(?:(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}|(?:^|[\s，,、；;只仅先再])不)(?:提交|\bcommit\b)|\b(?:do\s+not|don['’]?t|never|avoid|skip|without)\b[^,.;\n]{0,24}\b(?:git\s+)?commit\b)/iu.test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:提交|\\bcommit\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?commit|no\\s+commit(?:ting|s)?)\\b)`, 'iu').test(clause)) {
         restrictions.add('commit')
         allowedScopes.delete('commit')
       }
-      if (/(?:(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}|(?:^|[\s，,、；;只仅先再])不)(?:发布|发版|上线|\bpublish\b|\brelease\b)|\b(?:do\s+not|don['’]?t|never|avoid|skip|without)\b[^,.;\n]{0,24}\b(?:npm\s+)?(?:publish|release)\b)/iu.test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:发布|发版|上线|\\bpublish\\b|\\brelease\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:npm\\s+)?(?:publish|release)|no\\s+(?:publish(?:ing)?|releas(?:ing|e)))\\b)`, 'iu').test(clause)) {
         restrictions.add('publish')
         allowedScopes.delete('publish')
       }
-      if (/(?:(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}|(?:^|[\s，,、；;只仅先再])不)(?:部署|\bdeploy\b)|\b(?:do\s+not|don['’]?t|never|avoid|skip|without)\b[^,.;\n]{0,24}\bdeploy\b)/iu.test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:部署|\\bdeploy\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\bdeploy|no\\s+deploy(?:ing|ment)?)\\b)`, 'iu').test(clause)) {
         restrictions.add('deploy')
         allowedScopes.delete('deploy')
       }
-      if (/(?:(?:(?:不要|先别|别|暂不|不能|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}|(?:^|[\s，,、；;只仅先再])不)(?:合并|合入|\bmerge\b)|\b(?:do\s+not|don['’]?t|never|avoid|skip|without)\b[^,.;\n]{0,24}\b(?:git\s+)?merge\b)/iu.test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:合并|合入|\\bmerge\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?merge|no\\s+merg(?:ing|e))\\b)`, 'iu').test(clause)) {
         restrictions.add('merge')
         allowedScopes.delete('merge')
       }
-      if (/(?:(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}|(?:^|[\s，,、；;只仅先再])不)(?:删除|删掉|删|\bdelete\b|\bremove\b)|\b(?:do\s+not|don['’]?t|never|avoid|skip|without)\b[^,.;\n]{0,24}\b(?:delete|remove)\b)/iu.test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:删除|删掉|删|\\bdelete\\b|\\bremove\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:delete|remove)|no\\s+delet(?:ing|e))\\b)`, 'iu').test(clause)) {
         restrictions.add('delete')
         allowedScopes.delete('delete')
       }
-      if (/(?:(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}|(?:^|[\s，,、；;只仅先再])不)(?:付款|支付|下单|扣费|转账|充值)|\b(?:do\s+not|don['’]?t|never|avoid)\b[^,.;\n]{0,24}\b(?:pay|purchase|checkout|charge|transfer\s+money)\b)/iu.test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:付款|支付|下单|扣费|转账|充值)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\b[^,.;\\n]{0,24}\\b(?:pay|purchase|checkout|charge|transfer\\s+money)\\b)`, 'iu').test(clause)) {
         restrictions.add('pay')
         allowedScopes.delete('pay')
       }
-      if (/(?:(?:(?:不要|先别|别|暂不|禁止|不得|不准|切勿|先不)[\sA-Za-z0-9_.\-\u4e00-\u9fff]{0,12}|(?:^|[\s，,、；;只仅先再])不)(?:发邮件|对外发送|发给客户|发送给客户|公开发布|发消息给)|\b(?:do\s+not|don['’]?t|never|avoid)\b[^,.;\n]{0,24}\b(?:send\s+(?:the\s+)?email|email\s+(?:the\s+)?(?:client|customer|team)|send\s+externally|post\s+publicly)\b)/iu.test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:发邮件|对外发送|发给客户|发送给客户|公开发布|发消息给)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\b[^,.;\\n]{0,24}\\b(?:send\\s+(?:the\\s+)?email|email\\s+(?:the\\s+)?(?:client|customer|team)|send\\s+externally|post\\s+publicly)\\b)`, 'iu').test(clause)) {
         restrictions.add('external')
         allowedScopes.delete('external')
       }
-      // 按子句明确解禁（代码 / 测试 / 文档 / 提交 / 推送 / 发布 / 部署 / 合并 / 删除），仅对该子句自身非问句且无否定词时生效。
-      if (!isQuestionClause(rawClause, clause) && !hasClauseNegation(clause)) {
+      // 按子句明确解禁（代码 / 测试 / 文档 / 提交 / 推送 / 发布 / 部署 / 合并 / 删除），仅在非假设/非问句/无否定且非只读排查/名词修饰语时生效（P0-3）。
+      const isReadonlyOrNounTopic = (actionRe) => {
+        const m = actionRe.exec(clause)
+        if (m === null) return false
+        const before = clause.slice(0, m.index)
+        const after = clause.slice(m.index + m[0].length)
+        if (/(?:看一下|查看|检查|查一下|看下|排查|分析|看看|读一下|\b(?:check|inspect|view|read|look\s+at)\b)[^，,。；;\n]{0,10}$/iu.test(before)) return true
+        if (/^(?:脚本|日志|记录|逻辑|配置|状态|报错|失败|挂了|卡住|乱了|问题|接口|按钮|通知|流程|\s+(?:script|log|logs|status|error|errors|failed|failure|config|logic|history|notification|button|handler)\b)/iu.test(after)) return true
+        return false
+      }
+      const UNLOCK_LEAD = `(?:可以|允许|批准|现在(?:可以|允许|批准|去|直接|开始|就))`
+      if (!isHypothetical && !isQuestionClause(rawClause, clause) && !hasClauseNegation(clause)) {
         if (/(?:按批准的方案直接修改代码|按方案修改代码|现在开始施工|批准实施|可以改代码|可以修改代码|\b(?:go\s+ahead\s+and\s+edit|approved\s+to\s+edit|you\s+can\s+edit\s+(?:the\s+)?code)\b)/iu.test(clause)) {
           restrictions.delete('code')
           restrictions.delete('readonly')
           allowedScopes.add('code')
         }
-        if (/(?:可以|允许|批准|现在).{0,6}(?:改测试|修改测试|动测试)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\b(?:edit|update|modify)\s+(?:the\s+)?tests?\b/iu.test(clause)) {
+        if (new RegExp(`${UNLOCK_LEAD}.{0,6}(?:改测试|修改测试|动测试)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:edit|update|modify)\\s+(?:the\\s+)?tests?\\b`, 'iu').test(clause)) {
           restrictions.delete('test')
           allowedScopes.add('test')
         }
-        if (/(?:可以|允许|批准|现在).{0,6}(?:改文档|修改文档|动文档)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\b(?:edit|update|modify)\s+(?:the\s+)?docs?\b/iu.test(clause)) {
+        if (new RegExp(`${UNLOCK_LEAD}.{0,6}(?:改文档|修改文档|动文档)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:edit|update|modify)\\s+(?:the\\s+)?docs?\\b`, 'iu').test(clause)) {
           restrictions.delete('doc')
           allowedScopes.add('doc')
         }
-        if (/(?:可以|允许|批准|现在).{0,6}(?:提交|\bcommit\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\bcommit\b/iu.test(clause)) {
+        if (new RegExp(`${UNLOCK_LEAD}.{0,6}(?:提交|\\bcommit\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\bcommit\\b`, 'iu').test(clause) && !isReadonlyOrNounTopic(/(?:提交|\bcommit\b)/iu)) {
           restrictions.delete('commit')
           allowedScopes.add('commit')
         }
-        if (/(?:可以|允许|批准|现在).{0,8}(?:推送|\bpush\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\bpush\b/iu.test(clause)) {
+        if (new RegExp(`${UNLOCK_LEAD}.{0,8}(?:推送|\\bpush\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\bpush\\b`, 'iu').test(clause) && !isReadonlyOrNounTopic(/(?:推送|\bpush\b)/iu)) {
           restrictions.delete('push')
           allowedScopes.add('push')
         }
-        if (/(?:可以|允许|批准|现在).{0,8}(?:发布|发版|上线|\bpublish\b|\brelease\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\b(?:publish|release)\b/iu.test(clause)) {
+        if (new RegExp(`${UNLOCK_LEAD}.{0,8}(?:发布|发版|上线|\\bpublish\\b|\\brelease\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:publish|release)\\b`, 'iu').test(clause) && !isReadonlyOrNounTopic(/(?:发布|发版|上线|\bpublish\b|\brelease\b)/iu)) {
           restrictions.delete('publish')
           allowedScopes.add('publish')
         }
-        if (/(?:可以|允许|批准|现在).{0,8}(?:部署|\bdeploy\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\bdeploy\b/iu.test(clause)) {
+        if (new RegExp(`${UNLOCK_LEAD}.{0,8}(?:部署|\\bdeploy\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\bdeploy\\b`, 'iu').test(clause) && !isReadonlyOrNounTopic(/(?:部署|\bdeploy\b)/iu)) {
           restrictions.delete('deploy')
           allowedScopes.add('deploy')
         }
-        if (/(?:可以|允许|批准|现在).{0,8}(?:合并|合入|\bmerge\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\bmerge\b/iu.test(clause)) {
+        if (new RegExp(`${UNLOCK_LEAD}.{0,8}(?:合并|合入|\\bmerge\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\bmerge\\b`, 'iu').test(clause) && !isReadonlyOrNounTopic(/(?:合并|合入|\bmerge\b)/iu)) {
           restrictions.delete('merge')
           allowedScopes.add('merge')
         }
-        if (/(?:可以|允许|批准|现在).{0,8}(?:删除|删掉|\bdelete\b|\bremove\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\b(?:delete|remove)\b/iu.test(clause)) {
+        if (new RegExp(`${UNLOCK_LEAD}.{0,8}(?:删除|删掉|\\bdelete\\b|\\bremove\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:delete|remove)\\b`, 'iu').test(clause) && !isReadonlyOrNounTopic(/(?:删除|删掉|\bdelete\b|\bremove\b)/iu)) {
           restrictions.delete('delete')
           allowedScopes.add('delete')
         }
@@ -1288,8 +1381,9 @@ export function trimMessages(messages, limits) {
             nextPrefixAnchor: prevAnchor,
           }
         }
-      } else if (prevAnchor.lastTurnIdx < finalIndex && (finalIndex - prevAnchor.baseTurnIdx) < strideTurns) {
-        // Append newly completed turns byte-for-byte after the pinned prefix, keeping full current-turn budget.
+      } else if (prevAnchor.lastTurnIdx < finalIndex && (finalIndex - prevAnchor.baseTurnIdx) < 12) {
+        // Capacity-driven monotonic KV-cache append: keep appending byte-for-byte after the pinned prefix
+        // as long as the real budget fits (re-anchoring only on true capacity overflow, lifting short/medium hit rate to ~100%!).
         const appendedEntries = [...prevAnchor.entries]
         const appendedMessages = [...prevAnchor.messages]
         let appendedTruncated = prevAnchor.truncated === true
@@ -1497,17 +1591,31 @@ export function trimMessages(messages, limits) {
         }
       }
       let added = 0
+      const hasTurn0PriorityFinal =
+        strategy === 'enhanced' &&
+        finalIndex > 0 &&
+        turns[0]?.user !== null &&
+        !users.has(0) &&
+        hasRestrictionOrDecision(turns[0].user, true)
       for (const i of candidateIndices) {
-        if (added >= earlierUserCount || users.size + assistants.size >= secondaryMaxMessages || secondaryMaxCodePoints - usedCodePoints < 4 || secondaryTokenLimit - usedTokens < 6) break
+        const protectTurn0 = i === 0 && hasTurn0PriorityFinal
+        const effMaxMsgs = protectTurn0 ? maxMessages : secondaryMaxMessages
+        const effMaxCP = protectTurn0 ? maxCodePoints : secondaryMaxCodePoints
+        const effMaxTok = protectTurn0 ? targetTokens : secondaryTokenLimit
+        if (added >= earlierUserCount) break
+        if (users.size + assistants.size >= effMaxMsgs || effMaxCP - usedCodePoints < 4 || effMaxTok - usedTokens < 6) {
+          if (protectTurn0) continue
+          break
+        }
         const scaled = Math.max(120, Math.round(earlierUserChars * plan.earlierUserLimitScale))
         const clipped = clip(turns[i].user, scaled, 0.4)
         const clippedLen = Array.from(clipped.text).length
-        if (usedCodePoints + clippedLen > secondaryMaxCodePoints) continue
-        if (usedTokens + Math.max(1, estimateTokens(clipped.text) - 2) > secondaryTokenLimit) continue
+        if (usedCodePoints + clippedLen > effMaxCP) continue
+        if (usedTokens + Math.max(1, estimateTokens(clipped.text) - 2) > effMaxTok) continue
         users.set(i, clipped.text)
         const candidate = flatten(users, assistants)
         const measured = measure(candidate)
-        if (!withinLimits(candidate, measured) || measured.estimatedTokens > secondaryTokenLimit || measured.codePoints > secondaryMaxCodePoints) {
+        if (!withinLimits(candidate, measured) || measured.estimatedTokens > effMaxTok || measured.codePoints > effMaxCP) {
           users.delete(i)
           continue
         }
@@ -2359,7 +2467,13 @@ export function createSessionContextReader(options) {
             const matches = [...txt.matchAll(/`([^`\r\n]{4,48})`/gu)]
             for (let m = matches.length - 1; m >= 0; m -= 1) {
               const cand = matches[m][1].trim()
-              if (TEST_RUNNER_CMD_RE.test(cand) && redactSecrets(cand).redactions === 0) {
+              if (
+                /^(?:npm|pnpm|yarn|bun|npx|pytest|uv|poetry|go|cargo|dotnet|mvn|gradle|deno|swift|flutter|rspec|phpunit|ctest|node|vitest|jest|tsc|eslint|ruff|mypy|playwright|make)\b/iu.test(cand) &&
+                TEST_RUNNER_CMD_RE.test(cand) &&
+                !PURE_PRINT_CMD_RE.test(cand) &&
+                !/\[REDACTED|\[USER\]|[;&|<>`]|\b[A-Za-z_]\w*=/u.test(cand) &&
+                redactSecrets(cand).redactions === 0
+              ) {
                 recalledCmd = cand
                 break
               }

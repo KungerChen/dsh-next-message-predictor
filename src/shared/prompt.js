@@ -31,7 +31,7 @@ export function detectConversationLanguage(messages) {
     .replace(/(?:^|[\s"'`(])(?:[A-Za-z0-9_.-]+\/){1,8}[A-Za-z0-9_.-]+/gu, ' ')
     .replace(/^\s*(?:at\s+\S+.*|(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|Error|FAIL|Expected:|Received:)[^\n]*)$/gmu, ' ')
     .replace(/\b[A-Z][a-z]+(?:Error|Exception)(?:\s*\[[^\]]+\])?\s*:\s*[^\n]{0,120}/gu, ' ')
-    .replace(/\b(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker|kubectl|gh|tsc|eslint|vitest|jest)\b(?:\s+[^\u3400-\u9fff\n]{1,120})?|\bgo\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b[^\u3400-\u9fff\n]{0,100}|\bnode\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b[^\u3400-\u9fff\n]{0,100}|\bmake\s+(?:-[A-Za-z]|[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)(?=\s|$)[^\u3400-\u9fff\n]{0,60})/gu, ' ')
+    .replace(/\b(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker|kubectl|gh|tsc|eslint|vitest|jest)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+(?:=[^\s\u3400-\u9fff]+)?|(?!(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|show|shows|did|does|why|how|what|here|there|when|with|from|into|that|this|but|and|not|fail|failed|fails|work|works|print|prints|return|returns|output|outputs)\b)[A-Za-z0-9_.:/@=-]+)){0,4}|\bgo\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bnode\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bmake\s+(?:-[A-Za-z]|[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)(?=\s|$))/gu, ' ')
   const EN_FUNCTION_WORDS_RE = /\b(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b/iu
   // Exclude CLI flags/paths (`-a`, `-it`, `my-feature`, `a/src/app.js`) and quoted args (`-m "fix the bug"`) when detecting bare CLI commands.
   const CLI_EN_PROSE_RE = /(?<![-/=:])\b(?:the|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b(?![-/=:])/iu
@@ -46,10 +46,10 @@ export function detectConversationLanguage(messages) {
     const prose = stripCodeAndPaths(text)
     const cjk = (prose.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/gu) ?? []).length
     const latin = (prose.match(/[A-Za-z]{2,}/gu) ?? []).length
-    if (cjk >= 2 && latin < cjk * 3) return 'zh'
+    if (cjk >= 2 && latin < cjk * 3 && !(EN_FUNCTION_WORDS_RE.test(prose) && latin >= cjk * 2)) return 'zh'
     if (cjk >= 1 && !EN_FUNCTION_WORDS_RE.test(prose) && latin < cjk * 6) return 'zh'
     if (latin >= 2 && cjk === 0) return 'en'
-    if (latin >= 2 && latin >= cjk * 3) return 'en'
+    if (latin >= 2 && (latin >= cjk * 3 || (EN_FUNCTION_WORDS_RE.test(prose) && latin >= cjk * 2))) return 'en'
     if (cjk >= 1 && latin < 2) return 'zh'
     // Fallback to raw text when message was mostly code/paths (skip bare CLI commands so earlier chat language wins).
     if (prose !== text && !isBareCliMessage(text)) {

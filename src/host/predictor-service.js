@@ -679,6 +679,13 @@ export function createPredictorService(options) {
     const hasError = turnStats
       ? (turnStats.inheritedError === true || (typeof turnStats.lastErrorUnresolved === 'boolean' ? turnStats.lastErrorUnresolved : ((turnStats.structured?.exitNonZero ?? 0) > 0 || (turnStats.structured?.toolErrors ?? 0) > 0)))
       : false
+    const sid = request?.anchor?.sessionId
+    const dismissCutoff = now() - DISMISS_MEMORY_TTL_MS
+    const localDismissedKeys = new Set(
+      (typeof sid === 'string' && sid !== '' ? (recentDismissedKeysBySession.get(sid) ?? []) : [])
+        .filter((e) => e && typeof e.key === 'string' && typeof e.at === 'number' && e.at > dismissCutoff)
+        .map((e) => e.key),
+    )
     if (config.habitSuggestions === true) {
       let habits = []
       if (Array.isArray(fullMessages)) {
@@ -713,6 +720,7 @@ export function createPredictorService(options) {
               let score = BARE_ACK_HABIT_RE.test(String(text).trim()) ? -4 : 0
               if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
               if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
+              if (localDismissedKeys.size > 0 && localDismissedKeys.has(normalizePhraseKey(text))) score -= 4
               return { text, idx, score }
             })
             .sort((a, b) => b.score - a.score || a.idx - b.idx)
@@ -721,9 +729,9 @@ export function createPredictorService(options) {
       for (const text of rankedHabits) add(text, SOURCE_HABIT)
     }
     const rawPinned = Array.isArray(config.pinnedPhrases) ? config.pinnedPhrases : []
-    // Language- & chronological-workflow-aware pinned phrase reranking (preserves user order in Chinese chats so English CLI pins like `npm run check` stay in place).
+    // Language-, workflow-, and dismissal-aware pinned phrase reranking (preserves user order in Chinese chats so English CLI pins like `npm run check` stay in place).
     const lang = ctx.conversationLanguage === 'en' ? 'en' : ctx.conversationLanguage === 'zh' ? 'zh' : ''
-    const rankedPinned = rawPinned.length > 1 && (lang === 'en' || needsTest || hasError)
+    const rankedPinned = rawPinned.length > 1 && (lang === 'en' || needsTest || hasError || localDismissedKeys.size > 0)
       ? rawPinned
           .map((text, idx) => {
             if (typeof text !== 'string') return { text, idx, score: -100 }
@@ -732,6 +740,7 @@ export function createPredictorService(options) {
             if (lang === 'en') score += hasCjk ? -2 : 2
             if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
             if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
+            if (localDismissedKeys.size > 0 && localDismissedKeys.has(normalizePhraseKey(text))) score -= 4
             return { text, idx, score }
           })
           .sort((a, b) => b.score - a.score || a.idx - b.idx)
@@ -1406,13 +1415,14 @@ export function createPredictorService(options) {
         for (const m of unbackticked.matchAll(/\b[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml)\b/giu)) targets.add(m[0].toLowerCase())
         const discTokens = new Set([
           ...(trimmed.toLowerCase().match(/(?:\d+|\b(?:test|lint|check|build|diff|status|log|commit|push|fix|run|add|remove)\b)/giu) ?? []),
+          ...(trimmed.match(/\b[A-Z]{2,8}\b/gu) ?? []).map((s) => s.toLowerCase()),
           ...(trimmed.match(/(?:(?:option|approach|plan|方案|选项)\s*[A-Da-d]\b|(?<![A-Za-z])[A-D](?![A-Za-z]))/gu) ?? []).map((s) => s.toLowerCase().replace(/\s+/gu, '')),
         ])
         const stripped = unbackticked
           .replace(/\b(?:npm|pnpm|yarn|bun|npx|pytest|cargo|go|git|node)\s+(?:run\s+)?[a-z0-9_.:/-]+(?:\s+[a-z0-9_.:/-]+)?/giu, ' ')
           .replace(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/gu, ' ')
           .replace(/\b[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml)\b/giu, ' ')
-          .replace(/^(?:请|帮我|麻烦|先|再)+/u, '')
+          .replace(/^(?:(?:请|帮我|麻烦|先|再)+|\b(?:please|can\s+you|could\s+you|let['’]?s)\s+)/iu, '')
           .replace(/(?:一下|(?<=[看查跑试测改修发提推删等问写读做补核])下|(?<![下每这那哪])个|吧)(?=[\u4e00-\u9fff\s]|$)/gu, '')
           .trim()
         const leadVerb = (/^(?:[\u4e00-\u9fff]|[A-Za-z]{2,12})/u.exec(stripped)?.[0] ?? '').toLowerCase()
@@ -1468,6 +1478,14 @@ export function createPredictorService(options) {
           for (const m of src.matchAll(/\b([A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml))\b/giu)) {
             out.add(m[1].toLowerCase())
           }
+          for (const m of src.matchAll(/\b(TS\d{4}|error\[E\d+\]|E\d{4})\b/gu)) {
+            out.add(m[1].toLowerCase())
+          }
+          for (const m of src.matchAll(/\bFAIL\s+([A-Za-z0-9_./-]{3,48})/gu)) {
+            out.add(m[1].toLowerCase())
+            const base = m[1].split('/').pop()
+            if (base && base.length >= 3) out.add(base.toLowerCase())
+          }
           return out
         }
         const tail400 = finalAssistantText.slice(-400)
@@ -1495,10 +1513,10 @@ export function createPredictorService(options) {
         const groundWeights = distinct.map((cand) => {
           const lc = cand.toLowerCase()
           for (const ent of tailEntities) {
-            if (matchesEntity(lc, ent)) return 1.2
+            if (matchesEntity(lc, ent)) return 1.6
           }
           for (const ent of bodyEntities) {
-            if (matchesEntity(lc, ent)) return 0.7
+            if (matchesEntity(lc, ent)) return 0.9
           }
           return 0
         })

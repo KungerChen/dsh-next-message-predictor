@@ -41,12 +41,12 @@ function estimateMessageContentTokens(content) {
   return total
 }
 
-function classifyReasoningMode(effort) {
-  if (typeof effort !== 'string') return 'unspecified'
+function normalizeReasoningEffort(effort) {
+  if (typeof effort !== 'string') return ''
   const norm = effort.trim().toLowerCase()
-  if (norm === '' || norm === 'default' || norm === 'auto') return 'unspecified'
+  if (norm === '' || norm === 'default' || norm === 'auto') return ''
   if (NO_REASONING_EFFORTS.has(norm) || norm === 'disabled') return 'off'
-  return 'on'
+  return norm
 }
 
 export function buildMainPrefixRequest(input) {
@@ -159,13 +159,13 @@ export function buildMainPrefixRequest(input) {
     return { ok: false, reason: `prefix-ineligible:${eligibility.reason}` }
   }
 
-  // Prevent silent KV-cache bust when parent session ran with extended thinking enabled and
-  // prediction route explicitly disables thinking (or vice versa).
+  // Prevent silent KV-cache bust when parent session ran with a different reasoning effort/budget
+  // (e.g. parent 'high' vs prediction 'off' or 'low' busts thinking-budget cache keys on providers like Anthropic).
   const parentEffortRaw = reqContext?.reasoningEffort ?? header?.reasoningEffort
   const predEffortRaw = predReasoningEffort ?? route?.reasoningEffort ?? config?.reasoningEffort
-  const parentMode = classifyReasoningMode(parentEffortRaw)
-  const predMode = classifyReasoningMode(predEffortRaw)
-  if (parentMode !== 'unspecified' && predMode !== 'unspecified' && parentMode !== predMode) {
+  const parentEffort = normalizeReasoningEffort(parentEffortRaw)
+  const predEffort = normalizeReasoningEffort(predEffortRaw)
+  if (parentEffort !== '' && predEffort !== '' && parentEffort !== predEffort) {
     return { ok: false, reason: 'prefix-ineligible:reasoning-mode-mismatch' }
   }
 
