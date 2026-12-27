@@ -448,5 +448,7 @@ export const NMP_LOCALE_EN = {
   "ghost.retry": "Retry",
   "ghost.partialHint": "Ctrl+→ accept next word",
   "reason.unknown": "unknown error",
-  "settings.mainPrefixCheckRoute": "Route matches session",
+  "settings.mainPrefixCheckRoute": "Follow session model (recommended)",
+  "settings.keyPartial": "accept next word",
+  "settings.keyPrev": "previous suggestion",
 }

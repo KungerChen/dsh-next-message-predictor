@@ -18,7 +18,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-0.9.1-4d6bfe" alt="版本 0.9.1">
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.4.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.4.0">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.5.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.5.0">
   <img src="https://img.shields.io/badge/%E7%95%8C%E9%9D%A2%E8%AF%AD%E8%A8%80-9-8250df" alt="界面语言 9">
   <img src="https://img.shields.io/badge/%E7%AC%AC%E4%B8%89%E6%96%B9%E4%BE%9D%E8%B5%96-0-2ea44f" alt="第三方依赖 0">
   <a href="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml"><img src="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -39,7 +39,7 @@
 
 ## 快速开始
 
-DeepSeek Harness 安装版本范围为 `>=0.2.2-rc.1 <0.4.0`。从 GitHub 安装即可使用，无需构建。
+DeepSeek Harness 安装版本范围为 `>=0.2.2-rc.1 <0.5.0`。从 GitHub 安装即可使用，无需构建。
 
 ```powershell
 dsh plugin --profile desktop add github:KungerChen/dsh-next-message-predictor

@@ -229,6 +229,70 @@ export function lastCompletedTurn(nodes, turnEnds) {
   return null
 }
 
+/**
+ * Find the latest finished turn from DSH 0.4+ `ChatSnapshot` (`timeline`, `order`, `nodes`).
+ * Supports `turn-tail` TurnLocation data with fallback to `steps[*].data.get('assistant-step')`.
+ * Returns null if the turn is still open, did not end with `reason.kind === 'completed'`,
+ * was interrupted, has no visible assistant text, or has a newer user/steering node after `turn/end`.
+ * @returns {{turn:number, assistantSeq:number, completedEventSeq:number, text:string} | null}
+ */
+export function lastCompletedTurnFromTimeline(timeline, order, nodeStore) {
+  if (timeline === null || typeof timeline !== 'object') return null
+  const turnOrder = timeline.turnOrder
+  const turns = timeline.turns
+  if (!Array.isArray(turnOrder) || turnOrder.length === 0 || turns === null || typeof turns?.get !== 'function') return null
+  const lastTurnNum = turnOrder[turnOrder.length - 1]
+  const turnLoc = turns.get(lastTurnNum)
+  if (turnLoc === null || typeof turnLoc !== 'object') return null
+  if (turnLoc.status !== 'closed') return null
+  const endEvent = turnLoc.end
+  if (endEvent === null || typeof endEvent !== 'object' || typeof endEvent.seq !== 'number') return null
+  const endReason = endEvent.data?.reason?.kind
+  if (endReason !== undefined && endReason !== 'completed') return null
+  const completedEventSeq = endEvent.seq
+  // Reject if a newer user/steering node already appeared after this turn/end.
+  if (Array.isArray(order) && nodeStore !== null && typeof nodeStore?.get === 'function') {
+    for (let i = order.length - 1; i >= 0; i -= 1) {
+      const node = nodeStore.get(order[i])
+      if (node === null || typeof node !== 'object') continue
+      if (typeof node.anchorSeq === 'number' && node.anchorSeq <= completedEventSeq) break
+      if (node.kind === 'user' || node.kind === 'steering' || (node.kind === 'message' && node.data?.role === 'user')) {
+        return null
+      }
+    }
+  }
+  const tail = typeof turnLoc.data?.get === 'function' ? turnLoc.data.get('turn-tail') : undefined
+  if (tail !== null && typeof tail === 'object' && tail.closing !== null && typeof tail.closing === 'object') {
+    const closing = tail.closing
+    if (closing.status === 'interrupted') return null
+    const text = assistantText(closing)
+    const assistantSeq = typeof closing.finalNode?.seq === 'number' ? closing.finalNode.seq : 0
+    if (text === '' || assistantSeq <= 0) return null
+    return {
+      turn: typeof turnLoc.turn === 'number' ? turnLoc.turn : lastTurnNum,
+      assistantSeq,
+      completedEventSeq,
+      text,
+    }
+  }
+  const steps = Array.isArray(turnLoc.steps) ? turnLoc.steps : []
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const stepData = typeof steps[i]?.data?.get === 'function' ? steps[i].data.get('assistant-step') : undefined
+    if (stepData === null || typeof stepData !== 'object') continue
+    if (stepData.status === 'interrupted' || stepData.finalNode === undefined || stepData.finalNode === null) continue
+    const text = assistantText(stepData)
+    const assistantSeq = typeof stepData.finalNode.seq === 'number' ? stepData.finalNode.seq : 0
+    if (text === '' || assistantSeq <= 0) continue
+    return {
+      turn: typeof turnLoc.turn === 'number' ? turnLoc.turn : lastTurnNum,
+      assistantSeq,
+      completedEventSeq,
+      text,
+    }
+  }
+  return null
+}
+
 /** Whether the client can edit the composer right now (DOM + session facts). */
 export function readCanEdit(input, session) {
   if (!readEditorWritable(input)) return false

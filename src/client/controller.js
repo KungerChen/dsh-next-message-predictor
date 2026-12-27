@@ -16,6 +16,7 @@ import {
   SCHEMA_VERSION,
   checkConfigField,
   isPlainObject,
+  nmpPrefixMatches,
 } from '../shared/config.js'
 import {
   OPERATION_ACCEPTED,
@@ -159,6 +160,7 @@ const INITIAL_ASSIST = {
   expiresAt: 0,
   reason: '',
   error: '',
+  hintMs: undefined,
 }
 
 /**
@@ -166,7 +168,7 @@ const INITIAL_ASSIST = {
  * request runs, 'none' when it ended without a suggestion (with the reason).
  * Kept apart from the assist state, which sync() resets freely.
  */
-const INITIAL_NOTICE = { kind: '', reason: '', sessionId: '', at: 0 }
+const INITIAL_NOTICE = { kind: '', reason: '', sessionId: '', at: 0, seq: 0 }
 const INITIAL_SESSION_STATE = { available: false, pauseAvailable: false, pending: false, paused: false, terminal: '', reason: '', sessionId: '' }
 const INITIAL_SESSION_CONTROL = { sessionId: '', show: false, canEdit: false }
 
@@ -214,6 +216,11 @@ export function createClientRuntime(options) {
   const assistStore = createStore(INITIAL_ASSIST)
   const signalsStore = createStore({ composing: false, menuTick: 0 })
   const noticeStore = createStore(INITIAL_NOTICE)
+  let noticeSeq = 0
+  const setNotice = (patch) => {
+    noticeSeq += 1
+    noticeStore.set({ ...patch, seq: noticeSeq })
+  }
   const displayStore = createStore({ reason: '', shown: false, detached: false })
   const sessionStore = createStore(INITIAL_SESSION_STATE)
   const sessionControlStore = createStore(INITIAL_SESSION_CONTROL)
@@ -225,7 +232,7 @@ export function createClientRuntime(options) {
     const state = assistStore.getSnapshot()
     if (state.status === 'requesting' || state.status === 'waiting') return
     if (state.status === 'abstained' || state.status === 'unavailable' || state.status === 'failed') {
-      noticeStore.set({ kind: 'none', reason: state.reason, sessionId: notice.sessionId, at: now() })
+      setNotice({ kind: 'none', reason: state.reason, sessionId: notice.sessionId, at: now() })
     } else {
       noticeStore.set(INITIAL_NOTICE)
     }
@@ -863,13 +870,13 @@ export function createClientRuntime(options) {
   }
 
   /** Zero-token live verification of a (possibly unsaved) model route via Host prepareOnly. */
-  async function testRoute(draft) {
+  async function testRoute(draft, signal) {
     try {
       const payload = { ...(draft && typeof draft === 'object' ? draft : {}) }
       if (latestEnv !== null && typeof latestEnv.sessionId === 'string' && latestEnv.sessionId !== '' && !payload.sessionId) {
         payload.sessionId = latestEnv.sessionId
       }
-      const body = await rpc(OPERATION_ROUTE_TEST, payload, undefined, RPC_TIMEOUT_STATUS_MS)
+      const body = await rpc(OPERATION_ROUTE_TEST, payload, signal, RPC_TIMEOUT_STATUS_MS)
       if (!body || body.ok !== true) {
         const code = body?.error?.code || body?.error?.message || 'route-unavailable'
         return { ok: false, error: code }
@@ -1067,7 +1074,8 @@ export function createClientRuntime(options) {
     const active = assistStore.getSnapshot()
     if (value.paused) offersBySession.delete(query.sessionId)
     if (pauseChanged || (value.paused && active.status !== 'paused') || terminalChanged ||
-      (value.terminal === 'accepted' && active.status === 'offered')) {
+      (value.terminal === 'accepted' && active.status === 'offered') ||
+      (value.terminal === 'dismissed' && active.status === 'offered' && !sameSessionVersion(active.sessionVersion, value))) {
       const currentTurnKey = latestEnv !== null ? turnKeyOf(latestEnv) : ''
       if (!terminalChanged || active.status !== value.terminal || active.turnKey !== currentTurnKey) {
         invalidateSessionWork(query.sessionId, pauseChanged || value.paused, value)
@@ -1166,7 +1174,7 @@ export function createClientRuntime(options) {
       sessionStore.set({ pending: false, available: false, pauseAvailable: false, reason })
       invalidateSessionWork(query.sessionId, true, state)
       // Surface the failure via visible composer notice as well as the accessible status span.
-      noticeStore.set({ kind: 'none', reason, sessionId, at: now() })
+      setNotice({ kind: 'none', reason, sessionId, at: now() })
       // Preserve the failure long enough to read it. The next poll confirms
       // the current state even when the Host committed but its reply was lost.
       scheduleSessionRead()
@@ -1707,12 +1715,12 @@ export function createClientRuntime(options) {
         ? candidateRec.candidateIndex
         : 0
       const curText = cands[curIdx] ?? ''
-      if (curText.startsWith(env.draft) && env.draft.length < curText.length) {
+      if (nmpPrefixMatches(curText, env.draft)) {
         return { index: curIdx, text: curText }
       }
       for (let i = 0; i < cands.length; i += 1) {
         if (i === curIdx) continue
-        if (typeof cands[i] === 'string' && cands[i].startsWith(env.draft) && env.draft.length < cands[i].length) {
+        if (nmpPrefixMatches(cands[i], env.draft)) {
           return { index: i, text: cands[i] }
         }
       }
@@ -1723,6 +1731,7 @@ export function createClientRuntime(options) {
     // plain draft strictly matches a prefix of a candidate; otherwise suspend cleanly.
     if (!semanticEmpty(env) || env.composing) {
       const active = assistStore.getSnapshot()
+      if (active.status !== 'offered' && coordinating() && !coordinated.available && sessionRead !== null) return
       if (!env.composing && !terminalSameTurn && !acceptedTurns.has(tkey) && !dismissedTurns.has(tkey)) {
         const sourceRec = active.status === 'offered' && active.suggestionId !== ''
           ? active
@@ -1734,6 +1743,7 @@ export function createClientRuntime(options) {
             suspendedOffers.set(tkey, { record: offerRecord(sourceRec), at: now() })
             while (suspendedOffers.size > SESSION_CACHE_LIMIT) suspendedOffers.delete(suspendedOffers.keys().next().value)
           }
+          offersBySession.delete(env.sessionId)
           suppressedTurns.delete(tkey)
           if (active.status === 'offered' && active.suggestionId === sourceRec.suggestionId) {
             if (
@@ -1839,6 +1849,9 @@ export function createClientRuntime(options) {
             cachePeekedAnchors.delete(prevKey)
             backgroundRequestedAnchors.delete(prevKey)
             backgroundRequestedAnchors.set(prevKey, now())
+            while (backgroundRequestedAnchors.size > SESSION_CACHE_LIMIT) {
+              backgroundRequestedAnchors.delete(backgroundRequestedAnchors.keys().next().value)
+            }
           }
         }
         clearManualFallback(true)
@@ -1951,11 +1964,29 @@ export function createClientRuntime(options) {
   function predictNow() {
     const env = latestEnv
     const sessionId = env !== null && env !== undefined && typeof env.sessionId === 'string' ? env.sessionId : ''
-    const status = assistStore.getSnapshot().status
+    const currentAssist = assistStore.getSnapshot()
+    const status = currentAssist.status
     const refuse = (reason) => {
       // A running request or a visible suggestion already answers the key press.
-      if (status !== 'requesting' && status !== 'offered') noticeStore.set({ kind: 'none', reason, sessionId, at: now() })
+      if (status !== 'requesting' && status !== 'offered') setNotice({ kind: 'none', reason, sessionId, at: now() })
       return { ok: false, reason }
+    }
+    // During active prefix continuation, Alt+\ cycles locally through candidates matching the typed prefix.
+    if (status === 'offered' && currentAssist.matchedPrefix !== '' && env !== null && env.draft === currentAssist.matchedPrefix) {
+      const prefixCheck = eligibility(env, { allowMatchedPrefix: true })
+      if (!prefixCheck.ok) return { ok: false, reason: prefixCheck.reason }
+      const cands = currentAssist.candidates
+      const matching = []
+      for (let i = 0; i < cands.length; i += 1) {
+        if (nmpPrefixMatches(cands[i], currentAssist.matchedPrefix)) matching.push(i)
+      }
+      if (matching.length > 1) {
+        const pos = matching.indexOf(currentAssist.candidateIndex)
+        const target = matching[(pos + 1) % matching.length]
+        setAssist({ ...currentAssist, text: cands[target], candidateIndex: target })
+        return { ok: true, local: true }
+      }
+      return { ok: false, reason: 'no-matching-candidate' }
     }
     const check = eligibility(env)
     if (!check.ok) {
@@ -2007,7 +2038,7 @@ export function createClientRuntime(options) {
     suspendedOffers.delete(tkey)
     clearTimer()
     completionArm = null
-    noticeStore.set({ kind: 'predicting', reason: '', sessionId, at: now() })
+    setNotice({ kind: 'predicting', reason: '', sessionId, at: now() })
     // If a dismiss RPC just fired on this session, transition to 'waiting' immediately (blocking
     // double-presses and allowing Esc cancellation) and wait for its new turnRevision before dispatching.
     if (terminalWrite !== null && terminalWrite.sessionId === sessionId) {
@@ -2046,6 +2077,17 @@ export function createClientRuntime(options) {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered' || state.candidates.length <= 1) return false
     const total = state.candidates.length
+    if (state.matchedPrefix !== '') {
+      const matching = []
+      for (let i = 0; i < total; i += 1) {
+        if (nmpPrefixMatches(state.candidates[i], state.matchedPrefix)) matching.push(i)
+      }
+      if (matching.length <= 1) return false
+      const pos = matching.indexOf(state.candidateIndex)
+      const prev = matching[(pos - 1 + matching.length) % matching.length]
+      setAssist({ ...state, text: state.candidates[prev], candidateIndex: prev })
+      return true
+    }
     const prev = (state.candidateIndex - 1 + total) % total
     setAssist({ ...state, text: state.candidates[prev], candidateIndex: prev })
     return true
@@ -2083,8 +2125,7 @@ export function createClientRuntime(options) {
       state.matchedPrefix !== '' &&
       env != null &&
       env.draft === state.matchedPrefix &&
-      state.text.startsWith(env.draft) &&
-      env.draft.length < state.text.length
+      nmpPrefixMatches(state.text, env.draft)
     const check = eligibility(env, isMatchedContinuation ? { allowMatchedPrefix: true } : undefined)
     if (!check.ok) return check.reason
     if (state.expiresAt <= now()) return 'offer-expired'
@@ -2127,7 +2168,21 @@ export function createClientRuntime(options) {
   }
 
   function noteSendFeedback(sessionId, reason) {
-    noticeStore.set({ kind: 'send-feedback', reason, sessionId, at: now() })
+    setNotice({ kind: 'send-feedback', reason, sessionId, at: now() })
+  }
+
+  /** Synchronously advance continuation state after a partial insert so rapid Ctrl+→ / Tab never races useEffect. */
+  function notePartialInserted(offer, chunk, nextDraftRev) {
+    const state = assistStore.getSnapshot()
+    if (state.status !== 'offered' || state.suggestionId !== offer?.suggestionId) return null
+    const nextPrefix = `${offer.matchedPrefix ?? ''}${chunk}`
+    if (!nmpPrefixMatches(state.text, nextPrefix)) return null
+    const rev = typeof nextDraftRev === 'number' && Number.isFinite(nextDraftRev) ? nextDraftRev : state.offerDraftRev + 1
+    if (latestEnv !== null && latestEnv.sessionId === state.sessionId) {
+      latestEnv = { ...latestEnv, draft: nextPrefix, draftRev: rev }
+    }
+    setAssist({ matchedPrefix: nextPrefix, offerDraftRev: rev })
+    return assistStore.getSnapshot()
   }
 
   /** Reserve the offer for the focused editor's synchronous native insertion. */
@@ -2137,7 +2192,7 @@ export function createClientRuntime(options) {
       return null
     }
     const state = assistStore.getSnapshot()
-    const matchedPrefix = state.matchedPrefix !== '' && env.draft === state.matchedPrefix && state.text.startsWith(env.draft) && env.draft.length < state.text.length
+    const matchedPrefix = state.matchedPrefix !== '' && env.draft === state.matchedPrefix && nmpPrefixMatches(state.text, env.draft)
       ? state.matchedPrefix
       : ''
     return {
@@ -2168,6 +2223,7 @@ export function createClientRuntime(options) {
       opp.outcome = 'accepted'
     }
     addBounded(acceptedTurns, offer.turnKey)
+    suspendedOffers.delete(offer.turnKey)
     clearTimer()
     setAssist({
       ...INITIAL_ASSIST,
@@ -2210,6 +2266,7 @@ export function createClientRuntime(options) {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered' || !prepareAdoption(env)) return false
     addBounded(dismissedTurns, state.turnKey)
+    suspendedOffers.delete(state.turnKey)
     clearTimer()
     setAssist({ ...INITIAL_ASSIST, status: 'dismissed', suggestionId: state.suggestionId, turnKey: state.turnKey, turnId: state.turnId, sessionId: state.sessionId })
     reportTerminal(OPERATION_DISMISS, {
@@ -2381,6 +2438,7 @@ export function createClientRuntime(options) {
     claimSend,
     noteSendFeedback,
     prepareAdoption,
+    notePartialInserted,
     markAccepted,
     markInsertRejected,
     dismissCurrent,

@@ -421,7 +421,7 @@ export const NMP_LOCALE_FR = {
   "reason.disposed": "le plugin redémarre ; réessayez dans un instant",
   "reason.bad-request": "paramètres de requête invalides",
   "reason.request-too-large": "la requête dépasse la taille maximale",
-  "reason.unknown-operation": "cet hôte ne prend pas en charge cette opération",
+  "reason.unknown-operation": "cet hôte ne prend pas en charge cette opération ; mettez à jour le plugin",
   "reason.status-unavailable": "impossible de lire l’état du plugin",
   "reason.tool-call-in-prediction": "le modèle a tenté d’appeler un outil pendant la prédiction, requête ignorée",
   "reason.route-missing": "la route backend du plugin est introuvable ; redémarrez DSH ou réactivez le plugin",
@@ -448,5 +448,7 @@ export const NMP_LOCALE_FR = {
   "ghost.retry": "Réessayer",
   "ghost.partialHint": "Ctrl+→ accepter un mot",
   "reason.unknown": "erreur inconnue",
-  "settings.mainPrefixCheckRoute": "Route alignée sur la session",
+  "settings.mainPrefixCheckRoute": "Suivre le modèle de session (recommandé)",
+  "settings.keyPartial": "accepter un mot",
+  "settings.keyPrev": "suggestion précédente",
 }

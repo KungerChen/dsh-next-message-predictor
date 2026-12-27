@@ -18,7 +18,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/version-0.9.1-4d6bfe" alt="version 0.9.1">
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.4.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.4.0">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.1%20%3C0.5.0-1f2937" alt="DeepSeek Harness &gt;=0.2.2-rc.1 &lt;0.5.0">
   <img src="https://img.shields.io/badge/langues-9-8250df" alt="langues 9">
   <img src="https://img.shields.io/badge/d%C3%A9pendances%20tierces-0-2ea44f" alt="dépendances tierces 0">
   <a href="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml"><img src="https://github.com/KungerChen/dsh-next-message-predictor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -39,7 +39,7 @@
 
 ## Démarrage rapide
 
-Installez le module sur DeepSeek Harness `>=0.2.2-rc.1 <0.4.0`. Le paquet GitHub est prêt à l’emploi, sans compilation.
+Installez le module sur DeepSeek Harness `>=0.2.2-rc.1 <0.5.0`. Le paquet GitHub est prêt à l’emploi, sans compilation.
 
 ```powershell
 dsh plugin --profile desktop add github:KungerChen/dsh-next-message-predictor

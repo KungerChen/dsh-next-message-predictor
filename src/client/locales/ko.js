@@ -449,4 +449,6 @@ export const NMP_LOCALE_KO = {
   "ghost.partialHint": "Ctrl+→ 부분 채택",
   "reason.unknown": "알 수 없는 오류",
   "settings.mainPrefixCheckRoute": "경로 일치(세션 모델 권장)",
+  "settings.keyPartial": "단어별 입력",
+  "settings.keyPrev": "이전 제안",
 }

@@ -446,7 +446,9 @@ export const NMP_LOCALE_DE = {
   "settings.mainPrefixCheckLog": "Log ausgeschlossen",
   "ghost.cancel": "Abbrechen",
   "ghost.retry": "Wiederholen",
-  "ghost.partialHint": "Ctrl+→ wortweise übernehmen",
+  "ghost.partialHint": "Strg+→ wortweise übernehmen",
   "reason.unknown": "unbekannter Fehler",
-  "settings.mainPrefixCheckRoute": "Route entspricht Sitzung",
+  "settings.mainPrefixCheckRoute": "Sitzungsmodell folgen (empfohlen)",
+  "settings.keyPartial": "wortweise übernehmen",
+  "settings.keyPrev": "vorheriger Vorschlag",
 }

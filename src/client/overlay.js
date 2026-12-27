@@ -20,6 +20,7 @@ import {
   hasOpenMenuOrDialog,
   isComposingEvent,
   lastCompletedTurn,
+  lastCompletedTurnFromTimeline,
   measureEditor,
   pageFocused,
   pageVisible,
@@ -28,7 +29,7 @@ import {
   readComposing,
   readEditorWritable,
 } from './dom.js'
-import { DEFAULT_PREDICT_SHORTCUT, eventMatchesShortcut, formatShortcut, parseShortcut } from '../shared/config.js'
+import { DEFAULT_PREDICT_SHORTCUT, eventMatchesShortcut, formatPartialShortcut, formatShortcut, nmpPrefixMatches, parseShortcut } from '../shared/config.js'
 import { nmpLookupCode } from './labels.js'
 import { SEND_CLAIM_TIMEOUT_MS } from '../shared/protocol.js'
 import { nmpPrepareComposerUndo } from './editor-history.js'
@@ -64,11 +65,11 @@ const NMP_WORD_SEGMENTER =
     ? new Intl.Segmenter('zh', { granularity: 'word' })
     : null
 
-/** Extract the next meaningful word or clause chunk for Ctrl/Alt+ArrowRight partial adoption without splitting identifiers. */
+/** Extract the next meaningful word or clause chunk for Ctrl/Alt+ArrowRight partial adoption without splitting identifiers or URLs. */
 export function nmpNextPartialChunk(text) {
   if (typeof text !== 'string' || text === '') return ''
-  // Short clause boundary first (Chinese/English punctuation <= 10 graphemes)
-  const punctMatch = /^[^，,。；;：:！？!?\n]{1,16}[，,。；;：:！？!?]?\s*/u.exec(text)
+  // Short clause boundary first (Chinese/English punctuation <= 10 graphemes; bare ASCII `:` only when followed by whitespace/EOL so https:// & line:42 stay intact).
+  const punctMatch = /^(?:[^，,。；;：:！？!?\n]|:(?!\s|$)){1,16}(?:[，,。；;：！？!?]|:(?=\s|$))?\s*/u.exec(text)
   if (/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/u.test(text)) {
     if (punctMatch && Array.from(punctMatch[0]).length <= 10 && Array.from(punctMatch[0]).length < Array.from(text).length) {
       return punctMatch[0]
@@ -99,9 +100,15 @@ export function nmpNextPartialChunk(text) {
     }
     return chars.slice(0, Math.min(6, Math.ceil(chars.length / 2))).join('')
   }
-  // Latin / code: take next word + trailing space
-  const wordMatch = /^\S+\s*/u.exec(text)
+  // Latin / code: include any leading space (e.g. " the unit tests") + next word + trailing space.
+  const wordMatch = /^\s*\S+\s*/u.exec(text)
   return wordMatch ? wordMatch[0] : text
+}
+
+/** Normalize Lexical's NBSP (`\u00A0`) trailing space to ASCII space without stripping newlines. */
+export function nmpReadPlainInputText(input) {
+  if (!input || typeof input.textContent !== 'string') return ''
+  return input.textContent.replace(/\u00A0/gu, ' ')
 }
 
 function nmpLastTextNode(node) {
@@ -115,12 +122,28 @@ function nmpLastTextNode(node) {
 }
 
 /** Fail-closed caret pixel measurement inside the composer for type-ahead prefix continuation. */
-export function nmpMeasureCaretPosition(anchor, input) {
+export function nmpMeasureCaretPosition(anchor, input, expectedDraft, lineHeightPx = 20) {
   if (!anchor || !input || !input.isConnected || typeof window === 'undefined' || typeof window.getSelection !== 'function') return null
   const selection = window.getSelection()
   if (!selection || selection.rangeCount === 0) return null
   const range = selection.getRangeAt(0)
   if (!range.collapsed || (range.startContainer !== input && !input.contains(range.startContainer))) return null
+  // Strict end-of-draft verification: if user moved caret left into the middle of the draft,
+  // fail closed so continuation ghost NEVER paints over existing user text!
+  if (typeof expectedDraft === 'string' && typeof document !== 'undefined' && typeof document.createRange === 'function') {
+    try {
+      const afterRange = document.createRange()
+      afterRange.setStart(range.endContainer, range.endOffset)
+      afterRange.setEnd(input, input.childNodes.length)
+      if (afterRange.toString().replace(/\u00A0/gu, ' ') !== '') return null
+      const beforeRange = document.createRange()
+      beforeRange.setStart(input, 0)
+      beforeRange.setEnd(range.startContainer, range.startOffset)
+      if (beforeRange.toString().replace(/\u00A0/gu, ' ') !== expectedDraft) return null
+    } catch {
+      return null
+    }
+  }
   const rects = typeof range.getClientRects === 'function' ? range.getClientRects() : null
   let rect = rects && rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect()
   if (!rect || rect.height <= 0) {
@@ -152,17 +175,24 @@ export function nmpMeasureCaretPosition(anchor, input) {
     }
   }
   if (!rect || rect.height <= 0) return null
-  const inputRect = input.getBoundingClientRect()
-  const host = anchor.offsetParent ?? anchor.parentElement
-  if (!host) return null
-  const hostRect = host.getBoundingClientRect()
-  if (rect.top < inputRect.top - 4 || rect.bottom > inputRect.bottom + 4) return null
   const cs = window.getComputedStyle(input)
+  if (cs.direction === 'rtl') return null
+  const inputRect = input.getBoundingClientRect()
+  const anchorRect = anchor.getBoundingClientRect()
   const padLeft = Number.parseFloat(cs.paddingLeft) || 0
-  const contentLeft = inputRect.left + padLeft
+  const padRight = Number.parseFloat(cs.paddingRight) || 0
+  const padBottom = Number.parseFloat(cs.paddingBottom) || 0
+  const borderLeft = Number.parseFloat(cs.borderLeftWidth) || 0
+  const contentLeft = inputRect.left + borderLeft + padLeft
+  if (rect.top < inputRect.top - 4 || rect.bottom > inputRect.bottom + 4) return null
+  if (rect.left < contentLeft - 2 || rect.left > inputRect.right - padRight + 2) return null
+  const lh = Number.isFinite(lineHeightPx) && lineHeightPx > 0 ? lineHeightPx : rect.height
+  const lineTop = rect.top - Math.max(0, (lh - rect.height) / 2)
+  const maxHeightPx = Math.min(lh * 2 + 4, Math.max(0, inputRect.bottom - padBottom - lineTop))
+  if (maxHeightPx < lh * 0.8) return null
   const indentPx = Math.max(0, rect.left - contentLeft)
-  const topPx = rect.top - hostRect.top
-  return { topPx, indentPx }
+  const topPx = lineTop - anchorRect.top
+  return { topPx, indentPx, maxHeightPx }
 }
 
 function nmpReadAdoption(runtime, painted, card, input) {
@@ -173,7 +203,7 @@ function nmpReadAdoption(runtime, painted, card, input) {
   const expectedDraft = typeof painted.matchedPrefix === 'string' ? painted.matchedPrefix : ''
   const offer = runtime.prepareAdoption({
     ...env,
-    canEdit: env.canEdit === true && readEditorWritable(input) && input.textContent === expectedDraft &&
+    canEdit: env.canEdit === true && readEditorWritable(input) && nmpReadPlainInputText(input) === expectedDraft &&
       (input.getAttribute('data-phase') ?? 'plain') === 'plain',
     composing: runtime.signalsStore.getSnapshot().composing === true || readComposing(input),
     menuOpen: env.pendingInteraction === true || hasOpenMenuOrDialog(card),
@@ -254,7 +284,11 @@ export function nmpAdoptPartialSuggestion({ runtime, painted, card, actions }) {
     runtime.markInsertRejected(offer)
     return false
   }
-  // Do NOT markAccepted yet: sync() observes the new prefix draft and keeps the remaining suffix ready for another Ctrl+ArrowRight or Tab!
+  // Synchronously advance continuation state so rapid Ctrl+→ -> Tab never races post-paint useEffect.
+  const postSpan = actions.captureInsertion()
+  if (typeof runtime.notePartialInserted === 'function') {
+    runtime.notePartialInserted(offer, chunk, postSpan?.draftRev)
+  }
   return true
 }
 
@@ -350,9 +384,15 @@ export function createOverlayComponent(react, runtime, t) {
     const awaitingFirstTurn =
       typeof useSession === 'function' ? useSession((state) => state.awaitingFirstTurn === true) : false
     const subagent = typeof useSession === 'function' ? useSession((state) => state.subagent ?? null) : null
-    const nodes = typeof useChat === 'function' ? useChat((state) => state.legacy?.nodes ?? EMPTY_NODES) : EMPTY_NODES
-    const turnEnds = typeof useChat === 'function' ? useChat((state) => state.legacy?.turnEnds) : undefined
-    const candidate = useMemo(() => lastCompletedTurn(nodes, turnEnds), [nodes, turnEnds])
+    const nodes = typeof useChat === 'function' ? useChat((state) => state?.legacy?.nodes ?? EMPTY_NODES) : EMPTY_NODES
+    const turnEnds = typeof useChat === 'function' ? useChat((state) => state?.legacy?.turnEnds) : undefined
+    const timeline = typeof useChat === 'function' ? useChat((state) => state?.timeline) : undefined
+    const chatOrder = typeof useChat === 'function' ? useChat((state) => state?.order) : undefined
+    const chatNodeStore = typeof useChat === 'function' ? useChat((state) => state?.nodes) : undefined
+    const candidate = useMemo(
+      () => (Array.isArray(nodes) && nodes.length > 0 ? lastCompletedTurn(nodes, turnEnds) : lastCompletedTurnFromTimeline(timeline, chatOrder, chatNodeStore)),
+      [nodes, turnEnds, timeline, chatOrder, chatNodeStore],
+    )
     const pendingInteraction =
       typeof useSessionStatus === 'function' && typeof sessionId === 'string'
         ? useSessionStatus((map) => (map === undefined || map === null ? undefined : map.get(sessionId)?.pendingInteraction))
@@ -378,7 +418,9 @@ export function createOverlayComponent(react, runtime, t) {
       let compositionEndTimer
       let menuOpen = hasOpenMenuOrDialog(card)
       const syncComposing = () => runtime.noteComposing(readComposing(findInput(card)))
-      const onMutation = () => {
+      const onMutation = (records) => {
+        // Ignore our own overlay anchor DOM updates so rendering ghost/buttons never triggers a self-loop render 80ms later.
+        if (Array.isArray(records) && anchorRef.current !== null && records.every((r) => anchorRef.current.contains(r.target))) return
         if (scheduled !== undefined) return
         scheduled = setTimeout(() => {
           scheduled = undefined
@@ -480,12 +522,15 @@ export function createOverlayComponent(react, runtime, t) {
         awaitingFirstTurn,
         subagent,
       }
+      const nodeCount = Array.isArray(nodes) && nodes.length > 0
+        ? nodes.length
+        : Array.isArray(chatOrder) ? chatOrder.length : 0
       const nextEnv = {
         sessionId: typeof sessionId === 'string' ? sessionId : '',
         turnId: candidate === null ? '' : `t${candidate.turn}a${candidate.assistantSeq}`,
         completedEventSeq: candidate === null ? 0 : candidate.completedEventSeq,
         branchEpoch: 'v1',
-        contextRevision: `${Array.isArray(nodes) ? nodes.length : 0}:${candidate === null ? 0 : candidate.assistantSeq}`,
+        contextRevision: `${nodeCount}:${candidate === null ? 0 : candidate.assistantSeq}`,
         running,
         hasFinalText: candidate !== null,
         sessionBlank,
@@ -516,8 +561,7 @@ export function createOverlayComponent(react, runtime, t) {
     const isPrefixMatched =
       assist.matchedPrefix !== '' &&
       draft === assist.matchedPrefix &&
-      assist.text.startsWith(draft) &&
-      draft.length < assist.text.length
+      nmpPrefixMatches(assist.text, draft)
 
     const visible =
       assist.status === 'offered' &&
@@ -544,12 +588,13 @@ export function createOverlayComponent(react, runtime, t) {
     }
     // A "no suggestion" notice leaves by itself (longer on retryable errors so user can click Retry); typing or a new turn clears it sooner.
     const isRetryableNoticeReason = notice.kind === 'none' && ['timeout', 'transport', 'busy', 'stream-failed'].includes(notice.reason)
+    const [partialModHeld, setPartialModHeld] = useState(false)
     useEffect(() => {
       if (notice.kind !== 'none' && notice.kind !== 'send-feedback') return undefined
       const delayMs = isRetryableNoticeReason ? 6000 : 3500
       const timer = setTimeout(() => runtime.clearNotice(), delayMs)
       return () => clearTimeout(timer)
-    }, [notice.kind, notice.at, isRetryableNoticeReason])
+    }, [notice.kind, notice.at, notice.seq, isRetryableNoticeReason])
     useEffect(() => {
       // A send note stays readable after its own draft fill (typing would otherwise
       // clear it the moment it appears); it still clears on a session switch or
@@ -633,27 +678,52 @@ export function createOverlayComponent(react, runtime, t) {
         window.removeEventListener('scroll', onScroll, true)
         setGeometry(null)
       }
-    }, [sessionId, needGeometry])
+    }, [sessionId, needGeometry, env?.inputMissing])
 
-    const isContinuation = visible && assist.matchedPrefix !== '' && draft === assist.matchedPrefix && assist.text.startsWith(draft) && draft.length < assist.text.length
+    const isContinuation = visible && assist.matchedPrefix !== '' && draft === assist.matchedPrefix && nmpPrefixMatches(assist.text, draft)
     // Measure exact caret pixel position for type-ahead prefix continuation (fail-closed: null hides continuation).
     useLayoutEffect(() => {
       if (!isContinuation || !env?.focused || geometry === null) {
         setCaretPos(null)
         return undefined
       }
+      const card = findCard(anchorRef.current)
+      const input = findInput(card)
+      let rafId = 0
       const updateCaret = () => {
-        const card = findCard(anchorRef.current)
-        const input = findInput(card)
-        const next = nmpMeasureCaretPosition(anchorRef.current, input)
-        setCaretPos((prev) => (prev && next && Math.abs(prev.topPx - next.topPx) < 0.5 && Math.abs(prev.indentPx - next.indentPx) < 0.5 ? prev : next))
+        const curCard = findCard(anchorRef.current)
+        const curInput = findInput(curCard)
+        const next = nmpMeasureCaretPosition(anchorRef.current, curInput, draft, geometry.lineHeightPx)
+        setCaretPos((prev) => (
+          prev && next &&
+          Math.abs(prev.topPx - next.topPx) < 0.5 &&
+          Math.abs(prev.indentPx - next.indentPx) < 0.5 &&
+          Math.abs((prev.maxHeightPx ?? 0) - (next.maxHeightPx ?? 0)) < 0.5
+            ? prev
+            : next
+        ))
+      }
+      const scheduleCaret = () => {
+        if (rafId !== 0) return
+        if (typeof requestAnimationFrame === 'function') {
+          rafId = requestAnimationFrame(() => {
+            rafId = 0
+            updateCaret()
+          })
+        } else {
+          updateCaret()
+        }
       }
       updateCaret()
-      const rafId = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(updateCaret) : 0
+      scheduleCaret()
       document.addEventListener('selectionchange', updateCaret)
+      input?.addEventListener('scroll', scheduleCaret, { passive: true })
+      window.addEventListener('resize', scheduleCaret)
       return () => {
         if (rafId !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
         document.removeEventListener('selectionchange', updateCaret)
+        input?.removeEventListener('scroll', scheduleCaret)
+        window.removeEventListener('resize', scheduleCaret)
       }
     }, [isContinuation, env?.focused, geometry, draft, draftRev])
 
@@ -733,7 +803,7 @@ export function createOverlayComponent(react, runtime, t) {
         placeholder.style.visibility = previousVisibility
         placeholder.removeAttribute('data-nmp-placeholder')
       }
-    }, [showGhost, showNotice, sessionId])
+    }, [showGhost, isContinuation, showNotice, sessionId])
 
     const adopt = (event, painted = visibleRef.current, draftOnly = false) => {
       if (painted === null || visibleRef.current !== painted) return
@@ -832,7 +902,28 @@ export function createOverlayComponent(react, runtime, t) {
     // Tab adopts, Esc dismisses (or cancels in-flight prediction) — captured before
     // the composer keymap and only for this exact card/editor/offer.
     useEffect(() => {
+      let cachedShortcutRaw = ''
+      let cachedShortcutParsed = parseShortcut(DEFAULT_PREDICT_SHORTCUT)
+      let cachedReverseParsed = cachedShortcutParsed && !cachedShortcutParsed.shift ? { ...cachedShortcutParsed, shift: true } : null
+      const readParsedShortcut = () => {
+        const raw = runtime.configStore.getSnapshot().config.predictShortcut
+        if (raw !== cachedShortcutRaw) {
+          cachedShortcutRaw = raw
+          cachedShortcutParsed = parseShortcut(raw) ?? parseShortcut(DEFAULT_PREDICT_SHORTCUT)
+          cachedReverseParsed = cachedShortcutParsed !== null && !cachedShortcutParsed.shift
+            ? { ...cachedShortcutParsed, shift: true }
+            : null
+        }
+        return { parsedShortcut: cachedShortcutParsed, reverseShortcut: cachedReverseParsed }
+      }
+      const onKeyUp = (event) => {
+        if (event.key === 'Control' || event.key === 'Alt') setPartialModHeld(false)
+      }
+      const onWindowBlur = () => setPartialModHeld(false)
       const onKeyDown = (event) => {
+        if ((event.key === 'Control' || event.key === 'Alt') && visibleRef.current && !event.shiftKey && !event.metaKey) {
+          setPartialModHeld(true)
+        }
         if (event.defaultPrevented === true) return
         if (event.repeat === true) {
           if (event.key === 'Tab' && sendingRef.current !== null && !isComposingEvent(event)) {
@@ -843,10 +934,9 @@ export function createOverlayComponent(react, runtime, t) {
         }
         // The predict shortcut (Alt+\ unless changed in settings) asks for one
         // prediction now; Shift+shortcut steps backward in the current candidate ring.
-        const parsedShortcut = parseShortcut(runtime.configStore.getSnapshot().config.predictShortcut) ?? parseShortcut(DEFAULT_PREDICT_SHORTCUT)
+        const { parsedShortcut, reverseShortcut } = readParsedShortcut()
         const manualChord = eventMatchesShortcut(event, parsedShortcut)
-        const reverseChord = !manualChord && parsedShortcut !== null && !parsedShortcut.shift &&
-          eventMatchesShortcut(event, { ...parsedShortcut, shift: true })
+        const reverseChord = !manualChord && reverseShortcut !== null && eventMatchesShortcut(event, reverseShortcut)
         const partialChord = event.key === 'ArrowRight' && !event.shiftKey && !event.metaKey &&
           ((event.ctrlKey && !event.altKey) || (event.altKey && !event.ctrlKey))
         if (!manualChord && !reverseChord && !partialChord && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return
@@ -893,15 +983,16 @@ export function createOverlayComponent(react, runtime, t) {
         }
         // O06: 空草稿或匹配前缀续写时右方向键填入；Ctrl+ArrowRight（macOS Alt+ArrowRight）支持按词/按子句多步部分采纳！
         const expectedDraftNow = typeof visibleRef.current.matchedPrefix === 'string' ? visibleRef.current.matchedPrefix : ''
-        if (event.key === 'ArrowRight' && input.textContent === expectedDraftNow) {
+        if (event.key === 'ArrowRight' && nmpReadPlainInputText(input) === expectedDraftNow) {
           const selection = window.getSelection()
           if (selection !== null && selection.rangeCount > 0) {
             const range = selection.getRangeAt(0)
-            if (range.collapsed && input.contains(range.startContainer)) {
+            if (range.collapsed && (range.startContainer === input || input.contains(range.startContainer))) {
               const isPartialModifier = (event.ctrlKey && !event.metaKey && !event.altKey) || (event.altKey && !event.ctrlKey && !event.metaKey)
               if (isPartialModifier) {
                 sendingRef.current?.abort()
                 if (nmpAdoptPartialSuggestion({ runtime, painted: visibleRef.current, card: ownCard, actions: inputActionsRef.current })) {
+                  visibleRef.current = runtime.assistStore.getSnapshot()
                   event.preventDefault()
                   event.stopPropagation()
                 }
@@ -916,14 +1007,23 @@ export function createOverlayComponent(react, runtime, t) {
         }
         if (event.key === 'Escape') {
           const currentEnv = runtime.getLatestEnv()
-          if (!readComposing(input) && !hasOpenMenuOrDialog(ownCard) && runtime.dismissCurrent(currentEnv)) {
+          const liveEscEnv = currentEnv !== null
+            ? { ...currentEnv, focused: editorHasFocus(input), windowFocused: pageFocused(), windowVisible: pageVisible() }
+            : null
+          if (!readComposing(input) && !hasOpenMenuOrDialog(ownCard) && runtime.dismissCurrent(liveEscEnv)) {
             event.preventDefault()
             event.stopPropagation()
           }
         }
       }
       document.addEventListener('keydown', onKeyDown, true)
-      return () => document.removeEventListener('keydown', onKeyDown, true)
+      document.addEventListener('keyup', onKeyUp, true)
+      window.addEventListener('blur', onWindowBlur)
+      return () => {
+        document.removeEventListener('keydown', onKeyDown, true)
+        document.removeEventListener('keyup', onKeyUp, true)
+        window.removeEventListener('blur', onWindowBlur)
+      }
     }, [])
 
     const sendOnTab = configState.config.sendOnTab === true
@@ -957,6 +1057,15 @@ export function createOverlayComponent(react, runtime, t) {
       ? `${Math.max(t('ghost.adopt').length, t('ghost.send').length) + 2}ch`
       : undefined
     const continuationSuffix = isContinuation ? assist.text.slice(draft.length) : ''
+    const continuationMatchList = isContinuation
+      ? assist.candidates.reduce((acc, text, idx) => {
+          if (nmpPrefixMatches(text, draft)) acc.push(idx)
+          return acc
+        }, [])
+      : []
+    const continuationNextChunk = isContinuation && partialModHeld ? nmpNextPartialChunk(continuationSuffix) : ''
+    const fullNextChunk = !isContinuation && partialModHeld && env?.focused ? nmpNextPartialChunk(assist.text) : ''
+    const partialShortcutLabel = formatPartialShortcut()
     const ghost = visible && geometry !== null && isContinuation
       ? (caretPos !== null
           ? h(
@@ -972,7 +1081,7 @@ export function createOverlayComponent(react, runtime, t) {
                   left: `${geometry.left}px`,
                   width: `${geometry.width}px`,
                   textIndent: `${caretPos.indentPx}px`,
-                  maxHeight: `${(geometry.lineHeightPx || 20) * 2 + 4}px`,
+                  maxHeight: `${caretPos.maxHeightPx ?? ((geometry.lineHeightPx || 20) * 2 + 4)}px`,
                   fontFamily: geometry.fontFamily,
                   fontSize: geometry.fontSize,
                   fontWeight: geometry.fontWeight,
@@ -987,22 +1096,45 @@ export function createOverlayComponent(react, runtime, t) {
                   zIndex: 2,
                 },
               },
-              h('span', { ref: textRef }, continuationSuffix),
-              h('span', {
-                style: {
-                  display: 'inline-block',
-                  marginLeft: '6px',
-                  padding: '0 4px',
-                  borderRadius: '4px',
-                  border: '1px solid var(--dsw-alias-border-l2)',
-                  background: 'var(--dsw-alias-bg-layer-1)',
-                  color: 'var(--dsw-alias-label-tertiary)',
-                  fontSize: '10px',
-                  lineHeight: '15px',
-                  verticalAlign: 'middle',
-                  textIndent: 0,
+              continuationNextChunk !== '' && continuationNextChunk.length < continuationSuffix.length
+                ? h(
+                    'span',
+                    { ref: textRef },
+                    h('span', { style: { color: 'var(--dsw-alias-label-secondary)', textDecoration: 'underline', textDecorationStyle: 'dotted' } }, continuationNextChunk),
+                    continuationSuffix.slice(continuationNextChunk.length),
+                  )
+                : h('span', { ref: textRef }, continuationSuffix),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  'data-nmp-adopt': '',
+                  tabIndex: -1,
+                  title: `${t('ghost.adoptHint')} · ${partialShortcutLabel} ${t('settings.keyPartial')}`,
+                  'aria-label': t('ghost.adoptHint'),
+                  onMouseDown: (event) => event.preventDefault(),
+                  onClick: () => adopt(undefined, assist, true),
+                  style: {
+                    display: 'inline-block',
+                    marginLeft: '6px',
+                    padding: '0 4px',
+                    borderRadius: '4px',
+                    border: '1px solid var(--dsw-alias-border-l2)',
+                    background: 'var(--dsw-alias-bg-layer-1)',
+                    color: 'var(--dsw-alias-label-tertiary)',
+                    font: 'inherit',
+                    fontSize: '10px',
+                    lineHeight: '15px',
+                    verticalAlign: 'middle',
+                    textIndent: 0,
+                    pointerEvents: 'auto',
+                    cursor: 'pointer',
+                  },
                 },
-              }, 'Tab'),
+                continuationMatchList.length > 1
+                  ? `Tab ${continuationMatchList.indexOf(assist.candidateIndex) + 1}/${continuationMatchList.length}`
+                  : 'Tab',
+              ),
             )
           : null)
       : visible && geometry !== null
@@ -1057,13 +1189,18 @@ export function createOverlayComponent(react, runtime, t) {
               pointerEvents: !fullPreview ? 'auto' : 'none',
               cursor: !fullPreview ? 'text' : undefined,
             },
-          }, assist.text),
+          }, fullNextChunk !== '' && fullNextChunk.length < assist.text.length
+            ? [
+                h('span', { key: 'nc', style: { color: 'var(--dsw-alias-label-secondary)', textDecoration: 'underline', textDecorationStyle: 'dotted' } }, fullNextChunk),
+                assist.text.slice(fullNextChunk.length),
+              ]
+            : assist.text),
           env.focused ? h(
             'button',
             {
               type: 'button',
               'data-nmp-adopt': '',
-              title: `${t(willSend ? 'ghost.sendHint' : sendOnTab ? 'ghost.sendUnavailable' : 'ghost.adoptHint')} · ${t('ghost.partialHint')}`,
+              title: `${t(willSend ? 'ghost.sendHint' : sendOnTab ? 'ghost.sendUnavailable' : 'ghost.adoptHint')} · ${partialShortcutLabel} ${t('settings.keyPartial')}`,
               'aria-label': t(willSend ? 'ghost.sendHint' : sendOnTab ? 'ghost.sendUnavailable' : 'ghost.adoptHint'),
               tabIndex: -1,
               onMouseDown: (event) => event.preventDefault(),
@@ -1103,8 +1240,8 @@ export function createOverlayComponent(react, runtime, t) {
                 {
                   type: 'button',
                   'data-nmp-prev': '',
-                  title: canReverseShortcut ? tk('ghost.prevHint') : t('ghost.another'),
-                  'aria-label': canReverseShortcut ? tk('ghost.prevHint') : t('ghost.another'),
+                  title: canReverseShortcut ? tk('ghost.prevHint') : t('settings.keyPrev'),
+                  'aria-label': canReverseShortcut ? tk('ghost.prevHint') : t('settings.keyPrev'),
                   tabIndex: -1,
                   onMouseDown: (event) => event.preventDefault(),
                   onClick: () => runtime.stepPreviousCandidate(),
@@ -1188,8 +1325,8 @@ export function createOverlayComponent(react, runtime, t) {
               position: 'absolute',
               top: `${geometry.top}px`,
               left: `${geometry.left}px`,
-              // Leave room for the predict button at the right edge.
-              width: `${Math.max(40, geometry.width - (wantButton ? 64 : 0))}px`,
+              // Leave full composer width for status notice & Cancel/Retry chip.
+              width: `${Math.max(40, geometry.width)}px`,
               display: 'flex',
               alignItems: 'center',
               gap: '8px',

@@ -125,7 +125,11 @@ function createClient(react) {
         } catch {
           observer = undefined
         }
-        const timer = setInterval(check, 2000)
+        const timer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return
+          if (runtime.configStore.getSnapshot().config.language !== LANGUAGE_AUTO) return
+          check()
+        }, 2000)
         return () => {
           unsubscribe()
           clearInterval(timer)
@@ -145,7 +149,11 @@ function createClient(react) {
           else runtime.clearConflict()
         }
         detect()
-        const timer = setInterval(detect, 2000)
+        const timer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return
+          if (runtime.configStore.getSnapshot().config.enabled !== true) return
+          detect()
+        }, 2000)
         return () => clearInterval(timer)
       }, 'next-message-predictor: conflict detection')
 

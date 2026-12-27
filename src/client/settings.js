@@ -20,6 +20,7 @@ import {
   PINNED_PHRASES_MAX,
   PINNED_PHRASE_MAX_GRAPHEMES,
   SETTING_LIMITS,
+  formatPartialShortcut,
   formatShortcut,
   isAltGraphEvent,
   parseShortcut,
@@ -356,9 +357,14 @@ export function createSettingsComponent(react, runtime, t) {
     const mountedRef = useRef(true)
     const resultsSeqRef = useRef(0)
     const routeTestSeqRef = useRef(0)
+    const routeTestAbortRef = useRef(null)
     useEffect(() => {
       mountedRef.current = true
-      return () => { mountedRef.current = false }
+      return () => {
+        mountedRef.current = false
+        routeTestAbortRef.current?.abort()
+        routeTestAbortRef.current = null
+      }
     }, [])
     const shell = useStoreSettings(react, runtime.shellStore)
     const config = configState.config
@@ -416,9 +422,9 @@ export function createSettingsComponent(react, runtime, t) {
             expiresAt: Date.now() + ttl,
           }
         : { ok: false, text: `${t('settings.saveFailed')}${t('settings.colon')}${nmpSaveError(t, result.error)}`, undo: null }
-      // Persist successful save banner (including Undo) BEFORE mountedRef check so
-      // a Host-triggered immediate reload/remount still displays it.
-      nmpWriteSavedMessage(nextMsg)
+      // Persist ONLY successful save banners (including Undo) BEFORE mountedRef check;
+      // a failed save must never wipe an existing valid Undo patch from sessionStorage.
+      if (nextMsg.ok === true) nmpWriteSavedMessage(nextMsg)
       if (!mountedRef.current) return result
       setBusy(false)
       setMessageState(nextMsg)
@@ -567,6 +573,8 @@ export function createSettingsComponent(react, runtime, t) {
 
     const cancelRouteTest = () => {
       routeTestSeqRef.current += 1
+      routeTestAbortRef.current?.abort()
+      routeTestAbortRef.current = null
       setTestingRoute(false)
       setRouteTestResult(null)
     }
@@ -582,17 +590,22 @@ export function createSettingsComponent(react, runtime, t) {
     const runRouteTest = () => {
       if (busy || testingRoute || routeIncomplete || typeof runtime.testRoute !== 'function') return
       const seq = ++routeTestSeqRef.current
+      routeTestAbortRef.current?.abort()
+      const aborter = typeof AbortController === 'function' ? new AbortController() : null
+      routeTestAbortRef.current = aborter
       setTestingRoute(true)
       setRouteTestResult(null)
       void Promise.resolve()
-        .then(() => runtime.testRoute(pendingRoute))
+        .then(() => runtime.testRoute(pendingRoute, aborter?.signal))
         .then((res) => {
           if (!mountedRef.current || seq !== routeTestSeqRef.current) return
+          if (routeTestAbortRef.current === aborter) routeTestAbortRef.current = null
           setTestingRoute(false)
           setRouteTestResult(res)
         })
         .catch(() => {
           if (!mountedRef.current || seq !== routeTestSeqRef.current) return
+          if (routeTestAbortRef.current === aborter) routeTestAbortRef.current = null
           setTestingRoute(false)
           setRouteTestResult({ ok: false, error: 'route-unavailable' })
         })
@@ -750,7 +763,11 @@ export function createSettingsComponent(react, runtime, t) {
               setDrafts((previous) => ({ ...previous, [field]: event.target.value }))
               if (fieldErrors[field]) setFieldErrors((previous) => ({ ...previous, [field]: '' }))
             },
-            onBlur: () => saveNumber(field),
+            onBlur: (event) => {
+              // Do not hijack clicks on Restore Defaults, Preset cards, or Undo with an auto-save RPC!
+              if (event?.relatedTarget?.closest?.('[data-nmp-setting="restoreAdvanced"], [data-nmp-preset], [data-nmp-setting="undo"]')) return
+              saveNumber(field)
+            },
             onKeyDown: onEnter(() => saveNumber(field)),
           }),
           h('span', { style: { ...NMP_HINT_STYLE, width: '34px' } }, t(`unit.${field}`)),
@@ -1075,11 +1092,11 @@ export function createSettingsComponent(react, runtime, t) {
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
             sendOnTab ? null : kbd('Tab', 'k1'), kbd('→', 'k2'), t('settings.keyAdopt')),
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
-            kbd('Ctrl+→', 'k2p'), t('ghost.partialHint').replace(/^Ctrl\+→\s*/u, '')),
+            kbd(formatPartialShortcut(), 'k2p'), t('settings.keyPartial')),
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd('Esc', 'k3'), t('settings.keyHide')),
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(keyLabel, 'k4'), t('settings.keyPredict')),
           parseShortcut(config.predictShortcut)?.shift !== true
-            ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(`Shift+${keyLabel}`, 'k5'), tk('ghost.prevHint').replace(/^Shift\+[^\s]+\s*[-—]?\s*/u, ''))
+            ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(`Shift+${keyLabel}`, 'k5'), t('settings.keyPrev'))
             : null,
         ),
       ),
@@ -1306,7 +1323,7 @@ export function createSettingsComponent(react, runtime, t) {
               ),
             ),
           ),
-      pinnedDirty
+      (pinnedDirty || pinnedText.trim() !== '')
         ? h(
             'div',
             { style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap' } },

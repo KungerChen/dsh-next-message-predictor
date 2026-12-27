@@ -276,6 +276,46 @@ export function formatShortcut(value) {
   return parts.join('+')
 }
 
+/** 给人看的按词/按子句采纳快捷键：macOS 显示 `Option+→`（避免与 Mission Control 的 Ctrl+→ 冲突），其余平台显示 `Ctrl+→`。 */
+export function formatPartialShortcut() {
+  const isMac = (typeof globalThis.navigator?.platform === 'string' && /Mac/i.test(globalThis.navigator.platform)) ||
+    (typeof globalThis.process?.platform === 'string' && globalThis.process.platform === 'darwin')
+  return isMac ? 'Option+→' : 'Ctrl+→'
+}
+
+const NMP_EQUIV_PUNCT = new Map([
+  [',', '，'], ['，', ','],
+  ['.', '。'], ['。', '.'],
+  [':', '：'], ['：', ':'],
+  [';', '；'], ['；', ';'],
+  ['?', '？'], ['？', '?'],
+  ['!', '！'], ['！', '!'],
+])
+
+/**
+ * 1:1 code-unit-preserving prefix matcher for type-ahead continuation:
+ * tolerates ASCII letter case and 1:1 CJK/ASCII punctuation pairs (`,`↔`，` etc.)
+ * while guaranteeing `candidate.slice(draft.length)` always aligns at the exact offset.
+ */
+export function nmpPrefixMatches(candidate, draft) {
+  if (typeof candidate !== 'string' || typeof draft !== 'string') return false
+  const len = draft.length
+  if (len === 0 || len >= candidate.length) return false
+  if (candidate.startsWith(draft)) return true
+  for (let i = 0; i < len; i += 1) {
+    const a = candidate.charCodeAt(i)
+    const b = draft.charCodeAt(i)
+    if (a === b) continue
+    // ASCII case-insensitive fold (strictly 1:1 code unit)
+    const la = a >= 65 && a <= 90 ? a + 32 : a
+    const lb = b >= 65 && b <= 90 ? b + 32 : b
+    if (la === lb && la >= 97 && la <= 122) continue
+    if (NMP_EQUIV_PUNCT.get(candidate[i]) === draft[i]) continue
+    return false
+  }
+  return true
+}
+
 /**
  * AltGr on many keyboard layouts (German, French, Polish …) types characters
  * such as @, \ or €. Windows reports it as Ctrl+Alt, so without this check a

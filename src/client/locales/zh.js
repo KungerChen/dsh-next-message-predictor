@@ -449,4 +449,6 @@ export const NMP_LOCALE_ZH = {
   "ghost.partialHint": "Ctrl+→ 部分采纳",
   "reason.unknown": "未知原因",
   "settings.mainPrefixCheckRoute": "路由一致（推荐跟随会话）",
+  "settings.keyPartial": "按词或子句填入",
+  "settings.keyPrev": "上一条建议",
 }
