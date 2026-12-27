@@ -283,6 +283,22 @@ export function formatPartialShortcut() {
   return isMac ? 'Option+→' : 'Ctrl+→'
 }
 
+/** 给人看的候选清单弹层快捷键：macOS 显示 `Option+↓`，其余平台显示 `Alt+↓`。 */
+export function formatDeckShortcut() {
+  const isMac = (typeof globalThis.navigator?.platform === 'string' && /Mac/i.test(globalThis.navigator.platform)) ||
+    (typeof globalThis.process?.platform === 'string' && globalThis.process.platform === 'darwin')
+  return isMac ? 'Option+↓' : 'Alt+↓'
+}
+
+/** 给人看的候选编号直选快捷键：macOS `Ctrl+1–5`，Linux `Alt+Shift+1–5`，Windows `Alt+1–5`。 */
+export function formatDirectDigitShortcut() {
+  const plat = typeof globalThis.navigator?.platform === 'string' ? globalThis.navigator.platform : ''
+  const proc = typeof globalThis.process?.platform === 'string' ? globalThis.process.platform : ''
+  if (/Mac|iPhone|iPad|iPod/i.test(plat) || proc === 'darwin') return 'Ctrl+1–5'
+  if (/Linux|X11/i.test(plat) || proc === 'linux') return 'Alt+Shift+1–5'
+  return 'Alt+1–5'
+}
+
 const NMP_EQUIV_PUNCT = new Map([
   [',', '，'], ['，', ','],
   ['.', '。'], ['。', '.'],

@@ -20,6 +20,8 @@ import {
   PINNED_PHRASES_MAX,
   PINNED_PHRASE_MAX_GRAPHEMES,
   SETTING_LIMITS,
+  formatDeckShortcut,
+  formatDirectDigitShortcut,
   formatPartialShortcut,
   formatShortcut,
   isAltGraphEvent,
@@ -217,12 +219,24 @@ function nmpWriteSavedMessage(msg) {
 
 /** "?" icon with a hover/focus tooltip. One per option. */
 function createHelpComponent(react) {
-  const { createElement: h, useState } = react
+  const { createElement: h, useEffect, useState } = react
   return function NmpHelp(props) {
     const [hovered, setHovered] = useState(false)
     const [pinned, setPinned] = useState(false)
     const open = hovered || pinned
     const tipId = `nmp-help-${props.name}`
+    useEffect(() => {
+      if (!open) return undefined
+      const onEsc = (event) => {
+        if (event.key !== 'Escape') return
+        event.preventDefault()
+        event.stopPropagation()
+        setHovered(false)
+        setPinned(false)
+      }
+      window.addEventListener('keydown', onEsc, true)
+      return () => window.removeEventListener('keydown', onEsc, true)
+    }, [open])
     return h(
       'span',
       {
@@ -1160,6 +1174,7 @@ export function createSettingsComponent(react, runtime, t) {
           parseShortcut(config.predictShortcut)?.shift !== true
             ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(`Shift+${keyLabel}`, 'k5'), t('settings.keyPrev'))
             : null,
+          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(formatDeckShortcut(), 'k6'), kbd(formatDirectDigitShortcut(), 'k7')),
         ),
       ),
     )
