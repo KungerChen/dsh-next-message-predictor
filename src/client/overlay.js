@@ -68,8 +68,8 @@ const NMP_WORD_SEGMENTER =
 /** Extract the next meaningful word or clause chunk for Ctrl/Alt+ArrowRight partial adoption without splitting identifiers, line:col, or URLs. */
 export function nmpNextPartialChunk(text) {
   if (typeof text !== 'string' || text === '') return ''
-  // Short clause boundary first (Chinese/English punctuation <= 10 graphemes; bare ASCII `:` only when followed by whitespace/EOL so https:// & line:42 stay intact).
-  const punctMatch = /^(?:[^，,。；;：:！？!?\n]|:(?!\s|$)){1,16}(?:[，,。；;：！？!?]|:(?=\s|$))?[ \t]*/u.exec(text)
+  // Short clause boundary first (CJK fullwidth punct or ASCII punct followed by whitespace/EOL so `1,000` & `a.co?x=1` & `https://` & `line:42` stay intact).
+  const punctMatch = /^(?:[^，。；：！？,;:?!\n]|[,;:?!](?!\s|$)){1,16}(?:[，。；：！？]|[,;:?!](?=\s|$))[ \t]*/u.exec(text)
   if (/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/u.test(text)) {
     if (punctMatch && Array.from(punctMatch[0]).length <= 10 && Array.from(punctMatch[0]).length < Array.from(text).length) {
       return punctMatch[0]
@@ -85,13 +85,13 @@ export function nmpNextPartialChunk(text) {
         const seg = segs[i].segment
         const nextSeg = segs[i + 1]?.segment ?? ''
         const nextNextSeg = segs[i + 2]?.segment ?? ''
-        const prevEndsConnector = /[./_:-]$/u.test(acc)
-        const isColonGlue = seg === ':' && nextSeg !== '' && !/^\s+$/u.test(nextSeg)
-        const nextIsColonGlue = nextSeg === ':' && nextNextSeg !== '' && !/^\s+$/u.test(nextNextSeg)
-        const isConnector = /^[./_-]+$/u.test(seg) || isColonGlue
+        const prevEndsConnector = /[./_:\-?=&%#]$/u.test(acc)
+        const isUrlPunctGlue = /^[:?=&%#]+$/u.test(seg) && nextSeg !== '' && !/^\s+$/u.test(nextSeg)
+        const nextIsUrlPunctGlue = /^[:?=&%#]+$/u.test(nextSeg) && nextNextSeg !== '' && !/^\s+$/u.test(nextNextSeg)
+        const isConnector = /^[./_-]+$/u.test(seg) || isUrlPunctGlue
         acc += seg
         if (!isConnector && !prevEndsConnector && seg.trim() !== '') wordCount += 1
-        if (isConnector || /^[./_-]+$/u.test(nextSeg) || nextIsColonGlue) continue
+        if (isConnector || /^[./_-]+$/u.test(nextSeg) || nextIsUrlPunctGlue) continue
         if ((wordCount >= 2 && Array.from(acc).length >= 3) || Array.from(acc).length >= 6) {
           if (i + 1 < segs.length && /^[ \t]+$/u.test(segs[i + 1].segment)) acc += segs[i + 1].segment
           break
@@ -199,18 +199,20 @@ export function nmpMeasureCaretPosition(anchor, input, expectedDraft, lineHeight
   const padBottom = Number.parseFloat(cs.paddingBottom) || 0
   const borderLeft = Number.parseFloat(cs.borderLeftWidth) || 0
   const borderRight = Number.parseFloat(cs.borderRightWidth) || 0
+  const borderBottom = Number.parseFloat(cs.borderBottomWidth) || 0
   const contentLeft = inputRect.left + borderLeft + padLeft
   const contentWidth = Math.max(48, inputRect.width - borderLeft - borderRight - padLeft - padRight)
   if (rect.top < inputRect.top - 4 || rect.bottom > inputRect.bottom + 4) return null
   if (rect.left < contentLeft - 2 || rect.left > inputRect.right - borderRight - padRight + 2) return null
   const lh = Number.isFinite(lineHeightPx) && lineHeightPx > 0 ? lineHeightPx : rect.height
   const lineTop = rect.top - Math.max(0, (lh - rect.height) / 2)
-  const maxHeightPx = Math.min(lh * 2 + 4, Math.max(0, inputRect.bottom - padBottom - lineTop))
+  const maxHeightPx = Math.min(lh * 2 + 4, Math.max(0, inputRect.bottom - borderBottom - padBottom - lineTop))
   if (maxHeightPx < lh * 0.8) return null
   const indentPx = Math.max(0, rect.left - contentLeft)
-  if (indentPx > contentWidth - 24 && maxHeightPx < lh * 1.8) return null
+  const singleLine = maxHeightPx < lh * 1.8
+  if (indentPx > contentWidth - 40 && singleLine) return null
   const topPx = lineTop - anchorRect.top
-  return { topPx, indentPx, maxHeightPx }
+  return { topPx, indentPx, maxHeightPx, singleLine }
 }
 
 function nmpReadAdoption(runtime, painted, card, input) {
@@ -710,7 +712,8 @@ export function createOverlayComponent(react, runtime, t) {
           prev && next &&
           Math.abs(prev.topPx - next.topPx) < 0.5 &&
           Math.abs(prev.indentPx - next.indentPx) < 0.5 &&
-          Math.abs((prev.maxHeightPx ?? 0) - (next.maxHeightPx ?? 0)) < 0.5
+          Math.abs((prev.maxHeightPx ?? 0) - (next.maxHeightPx ?? 0)) < 0.5 &&
+          prev.singleLine === next.singleLine
             ? prev
             : next
         ))
@@ -929,6 +932,9 @@ export function createOverlayComponent(react, runtime, t) {
         }
         return { parsedShortcut: cachedShortcutParsed, reverseShortcut: cachedReverseParsed }
       }
+      const isMacPlatform = typeof navigator === 'object' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
+      const previewModKey = isMacPlatform ? 'Alt' : 'Control'
+      let lastPartialRepeatAt = 0
       const onKeyUp = (event) => {
         if (event.key === 'Control' || event.key === 'Alt') setPartialModHeld(false)
       }
@@ -938,7 +944,7 @@ export function createOverlayComponent(react, runtime, t) {
       }
       const onFocusOutMod = () => setPartialModHeld(false)
       const onKeyDown = (event) => {
-        if ((event.key === 'Control' || event.key === 'Alt') && !event.repeat && visibleRef.current && !event.shiftKey && !event.metaKey) {
+        if (event.key === previewModKey && !event.repeat && visibleRef.current && !event.shiftKey && !event.metaKey) {
           const isAltGr = (event.ctrlKey && event.altKey) || (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph'))
           const modInput = findInput(findCard(anchorRef.current))
           if (!isAltGr && editorHasFocus(modInput)) setPartialModHeld(true)
@@ -947,10 +953,32 @@ export function createOverlayComponent(react, runtime, t) {
           setPartialModHeld(false)
         }
         if (event.defaultPrevented === true) return
+        const partialChord = event.key === 'ArrowRight' && !event.shiftKey && !event.metaKey &&
+          ((event.ctrlKey && !event.altKey) || (event.altKey && !event.ctrlKey))
         if (event.repeat === true) {
           if (event.key === 'Tab' && sendingRef.current !== null && !isComposingEvent(event)) {
             event.preventDefault()
             event.stopPropagation()
+            return
+          }
+          // 100x UX: Fluid throttled (~90ms) word-glide when holding Ctrl+→ / Option+→ while a suggestion is visible.
+          if (partialChord && visibleRef.current && !isComposingEvent(event)) {
+            const target = event.target
+            const ownCard = findCard(anchorRef.current)
+            const input = ownCard ? findInput(ownCard) : null
+            if (target && input && editorHasFocus(input) && input.contains(target)) {
+              event.preventDefault()
+              event.stopPropagation()
+              const ts = Date.now()
+              if (ts - lastPartialRepeatAt >= 90) {
+                lastPartialRepeatAt = ts
+                sendingRef.current?.abort()
+                if (nmpAdoptPartialSuggestion({ runtime, painted: visibleRef.current, card: ownCard, actions: inputActionsRef.current })) {
+                  const nextAssist = runtime.assistStore.getSnapshot()
+                  visibleRef.current = nextAssist.status === 'offered' ? nextAssist : null
+                }
+              }
+            }
           }
           return
         }
@@ -959,8 +987,6 @@ export function createOverlayComponent(react, runtime, t) {
         const { parsedShortcut, reverseShortcut } = readParsedShortcut()
         const manualChord = eventMatchesShortcut(event, parsedShortcut)
         const reverseChord = !manualChord && reverseShortcut !== null && eventMatchesShortcut(event, reverseShortcut)
-        const partialChord = event.key === 'ArrowRight' && !event.shiftKey && !event.metaKey &&
-          ((event.ctrlKey && !event.altKey) || (event.altKey && !event.ctrlKey))
         if (!manualChord && !reverseChord && !partialChord && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return
         if (isComposingEvent(event)) return
         if (runtime.signalsStore.getSnapshot().composing === true) return
@@ -1106,35 +1132,62 @@ export function createOverlayComponent(react, runtime, t) {
                 'data-nmp-continuation': '',
                 'data-nmp-source': currentSource,
                 'data-composer-ghost': showGhost ? GHOST_MARKER : undefined,
-                style: {
-                  position: 'absolute',
-                  top: `${caretPos.topPx}px`,
-                  left: `${geometry.left}px`,
-                  width: `${geometry.width}px`,
-                  textIndent: `${caretPos.indentPx}px`,
-                  maxHeight: `${caretPos.maxHeightPx ?? ((geometry.lineHeightPx || 20) * 2 + 4)}px`,
-                  fontFamily: geometry.fontFamily,
-                  fontSize: geometry.fontSize,
-                  fontWeight: geometry.fontWeight,
-                  lineHeight: geometry.lineHeight,
-                  letterSpacing: geometry.letterSpacing,
-                  color: 'var(--dsw-alias-label-caption)',
-                  whiteSpace: 'pre-wrap',
-                  overflowWrap: 'anywhere',
-                  overflow: 'hidden',
-                  pointerEvents: 'none',
-                  userSelect: 'none',
-                  zIndex: 2,
-                },
+                style: caretPos.singleLine === true
+                  ? {
+                      position: 'absolute',
+                      top: `${caretPos.topPx}px`,
+                      left: `${geometry.left + caretPos.indentPx}px`,
+                      width: `${Math.max(48, geometry.width - caretPos.indentPx)}px`,
+                      maxHeight: `${caretPos.maxHeightPx ?? ((geometry.lineHeightPx || 20) + 4)}px`,
+                      display: 'flex',
+                      alignItems: 'center',
+                      fontFamily: geometry.fontFamily,
+                      fontSize: geometry.fontSize,
+                      fontWeight: geometry.fontWeight,
+                      lineHeight: geometry.lineHeight,
+                      letterSpacing: geometry.letterSpacing,
+                      color: 'var(--dsw-alias-label-caption)',
+                      overflow: 'hidden',
+                      pointerEvents: 'none',
+                      userSelect: 'none',
+                      zIndex: 2,
+                    }
+                  : {
+                      position: 'absolute',
+                      top: `${caretPos.topPx}px`,
+                      left: `${geometry.left}px`,
+                      width: `${geometry.width}px`,
+                      textIndent: `${caretPos.indentPx}px`,
+                      maxHeight: `${caretPos.maxHeightPx ?? ((geometry.lineHeightPx || 20) * 2 + 4)}px`,
+                      fontFamily: geometry.fontFamily,
+                      fontSize: geometry.fontSize,
+                      fontWeight: geometry.fontWeight,
+                      lineHeight: geometry.lineHeight,
+                      letterSpacing: geometry.letterSpacing,
+                      color: 'var(--dsw-alias-label-caption)',
+                      whiteSpace: 'pre-wrap',
+                      overflowWrap: 'anywhere',
+                      overflow: 'hidden',
+                      pointerEvents: 'none',
+                      userSelect: 'none',
+                      zIndex: 2,
+                    },
               },
-              continuationNextChunk !== '' && continuationNextChunk.length < continuationSuffix.length
-                ? h(
-                    'span',
-                    { ref: textRef },
-                    h('span', { style: { color: 'var(--dsw-alias-label-secondary)', textDecoration: 'underline', textDecorationStyle: 'dotted' } }, continuationNextChunk),
-                    continuationSuffix.slice(continuationNextChunk.length),
-                  )
-                : h('span', { ref: textRef }, continuationSuffix),
+              h(
+                'span',
+                {
+                  ref: textRef,
+                  style: caretPos.singleLine === true
+                    ? { flex: '0 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'pre' }
+                    : undefined,
+                },
+                continuationNextChunk !== '' && continuationNextChunk.length < continuationSuffix.length
+                  ? [
+                      h('span', { key: 'nc', style: { color: 'var(--dsw-alias-label-secondary)', textDecoration: 'underline', textDecorationStyle: 'dotted' } }, continuationNextChunk),
+                      continuationSuffix.slice(continuationNextChunk.length),
+                    ]
+                  : continuationSuffix,
+              ),
               h(
                 'button',
                 {
@@ -1143,10 +1196,11 @@ export function createOverlayComponent(react, runtime, t) {
                   tabIndex: -1,
                   title: `${t('ghost.adoptHint')} · ${partialShortcutLabel} ${t('settings.keyPartial')}`,
                   'aria-label': t('ghost.adoptHint'),
-                  onMouseDown: (event) => event.preventDefault(),
-                  onClick: () => adopt(undefined, assist, true),
+                  onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
+                  onClick: (event) => { event.stopPropagation(); adopt(undefined, assist, true) },
                   style: {
                     display: 'inline-block',
+                    flex: 'none',
                     marginLeft: '6px',
                     padding: '0 4px',
                     borderRadius: '4px',
@@ -1175,10 +1229,11 @@ export function createOverlayComponent(react, runtime, t) {
                       tabIndex: -1,
                       title: tk('ghost.anotherLocalHint'),
                       'aria-label': tk('ghost.anotherLocalHint'),
-                      onMouseDown: (event) => event.preventDefault(),
-                      onClick: () => { runtime.predictNow() },
+                      onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
+                      onClick: (event) => { event.stopPropagation(); runtime.predictNow() },
                       style: {
                         display: 'inline-block',
+                        flex: 'none',
                         marginLeft: '4px',
                         padding: '0 4px',
                         borderRadius: '4px',
@@ -1360,8 +1415,8 @@ export function createOverlayComponent(react, runtime, t) {
             },
             ringHasLocal ? nmpSourceMark(h, currentSource, localHint) : null,
             compactChips
-              ? (assist.candidates.length > 1 ? `↻ ${assist.candidateIndex + 1}/${assist.candidates.length}` : '↻')
-              : (assist.candidates.length > 1 ? `${t('ghost.another')} ${assist.candidateIndex + 1}/${assist.candidates.length}` : t('ghost.another')),
+              ? (assist.candidates.length > 1 ? `${anotherMode === 'local' ? '›' : '↻'} ${assist.candidateIndex + 1}/${assist.candidates.length}` : '↻')
+              : (assist.candidates.length > 1 ? `${t('ghost.another')} ${assist.candidateIndex + 1}/${assist.candidates.length}${anotherMode === 'local' ? ' ›' : ' ↻'}` : t('ghost.another')),
           ),
         )
       : null

@@ -18,7 +18,7 @@ import { NMP_LOCALE_PT } from './locales/pt.js'
 import { NMP_LOCALE_RU } from './locales/ru.js'
 import { NMP_LOCALE_ZH } from './locales/zh.js'
 
-const NMP_RAW_DICTIONARIES = Object.freeze({
+const NMP_RAW_DICTIONARIES = Object.freeze(Object.assign(Object.create(null), {
   zh: NMP_LOCALE_ZH,
   en: NMP_LOCALE_EN,
   ja: NMP_LOCALE_JA,
@@ -28,7 +28,7 @@ const NMP_RAW_DICTIONARIES = Object.freeze({
   de: NMP_LOCALE_DE,
   ru: NMP_LOCALE_RU,
   pt: NMP_LOCALE_PT,
-})
+}))
 
 const NMP_UNPACKED_CACHE = Object.create(null)
 

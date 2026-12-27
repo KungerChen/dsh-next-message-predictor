@@ -422,7 +422,12 @@ export function createSettingsComponent(react, runtime, t) {
             revision: savedRevision,
             expiresAt: Date.now() + ttl,
           }
-        : { ok: false, text: `${t('settings.saveFailed')}${t('settings.colon')}${nmpSaveError(t, result.error)}`, undo: null }
+        : {
+            ok: false,
+            text: `${t('settings.saveFailed')}${t('settings.colon')}${nmpSaveError(t, result.error)}`,
+            undo: null,
+            ...(result.error === 'config-changed' ? { retry: { patch, successKey, options } } : {}),
+          }
       // Persist ONLY successful save banners (including Undo) BEFORE mountedRef check;
       // a failed save must never wipe an existing valid Undo patch from sessionStorage.
       if (nextMsg.ok === true) nmpWriteSavedMessage(nextMsg)
@@ -614,6 +619,7 @@ export function createSettingsComponent(react, runtime, t) {
 
     const saveRoute = () => {
       if (busy || !routeDirty || routeIncomplete) return
+      cancelRouteTest()
       void save(pendingRoute, 'settings.saved').then((result) => {
         if (result.ok === true) resetRouteForm()
       })
@@ -745,6 +751,7 @@ export function createSettingsComponent(react, runtime, t) {
       const current = Number(config[field])
       const error = fieldErrors[field] ?? ''
       const risky = error === '' && typeof limits.warnAbove === 'number' && current > limits.warnAbove
+      const draftDirty = drafts[field] !== undefined && drafts[field].trim() !== String(config[field])
       return row(
         field,
         t(`settings.${field}`),
@@ -766,12 +773,26 @@ export function createSettingsComponent(react, runtime, t) {
               if (fieldErrors[field]) setFieldErrors((previous) => ({ ...previous, [field]: '' }))
             },
             onBlur: (event) => {
-              // Do not hijack clicks on Restore Defaults, Preset cards, Undo, Help, Test Route, Pinned Discard, or Refresh with an auto-save RPC!
-              if (event?.relatedTarget?.closest?.('[data-nmp-setting="restoreAdvanced"], [data-nmp-preset], [data-nmp-setting="undo"], [data-nmp-help], [data-nmp-setting="testRoute"], [data-nmp-setting="pinnedDiscard"], [data-nmp-setting="refreshResults"]')) return
+              // Never hijack clicks on any interactive control (buttons, switches, help, summary, inputs);
+              // inline Save button remains available for deterministic commit.
+              if (event?.relatedTarget?.closest?.('button, select, input, textarea, summary, a, [role="switch"], [role="button"], [data-nmp-help], [data-nmp-preset]')) return
               saveNumber(field)
             },
             onKeyDown: onEnter(() => saveNumber(field)),
           }),
+          draftDirty
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  'data-nmp-save-number': field,
+                  disabled: busy,
+                  onClick: () => saveNumber(field),
+                  style: { ...buttonStyle(busy), height: '28px', padding: '0 8px', border: `1px solid ${NMP_ACCENT}`, color: NMP_ACCENT },
+                },
+                t('settings.save'),
+              )
+            : null,
           h('span', { style: { ...NMP_HINT_STYLE, width: '34px' } }, t(`unit.${field}`)),
         ),
         {
@@ -940,7 +961,19 @@ export function createSettingsComponent(react, runtime, t) {
                 { type: 'button', 'data-nmp-setting': 'undo', disabled: busy, onClick: undoLast, style: { ...buttonStyle(busy), height: '26px', flex: 'none' } },
                 t('settings.undo'),
               )
-            : null,
+            : message.ok === false && message.retry
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    'data-nmp-setting': 'retrySave',
+                    disabled: busy,
+                    onClick: () => void save(message.retry.patch, message.retry.successKey, message.retry.options),
+                    style: { ...buttonStyle(busy), height: '26px', flex: 'none', border: `1px solid ${NMP_ACCENT}`, color: NMP_ACCENT },
+                  },
+                  t('ghost.retry'),
+                )
+              : null,
         ),
       )
     }
@@ -1196,6 +1229,10 @@ export function createSettingsComponent(react, runtime, t) {
       if (problem === 'duplicate') return t('settings.pinnedErrorDuplicate')
       return t('settings.pinnedErrorInvalid')
     }
+    const setPinnedIfChanged = (next) => {
+      const sameAsSaved = next.length === savedPinned.length && next.every((item, idx) => item === savedPinned[idx])
+      setPinnedDraft(sameAsSaved ? null : next)
+    }
     const addPinned = () => {
       if (busy) return
       const text = pinnedText.trim()
@@ -1208,7 +1245,7 @@ export function createSettingsComponent(react, runtime, t) {
         setPinnedError(pinnedProblemText(problem))
         return
       }
-      setPinnedDraft([...pinnedList, text])
+      setPinnedIfChanged([...pinnedList, text])
       setPinnedText('')
       setPinnedError('')
     }
@@ -1218,11 +1255,11 @@ export function createSettingsComponent(react, runtime, t) {
       const next = [...pinnedList]
       const [moved] = next.splice(index, 1)
       next.splice(target, 0, moved)
-      setPinnedDraft(next)
+      setPinnedIfChanged(next)
     }
     const removePinned = (index) => {
       if (busy) return
-      setPinnedDraft(pinnedList.filter((_, position) => position !== index))
+      setPinnedIfChanged(pinnedList.filter((_, position) => position !== index))
       setPinnedError('')
     }
     const discardPinned = () => {

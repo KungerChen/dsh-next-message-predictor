@@ -35,6 +35,7 @@ import {
   OPERATION_UPDATE_APPLY,
   OPERATION_LEDGER_RECOVER,
   SOURCE_MODEL,
+  SOURCE_PINNED,
   offerRing,
   sameSessionVersion,
   sessionTurnIdentity,
@@ -246,6 +247,7 @@ export function createClientRuntime(options) {
   /** O07: non-empty when another ghost-text plugin owns the composer. */
   let conflictSource = ''
   let latestEnv = null
+  let lastSessionId = ''
   let boundSessionId = ''
   const viewId = `nmp-view-${Math.random().toString(36).slice(2, 10)}`
   let sequence = 0
@@ -428,7 +430,7 @@ export function createClientRuntime(options) {
 
   /** B06：把当前建议按会话保存，切回时恢复（不再请求 Host）。 */
   function rememberOffer(state, env) {
-    if (state === null || env === null || state.status !== 'offered' || state.suggestionId === '') return false
+    if (state === null || env === null || state.status !== 'offered' || state.suggestionId === '' || state.suggestionId.startsWith('local-pin:')) return false
     const record = offerRecord(state)
     offersBySession.delete(state.sessionId)
     offersBySession.set(state.sessionId, { record, at: now() })
@@ -476,6 +478,7 @@ export function createClientRuntime(options) {
   /** O01：把当前建议的展示/被覆盖/过期/关闭上报给 Host（不含正文）。 */
   function noteOutcome(event) {
     const state = assistStore.getSnapshot()
+    if (typeof state.suggestionId === 'string' && state.suggestionId.startsWith('local-pin:')) return
     reportOutcome(state.suggestionId, state.sessionId, event)
   }
 
@@ -504,7 +507,7 @@ export function createClientRuntime(options) {
   /** The ghost actually became visible: report "shown" with candidate index & source (N07, R29, R43). */
   function noteShown() {
     const state = assistStore.getSnapshot()
-    if (state.status !== 'offered' || state.suggestionId === '') return
+    if (state.status !== 'offered' || state.suggestionId === '' || state.suggestionId.startsWith('local-pin:')) return
     const index = Number.isInteger(state.candidateIndex) ? state.candidateIndex : 0
     const source = state.sources[index] ?? SOURCE_MODEL
     const opp = opportunities.get(state.turnKey)
@@ -855,30 +858,7 @@ export function createClientRuntime(options) {
         localBuild: clientBuildId ? nmpLocalBuildStatus(value.localBuild, clientBuildId) : null,
       }
       const prev = configStore.getSnapshot()
-      const fastSame =
-        prev.ready === true &&
-        prev.revision === nextState.revision &&
-        prev.hostError === nextState.hostError &&
-        prev.mode === nextState.mode &&
-        prev.promptVersion === nextState.promptVersion &&
-        prev.provider === nextState.provider &&
-        prev.hostVersion === nextState.hostVersion &&
-        prev.configErrors.length === nextState.configErrors.length &&
-        prev.localBuild?.state === nextState.localBuild?.state &&
-        prev.localBuild?.installedId === nextState.localBuild?.installedId &&
-        prev.localBuild?.runningId === nextState.localBuild?.runningId &&
-        prev.budget?.requests === nextState.budget?.requests &&
-        prev.budget?.inputTokens === nextState.budget?.inputTokens &&
-        prev.budget?.outputTokens === nextState.budget?.outputTokens &&
-        prev.budget?.reservedTokens === nextState.budget?.reservedTokens &&
-        prev.budget?.ledgerState === nextState.budget?.ledgerState &&
-        prev.diagnostics?.counters?.requestsReceived === nextState.diagnostics?.counters?.requestsReceived &&
-        prev.diagnostics?.counters?.offers === nextState.diagnostics?.counters?.offers &&
-        prev.diagnostics?.counters?.providerCalls === nextState.diagnostics?.counters?.providerCalls &&
-        prev.route?.provider === nextState.route?.provider &&
-        prev.route?.model === nextState.route?.model &&
-        prev.mainPrefixStatus?.enabled === nextState.mainPrefixStatus?.enabled
-      if (!fastSame && (!prev.ready || JSON.stringify(prev) !== JSON.stringify(nextState))) {
+      if (!prev.ready || JSON.stringify(prev) !== JSON.stringify(nextState)) {
         configStore.set(nextState)
       }
       return { ok: true, value }
@@ -904,8 +884,11 @@ export function createClientRuntime(options) {
   async function testRoute(draft, signal) {
     try {
       const payload = { ...(draft && typeof draft === 'object' ? draft : {}) }
-      if (latestEnv !== null && typeof latestEnv.sessionId === 'string' && latestEnv.sessionId !== '' && !payload.sessionId) {
-        payload.sessionId = latestEnv.sessionId
+      const sid = (latestEnv !== null && typeof latestEnv.sessionId === 'string' && latestEnv.sessionId !== '')
+        ? latestEnv.sessionId
+        : lastSessionId
+      if (sid !== '' && !payload.sessionId) {
+        payload.sessionId = sid
       }
       const body = await rpc(OPERATION_ROUTE_TEST, payload, signal, RPC_TIMEOUT_STATUS_MS)
       if (!body || body.ok !== true) {
@@ -929,6 +912,10 @@ export function createClientRuntime(options) {
       if (!body || body.ok !== true) {
         const code = body && body.error && typeof body.error.code === 'string' && body.error.code !== '' ? body.error.code : ''
         const message = body && body.error && typeof body.error.message === 'string' ? body.error.message : ''
+        // Self-heal multi-tab 409 config-changed immediately so Settings never deadlocks on a stale revision!
+        if (code === 'config-changed') {
+          await loadStatus(RPC_TIMEOUT_STATUS_MS, true)
+        }
         return { ok: false, error: code || message }
       }
       const value = body.value ?? {}
@@ -1659,6 +1646,7 @@ export function createClientRuntime(options) {
         remembered = saveDepartingView(previous, previousState)
       }
       boundSessionId = env.sessionId
+      lastSessionId = env.sessionId
       clearManualFallback(true)
       // 记下来等着恢复的建议还没有结束，不上报“已关闭”。
       clearWork('closed', remembered ? undefined : 'closed')
@@ -1768,7 +1756,8 @@ export function createClientRuntime(options) {
       const active = assistStore.getSnapshot()
       if (active.status !== 'offered' && coordinating() && !coordinated.available && sessionRead !== null) return
       if (!env.composing && !terminalSameTurn && !acceptedTurns.has(tkey) && !dismissedTurns.has(tkey)) {
-        const sourceRec = active.status === 'offered' && active.suggestionId !== ''
+        const activeIsRealOffer = active.status === 'offered' && active.suggestionId !== '' && !active.suggestionId.startsWith('local-pin:')
+        const sourceRec = activeIsRealOffer
           ? active
           : suspendedOffers.get(tkey)?.record ?? null
         const matched = matchPrefixContinuation(sourceRec)
@@ -1808,11 +1797,59 @@ export function createClientRuntime(options) {
           }
           return
         }
+        // 100x UX: 0ms local pinned-phrase type-ahead autocomplete (strictly draft-only, 0 RPC, 0 tokens).
+        // Triggers when user types >=2 chars (or >=1 CJK char) with no active model continuation match.
+        const draftStr = typeof env.draft === 'string' ? env.draft : ''
+        const pinnedMinMet = draftStr.length >= 2 || (draftStr.length === 1 && /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(draftStr))
+        if (
+          pinnedMinMet &&
+          !draftStr.includes('\n') &&
+          env.canEdit === true &&
+          env.phase === 'plain' &&
+          (env.occurrencesCount ?? 0) === 0 &&
+          (env.attachmentCount ?? 0) === 0 &&
+          (env.queuedCount ?? 0) === 0 &&
+          env.claimed !== true &&
+          Array.isArray(configState.config.pinnedPhrases) &&
+          configState.config.pinnedPhrases.length > 0 &&
+          eligibility(env, { allowMatchedPrefix: true }).ok
+        ) {
+          const matchedPins = configState.config.pinnedPhrases.filter((p) => typeof p === 'string' && nmpPrefixMatches(p, draftStr))
+          if (matchedPins.length > 0) {
+            // Preserve any real model offer in suspendedOffers before temporarily showing a local pinned match.
+            if (activeIsRealOffer && !suspendedOffers.has(tkey)) {
+              suspendedOffers.set(tkey, { record: offerRecord(active), at: now() })
+              while (suspendedOffers.size > SESSION_CACHE_LIMIT) suspendedOffers.delete(suspendedOffers.keys().next().value)
+            }
+            const pinId = `local-pin:${tkey}`
+            const curIdx = active.suggestionId === pinId && matchedPins[active.candidateIndex] ? active.candidateIndex : 0
+            setAssist({
+              ...INITIAL_ASSIST,
+              status: 'offered',
+              text: matchedPins[curIdx],
+              candidates: matchedPins,
+              sources: matchedPins.map(() => SOURCE_PINNED),
+              candidateIndex: curIdx,
+              matchedPrefix: draftStr,
+              suggestionId: pinId,
+              expiresAt: now() + OFFER_TTL_MS,
+              sessionId: env.sessionId,
+              turnId: env.turnId,
+              turnKey: tkey,
+              completedEventSeq: env.completedEventSeq,
+              contextRevision: env.contextRevision,
+              configRevision: configState.revision,
+              offerDraftRev: env.draftRev,
+              sessionVersion: coordinating() ? sessionStore.getSnapshot() : null,
+            })
+            return
+          }
+        }
       }
       if (!terminalSameTurn) noteSelfInput(tkey)
       // B06：用户开始输入时保留这条建议，草稿清空后可以恢复（不重新请求）。
       let suspendedNow = false
-      if (active.status === 'offered' && active.suggestionId !== '') {
+      if (active.status === 'offered' && active.suggestionId !== '' && !active.suggestionId.startsWith('local-pin:')) {
         suspendedOffers.delete(tkey)
         suspendedOffers.set(tkey, { record: offerRecord(active), at: now() })
         while (suspendedOffers.size > SESSION_CACHE_LIMIT) suspendedOffers.delete(suspendedOffers.keys().next().value)
@@ -2264,6 +2301,12 @@ export function createClientRuntime(options) {
 
   /** Finalize a successful native insertion. */
   function markAccepted(offer) {
+    if (typeof offer?.suggestionId === 'string' && offer.suggestionId.startsWith('local-pin:')) {
+      // Pure 0ms local pinned-phrase autocomplete: never close the turn or emit Host terminal RPCs.
+      clearTimer()
+      setAssist({ ...INITIAL_ASSIST, status: 'idle', sessionId: offer.sessionId ?? '', turnKey: offer.turnKey, turnId: offer.turnId ?? '' })
+      return
+    }
     programmaticInsertTurnKey = offer.turnKey
     const opp = opportunities.get(offer.turnKey)
     if (opp !== undefined) {
@@ -2317,6 +2360,11 @@ export function createClientRuntime(options) {
   function dismissCurrent(env) {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered' || !prepareAdoption(env)) return false
+    if (state.suggestionId.startsWith('local-pin:')) {
+      clearTimer()
+      setAssist({ ...INITIAL_ASSIST, status: 'idle', sessionId: state.sessionId, turnKey: state.turnKey, turnId: state.turnId })
+      return true
+    }
     addBounded(dismissedTurns, state.turnKey)
     suspendedOffers.delete(state.turnKey)
     clearTimer()

@@ -260,7 +260,8 @@ export function lastCompletedTurnFromTimeline(timeline, order, nodeStore) {
     for (let i = order.length - 1; i >= start; i -= 1) {
       const node = nodeStore.get(order[i])
       if (node === null || typeof node !== 'object') continue
-      if (typeof node.anchorSeq === 'number' && node.anchorSeq <= completedEventSeq) continue
+      const nodeSeq = typeof node.anchorSeq === 'number' ? node.anchorSeq : typeof node.seq === 'number' ? node.seq : -1
+      if (nodeSeq <= completedEventSeq) continue
       if (
         node.kind === 'turn-trigger' ||
         node.kind === 'user' ||
@@ -312,33 +313,40 @@ export function lastCompletedTurnFromTimeline(timeline, order, nodeStore) {
  * while in-place `turn-tail` / `assistant-step` updates are always observed immediately.
  */
 export function selectChatTurnKey(state) {
+  // Prefer authoritative DSH 0.4+ `timeline` whenever present; fall back to `legacy` on DSH 0.2/0.3.
+  const hasTimeline = Array.isArray(state?.timeline?.turnOrder) && typeof state?.timeline?.turns?.get === 'function'
+  if (hasTimeline) {
+    const orderLen = Array.isArray(state?.order) ? state.order.length : 0
+    const c = lastCompletedTurnFromTimeline(state.timeline, state.order, state.nodes)
+    return c === null
+      ? `T:${orderLen}:-`
+      : `T:${orderLen}:${c.turn}:${c.assistantSeq}:${c.completedEventSeq}`
+  }
   const legacyNodes = state?.legacy?.nodes
   if (Array.isArray(legacyNodes) && legacyNodes.length > 0) {
     const c = lastCompletedTurn(legacyNodes, state?.legacy?.turnEnds)
     return c === null
-      ? `L:${legacyNodes.length}:0:0:0`
+      ? `L:${legacyNodes.length}:-`
       : `L:${legacyNodes.length}:${c.turn}:${c.assistantSeq}:${c.completedEventSeq}`
   }
   const orderLen = Array.isArray(state?.order) ? state.order.length : 0
-  const c = lastCompletedTurnFromTimeline(state?.timeline, state?.order, state?.nodes)
-  return c === null
-    ? `T:${orderLen}:0:0:0`
-    : `T:${orderLen}:${c.turn}:${c.assistantSeq}:${c.completedEventSeq}`
+  return `T:${orderLen}:-`
 }
 
-/** Parse the primitive key returned by `selectChatTurnKey`. */
+/** Parse the primitive key returned by `selectChatTurnKey` (preserves turn === 0 / seq === 0 via explicit `-` sentinel). */
 export function parseChatTurnKey(key) {
   if (typeof key !== 'string') return { mode: 'T', nodeCount: 0, candidate: null }
   const parts = key.split(':')
   const mode = parts[0] === 'L' ? 'L' : 'T'
   const nodeCount = Number(parts[1]) || 0
-  const turn = Number(parts[2]) || 0
-  const assistantSeq = Number(parts[3]) || 0
-  const completedEventSeq = Number(parts[4]) || 0
+  if (parts.length < 5 || parts[2] === '-') return { mode, nodeCount, candidate: null }
+  const turn = Number(parts[2])
+  const assistantSeq = Number(parts[3])
+  const completedEventSeq = Number(parts[4])
   return {
     mode,
     nodeCount,
-    candidate: turn > 0 && assistantSeq > 0 && completedEventSeq > 0
+    candidate: Number.isFinite(turn) && turn >= 0 && Number.isFinite(assistantSeq) && assistantSeq >= 0 && Number.isFinite(completedEventSeq) && completedEventSeq >= 0
       ? { turn, assistantSeq, completedEventSeq }
       : null,
   }

@@ -22,8 +22,8 @@ test('Wave 9B P0-1 & P1-1: selectChatTurnKey observes in-place DSH 0.4 turn-tail
   // While streaming (open turn), repeated snapshots return identical primitive string -> 0 re-renders
   const snap1 = { timeline, order, nodes: nodeStore }
   const snap2 = { timeline, order, nodes: nodeStore }
-  assert.equal(selectChatTurnKey(snap1), 'T:1:0:0:0')
-  assert.equal(selectChatTurnKey(snap2), 'T:1:0:0:0')
+  assert.equal(selectChatTurnKey(snap1), 'T:1:-')
+  assert.equal(selectChatTurnKey(snap2), 'T:1:-')
 
   // In-place turn-tail mutation (same timeline & nodeStore references, new ChatSnapshot wrapper)
   turnLoc.status = 'closed'
