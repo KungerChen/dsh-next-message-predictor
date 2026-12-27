@@ -25,7 +25,7 @@
 // DSH_HOME 时没有跨进程锁（已知限制，写入是原子替换，最坏情况是账本被后写者覆盖）。
 
 import { randomUUID } from 'node:crypto'
-import { copyFile, readdir } from 'node:fs/promises'
+import { copyFile, readdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { readFileWithRetry, unlinkWithRetry, writeJsonAtomic } from './atomic-json.js'
 
@@ -366,10 +366,26 @@ export function createPersistentLedger(options) {
     try {
       const dir = dirname(filePath)
       const names = await readdir(dir)
-      const backups = names.filter((n) => n.startsWith('ledger.json.corrupt-')).sort()
-      if (backups.length <= MAX_CORRUPT_BACKUPS) return
-      for (const old of backups.slice(0, backups.length - MAX_CORRUPT_BACKUPS)) {
-        await unlinkWithRetry(join(dir, old)).catch(() => {})
+      const rawBackups = names.filter((n) => n.startsWith('ledger.json.corrupt-'))
+      if (rawBackups.length <= MAX_CORRUPT_BACKUPS) return
+      const dated = await Promise.all(rawBackups.map(async (name) => {
+        const suffix = name.slice('ledger.json.corrupt-'.length)
+        let ts = NaN
+        const isoMatch = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/u.exec(suffix)
+        if (isoMatch !== null) {
+          ts = Date.parse(`${isoMatch[1]}T${isoMatch[2]}:${isoMatch[3]}:${isoMatch[4]}.${isoMatch[5]}Z`)
+        } else {
+          const numMatch = /^(\d{10,})/u.exec(suffix)
+          if (numMatch !== null) ts = Number(numMatch[1])
+        }
+        if (!Number.isFinite(ts)) {
+          try { ts = (await stat(join(dir, name))).mtimeMs } catch { ts = 0 }
+        }
+        return { name, ts }
+      }))
+      dated.sort((a, b) => a.ts - b.ts || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      for (const old of dated.slice(0, dated.length - MAX_CORRUPT_BACKUPS)) {
+        await unlinkWithRetry(join(dir, old.name)).catch(() => {})
       }
     } catch {
       /* backup pruning failure must never block recovery */
@@ -592,7 +608,8 @@ export function createPersistentLedger(options) {
       } else {
         // A reset cannot silently discard even a readable, manually repaired ledger.
         try {
-          await copyFile(filePath, `${filePath}.corrupt-${now()}-${Math.random().toString(36).slice(2, 8)}`)
+          const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-')
+          await copyFile(filePath, `${filePath}.corrupt-${stamp}-${Math.random().toString(36).slice(2, 8)}`)
           await pruneCorruptBackups()
         } catch (error) {
           if (error.code !== 'ENOENT') return { ok: false, reason: 'ledger-recovery-failed' }
@@ -764,6 +781,7 @@ export function createPersistentLedger(options) {
       turnKey,
       trigger,
       reservedTokens: check.reservedTokens,
+      day,
     })
     return {
       ok: true,
@@ -790,8 +808,8 @@ export function createPersistentLedger(options) {
     }
     await flushPendingPersist()
     const state = store.state
-    const day = input?.day ?? today()
     const backup = store.reserveBackups.get(backupKey)
+    const day = (typeof backup?.day === 'string' && backup.day !== '' ? backup.day : null) ?? input?.day ?? today()
     // Idempotency guard: if caller supplied a reservationId that already settled, ignore duplicate settle calls.
     if (reservationId !== null && backup === undefined) return false
     store.reserveBackups.delete(backupKey)

@@ -1007,6 +1007,11 @@ export function trimMessages(messages, limits) {
     }
   }
 
+  const baseOverheadTokens = estimateEnvelopeTokens(
+    buildPredictionInput([], { turnFacts: limits?.turnFacts, conversationLanguage: limits?.conversationLanguage }),
+    promptOptions,
+  )
+
   function measure(candidates) {
     const input = buildPredictionInput(candidates, { turnFacts: limits?.turnFacts, conversationLanguage: limits?.conversationLanguage })
     return {
@@ -1119,16 +1124,21 @@ export function trimMessages(messages, limits) {
         }
       }
       let added = 0
+      let usedCodePoints = current.reduce((sum, m) => sum + Array.from(m.text).length, 0)
       for (const i of candidateIndices) {
-        if (added >= earlierUserCount) break
+        if (added >= earlierUserCount || users.size + assistants.size >= maxMessages || maxCodePoints - usedCodePoints < 20) break
         const scaled = Math.max(120, Math.round(earlierUserChars * plan.earlierUserLimitScale))
         const clipped = clip(turns[i].user, scaled, 0.4)
+        const clippedLen = Array.from(clipped.text).length
+        if (usedCodePoints + clippedLen > maxCodePoints) continue
         users.set(i, clipped.text)
         const candidate = flatten(users, assistants)
-        if (!withinLimits(candidate, measure(candidate))) {
+        const measured = measure(candidate)
+        if (!withinLimits(candidate, measured)) {
           users.delete(i)
           continue
         }
+        usedCodePoints = measured.codePoints
         added += 1
         if (clipped.truncated) truncated = true
       }
@@ -1145,16 +1155,22 @@ export function trimMessages(messages, limits) {
     for (let i = finalIndex - 1; i >= 0; i -= 1) {
       if (turns[i].assistant !== null && !assistantOrder.includes(i)) assistantOrder.push(i)
     }
+    let usedCodePointsStep3 = flatten(users, assistants).reduce((sum, m) => sum + Array.from(m.text).length, 0)
     for (const i of assistantOrder) {
+      if (users.size + assistants.size >= maxMessages || maxCodePoints - usedCodePointsStep3 < 20) break
       const text = turns[i].assistant
       if (text === null) continue
       const clipped = clip(text, earlierAssistantChars, finalHeadRatio)
+      const clippedLen = Array.from(clipped.text).length
+      if (usedCodePointsStep3 + clippedLen > maxCodePoints) continue
       assistants.set(i, clipped.text)
       const candidate = flatten(users, assistants)
-      if (!withinLimits(candidate, measure(candidate))) {
+      const measured = measure(candidate)
+      if (!withinLimits(candidate, measured)) {
         assistants.delete(i)
         continue
       }
+      usedCodePointsStep3 = measured.codePoints
       if (clipped.truncated) truncated = true
     }
 
@@ -1183,18 +1199,18 @@ export function trimMessages(messages, limits) {
   for (const limit of [220]) {
     plans.push({ finalAssistantLimit: limit, includeEarlierUsers: false, earlierUserLimitScale: 0.6 })
   }
-  let result = assemble(plans[0])
+  let result = null
   for (const plan of plans) {
     result = assemble(plan)
     if (result.estimatedTokens <= targetTokens && result.codePoints <= maxCodePoints) break
   }
-  if (result.estimatedTokens <= targetTokens && result.codePoints <= maxCodePoints) return result
+  if (result !== null && result.estimatedTokens <= targetTokens && result.codePoints <= maxCodePoints) return result
 
   // 逐步收紧仍然超限（最近一条消息很长，或上限设得很低）：只留最近用户消息和
   // 最终助手回答，并按上限硬截断。字符上限与条数上限一定守住；token 上限在扣掉
   // 固定开销（系统提示词 + 框架文字）后还有余量时也守住，没有余量时发送最小片段并标记。
   const marker = Array.from(TRUNCATION_MARKER).length
-  const overheadTokens = estimateEnvelopeTokens(buildPredictionInput([], { turnFacts: limits?.turnFacts, conversationLanguage: limits?.conversationLanguage }), promptOptions) + 8
+  const overheadTokens = baseOverheadTokens + 8
   const roomChars = Math.floor(Math.max(0, targetTokens - overheadTokens) / 1.05)
   const budget = Math.max(MIN_EXCERPT_CHARS, Math.min(maxCodePoints, roomChars))
   const recentUser = recentUserTurn >= 0 ? turns[recentUserTurn].user : null
@@ -1546,8 +1562,11 @@ export function createSessionContextReader(options) {
     if (state === undefined) {
       state = {
         lastTurnEndSeq: 0,
+        lastTurnEndTurn: 0,
         lastTurnEndAt: 0,
         lastTurnEndCompleted: false,
+        lastAssistantSeq: 0,
+        lastAssistantTurn: 0,
         invalidatedAfter: false,
         currentTurn: 0,
         statsByTurn: new Map(),
@@ -1580,6 +1599,19 @@ export function createSessionContextReader(options) {
   function noteEvent(session, event) {
     if (session === null || session === undefined || event === null || typeof event !== 'object') return
     const state = getOrCreateLiveState(session)
+    if (event.type === 'assistant/message') {
+      const msg = event.data?.message
+      if (
+        typeof event.seq === 'number' && event.seq > 0 &&
+        event.data?.interrupted !== true &&
+        msg?.source?.kind === 'model' &&
+        textOfContent(msg?.content).trim() !== ''
+      ) {
+        state.lastAssistantSeq = event.seq
+        state.lastAssistantTurn = typeof event.data?.turn === 'number' ? event.data.turn : state.currentTurn
+      }
+      return
+    }
     if (event.type === 'turn/end') {
       state.lastTurnEndSeq = typeof event.seq === 'number' ? event.seq : 0
       state.lastTurnEndTurn = typeof event.data?.turn === 'number' ? event.data.turn : 0
@@ -2013,5 +2045,25 @@ export function createSessionContextReader(options) {
     return findHabitPhrases(userTexts, options)
   }
 
-  return { read, verifyAnchor, noteEvent, noteToolResult, habitPhrases, isResendWindowOpen: (completedAt) => completedAt > 0 && Date.now() - completedAt <= COMPLETION_RESEND_WINDOW_MS }
+  /** Construct the exact completed turn anchor observed from live session events (for zero-LLM speculative pre-warm). */
+  function lastCompletedAnchor(session) {
+    if (session === null || session === undefined) return null
+    const sessionId = typeof session.id === 'string' ? session.id : typeof session.sessionId === 'string' ? session.sessionId : ''
+    if (sessionId === '') return null
+    const state = liveStates.get(session)
+    if (state === undefined || state.invalidatedAfter || !state.lastTurnEndCompleted) return null
+    if (!Number.isSafeInteger(state.lastTurnEndSeq) || state.lastTurnEndSeq <= 0) return null
+    if (!Number.isSafeInteger(state.lastAssistantSeq) || state.lastAssistantSeq <= 0 || state.lastAssistantSeq >= state.lastTurnEndSeq) return null
+    const turn = Number.isSafeInteger(state.lastTurnEndTurn) && state.lastTurnEndTurn >= 0 ? state.lastTurnEndTurn : state.lastAssistantTurn
+    if (!Number.isSafeInteger(turn) || turn < 0) return null
+    if (state.lastAssistantTurn !== turn) return null
+    return {
+      sessionId,
+      turnId: `t${turn}a${state.lastAssistantSeq}`,
+      completedEventSeq: state.lastTurnEndSeq,
+      branchEpoch: 'v1',
+    }
+  }
+
+  return { read, verifyAnchor, noteEvent, noteToolResult, habitPhrases, lastCompletedAnchor, isResendWindowOpen: (completedAt) => completedAt > 0 && Date.now() - completedAt <= COMPLETION_RESEND_WINDOW_MS }
 }

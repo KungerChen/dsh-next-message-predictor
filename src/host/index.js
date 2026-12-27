@@ -198,12 +198,43 @@ export function apply(ctx, rawConfig) {
     },
   })
 
-  // Immediately cancel stale/keep-alive productions when a session advances (human user message, new turn, revert/compact/rewind/branch).
+  // Immediately cancel stale/keep-alive productions when a session advances, and schedule a 50ms deferred
+  // zero-LLM speculative context+route pre-warm when a turn completes cleanly so the client's triggerDelayMs
+  // hides context read & route prepare completely (0ms pre-LLM overhead!).
+  const prewarmTimers = new Map()
+  const cancelPrewarmTimer = (sessionId) => {
+    const t = prewarmTimers.get(sessionId)
+    if (t !== undefined) {
+      clearTimeout(t)
+      prewarmTimers.delete(sessionId)
+    }
+  }
   ctx.on('session/event', (session, event) => {
     try {
-      if (!isInvalidatingEvent(event)) return
       const sessionId = typeof session?.id === 'string' ? session.id : typeof session?.sessionId === 'string' ? session.sessionId : ''
-      if (sessionId !== '') service.invalidateSession(sessionId)
+      if (sessionId === '') return
+      if (isInvalidatingEvent(event)) {
+        cancelPrewarmTimer(sessionId)
+        service.invalidateSession(sessionId)
+        return
+      }
+      if (
+        event?.type === 'turn/end' &&
+        event.data?.reason?.kind === 'completed' &&
+        liveConfig.enabled === true &&
+        liveConfig.manualOnly !== true
+      ) {
+        const anchor = contextReader.lastCompletedAnchor?.(session)
+        if (anchor !== null && anchor !== undefined) {
+          cancelPrewarmTimer(sessionId)
+          const timer = setTimeout(() => {
+            prewarmTimers.delete(sessionId)
+            void service.prewarmTurn(sessionId, anchor).catch(() => {})
+          }, 50)
+          timer?.unref?.()
+          prewarmTimers.set(sessionId, timer)
+        }
+      }
     } catch {
       /* ignore */
     }
@@ -227,6 +258,8 @@ export function apply(ctx, rawConfig) {
 
   ctx.effect(
     () => () => {
+      for (const timer of prewarmTimers.values()) clearTimeout(timer)
+      prewarmTimers.clear()
       service.dispose()
     },
     'next-message-predictor: service',

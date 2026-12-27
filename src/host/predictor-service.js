@@ -188,6 +188,7 @@ export function createPredictorService(options) {
   const sessionState = options.sessionState != null ? upgradeSessionState(options.sessionState, { now }) : createSessionState({ now })
   const unsubscribeSessionState = sessionState.subscribe((sessionId, turn) => {
     registry.cancelWhere((owner) => owner?.sessionId === sessionId && (turn === '' || owner.turn === turn))
+    clearPrewarm(sessionId)
   })
   const contextReader = options.contextReader !== undefined && options.contextReader !== null ? options.contextReader : ABSENT_CONTEXT_READER
   const modelProvider = options.modelProvider !== undefined && options.modelProvider !== null ? options.modelProvider : null
@@ -221,6 +222,7 @@ export function createPredictorService(options) {
 
   let effective = normalizeConfig(options.config)
   let revision = configRevision(effective.config)
+  let lastCommittedRevision = revision
   let lastRoute = null
   // 调用方传入的是同一份配置的校验结果；合并去重，写入新配置后整体替换。
   let configErrors = [...new Set([...(Array.isArray(options.configErrors) ? options.configErrors : []), ...effective.errors])]
@@ -245,9 +247,50 @@ export function createPredictorService(options) {
    * 把它们告诉模型，避免换来换去还是同一句。
    */
   const offeredTexts = boundedMap(200)
+  /** Zero-LLM speculative turn/end pre-warm cache (context + route prepare only, max 8 sessions, 10s TTL). */
+  const MAX_PREWARM_ENTRIES = 8
+  const PREWARM_TTL_MS = 10_000
+  const prewarmCache = new Map()
+  const prewarmInflight = new Map()
   let configWriteQueue = Promise.resolve()
   let idleSweepTimer
   let disposed = false
+
+  function clearPrewarm(sessionId) {
+    if (sessionId === undefined) {
+      for (const entry of prewarmInflight.values()) {
+        try { entry.ac.abort() } catch { /* ignore */ }
+      }
+      prewarmInflight.clear()
+      prewarmCache.clear()
+      return
+    }
+    const inflight = prewarmInflight.get(sessionId)
+    if (inflight !== undefined) {
+      prewarmInflight.delete(sessionId)
+      try { inflight.ac.abort() } catch { /* ignore */ }
+    }
+    prewarmCache.delete(sessionId)
+  }
+
+  function prewarmStrategyKeyFor(config, rev) {
+    const strat = activeStrategy(config)
+    return [
+      rev,
+      strat.trimStrategy,
+      strat.promptVariant,
+      strat.maxPromptChars,
+      strat.turnFactsMode,
+      config.modelMode,
+      config.provider,
+      config.model,
+      config.reasoningEffort,
+      config.contextMessages,
+      config.maxContextCodePoints,
+      config.targetInputTokens,
+      config.redactSecrets === true ? 'r1' : 'r0',
+    ].join('\u0000')
+  }
 
   function sweepExpiredCaches() {
     const ts = now()
@@ -257,23 +300,30 @@ export function createPredictorService(options) {
         resultCache.delete(key)
       }
     }
+    const offeredDeletes = []
+    const offeredUpdates = []
     for (const [turnKey, raw] of offeredTexts.entries()) {
       if (!Array.isArray(raw)) {
-        offeredTexts.delete(turnKey)
+        offeredDeletes.push(turnKey)
         continue
       }
       const kept = raw.filter((e) => e && typeof e.expiresAt === 'number' && e.expiresAt > ts && (!e.suggestionId || offerStillValid(e.suggestionId)))
-      if (kept.length === 0) offeredTexts.delete(turnKey)
-      else if (kept.length !== raw.length) offeredTexts.set(turnKey, kept)
+      if (kept.length === 0) offeredDeletes.push(turnKey)
+      else if (kept.length !== raw.length) offeredUpdates.push([turnKey, kept])
     }
+    for (const turnKey of offeredDeletes) offeredTexts.delete(turnKey)
+    for (const [turnKey, kept] of offeredUpdates) offeredTexts.set(turnKey, kept)
     for (const [id] of offerMetaById.entries()) {
       if (!offerStillValid(id)) offerMetaById.delete(id)
+    }
+    for (const [sid, entry] of prewarmCache) {
+      if (entry.expiresAt <= ts) prewarmCache.delete(sid)
     }
   }
 
   function ensureIdleSweep() {
     if (disposed || idleSweepTimer !== undefined) return
-    if (resultCache.size === 0 && offeredTexts.size === 0 && requestMemory.size === 0 && offerMetaById.size === 0) return
+    if (resultCache.size === 0 && offeredTexts.size === 0 && requestMemory.size === 0 && offerMetaById.size === 0 && prewarmCache.size === 0) return
     idleSweepTimer = setTimeout(() => {
       idleSweepTimer = undefined
       if (disposed) return
@@ -281,6 +331,148 @@ export function createPredictorService(options) {
       ensureIdleSweep()
     }, 60 * 1000)
     idleSweepTimer?.unref?.()
+  }
+
+  /**
+   * Speculatively pre-read context & prepare route right after `turn/end` (0 LLM calls, 0 ledger writes).
+   * Strictly bounded (8 entries, 10s TTL) and aborted/evicted on any session invalidation or config change.
+   */
+  function prewarmTurn(sessionId, anchor) {
+    if (disposed || typeof sessionId !== 'string' || sessionId === '' || anchor == null) return Promise.resolve(false)
+    const config = effective.config
+    if (config.enabled !== true || config.manualOnly === true || isFixedTestMode(config)) return Promise.resolve(false)
+    if (anchor.sessionId !== sessionId || typeof anchor.turnId !== 'string' || !Number.isSafeInteger(anchor.completedEventSeq) || anchor.completedEventSeq <= 0) {
+      return Promise.resolve(false)
+    }
+    const sessionAllowed = adapter.sessionManageable ?? adapter.sessionKnown
+    if (typeof sessionAllowed === 'function' && sessionAllowed(sessionId) !== true) return Promise.resolve(false)
+    if (sessionState.snapshot(sessionId, '').paused) return Promise.resolve(false)
+    const rev = revision
+    const strat = activeStrategy(config)
+    const strategyKey = prewarmStrategyKeyFor(config, rev)
+    const existing = prewarmCache.get(sessionId)
+    if (
+      existing !== undefined &&
+      existing.turnId === anchor.turnId &&
+      existing.completedEventSeq === anchor.completedEventSeq &&
+      existing.strategyKey === strategyKey &&
+      existing.expiresAt > now()
+    ) {
+      return Promise.resolve(true)
+    }
+    clearPrewarm(sessionId)
+    const ac = new AbortController()
+    const timeoutSig = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(4000) : undefined
+    const prewarmSignal = timeoutSig === undefined ? ac.signal : AbortSignal.any([ac.signal, timeoutSig])
+    const basePromptOptions = { candidates: 1, variant: strat.promptVariant, maxChars: strat.maxPromptChars }
+    const longOutputFloor = (Number(config.maxSuggestionGraphemes) || 60) > 60
+      ? Math.min(512, Math.ceil((Number(config.maxSuggestionGraphemes) || 60) * 1.6))
+      : 0
+    const baseOutputCap = Math.max(Number(config.maxOutputTokens) || 0, longOutputFloor)
+    const callConfig = baseOutputCap !== (Number(config.maxOutputTokens) || 0)
+      ? { ...config, maxOutputTokens: baseOutputCap }
+      : config
+    const record = { sessionId, turnId: anchor.turnId, completedEventSeq: anchor.completedEventSeq, revision: rev, strategyKey, ac, promise: null }
+    const promise = (async () => {
+      try {
+        const verification = await contextReader.verifyAnchor(anchor)
+        if (!verification.ok || prewarmSignal.aborted || disposed || rev !== revision) return null
+        let eagerPrep = null
+        let eagerRouteKey = ''
+        if (typeof modelProvider?.prepareOnly === 'function') {
+          let hintSelection
+          if (config.modelMode === 'session') {
+            try {
+              const liveSess = getSession(sessionId)
+              const reqCtx = typeof liveSess?.requestContext === 'function' ? liveSess.requestContext() : null
+              const p = reqCtx?.provider ?? reqCtx?.modelSelection?.provider
+              const m = reqCtx?.model ?? reqCtx?.modelSelection?.model
+              if (typeof p === 'string' && p !== '' && p !== 'deepseek-chat-export' && typeof m === 'string' && m !== '') {
+                hintSelection = { provider: p, model: m }
+              }
+            } catch { /* ignore */ }
+          }
+          if (config.modelMode === 'fixed' || hintSelection !== undefined) {
+            const earlyRoute = modelProvider.resolveRoute(config, hintSelection)
+            if (earlyRoute.ok === true) {
+              eagerRouteKey = `${earlyRoute.provider}\u0000${earlyRoute.model}\u0000${earlyRoute.reasoningEffort ?? ''}`
+              eagerPrep = Promise.resolve(modelProvider.prepareOnly({
+                route: earlyRoute,
+                sessionSelection: hintSelection,
+                config: callConfig,
+                signal: prewarmSignal,
+                allowFallback: false,
+              })).catch(() => null)
+            }
+          }
+        }
+        const context = await contextReader.read(anchor, config, verification, prewarmSignal, {
+          trimStrategy: strat.trimStrategy,
+          promptOptions: basePromptOptions,
+          turnFactsMode: strat.turnFactsMode,
+        })
+        if (!context?.ok || prewarmSignal.aborted || disposed || rev !== revision || !verification.isCurrent()) return null
+        const resolvedRoute = modelProvider.resolveRoute(config, context.modelSelection)
+        let preparedHandle = null
+        let route = resolvedRoute.ok === true ? resolvedRoute : null
+        let modelWindow = 0
+        if (resolvedRoute.ok === true && typeof modelProvider?.prepareOnly === 'function') {
+          const resolvedKey = `${resolvedRoute.provider}\u0000${resolvedRoute.model}\u0000${resolvedRoute.reasoningEffort ?? ''}`
+          let prep = eagerPrep !== null && eagerRouteKey === resolvedKey ? await eagerPrep : null
+          const nonFallbackFail = prep !== null && prep.ok !== true && (
+            (typeof prep.reason === 'string' && prep.reason.includes('unsupported-reasoning-effort') && resolvedRoute.source === 'fixed') ||
+            prep.reason === 'cancelled' ||
+            prep.reason === 'llm-service-unavailable'
+          )
+          if (!nonFallbackFail && (prep === null || prep.ok !== true) && !prewarmSignal.aborted) {
+            prep = await modelProvider.prepareOnly({
+              route: resolvedRoute,
+              sessionSelection: context.modelSelection,
+              config: callConfig,
+              signal: prewarmSignal,
+              allowFallback: true,
+            }).catch(() => null)
+          }
+          if (prep?.ok === true) {
+            preparedHandle = prep
+            route = prep.route
+            if (Number.isFinite(prep.modelInfo?.contextWindow) && prep.modelInfo.contextWindow > 0) {
+              modelWindow = prep.modelInfo.contextWindow
+            }
+          }
+        }
+        if (prewarmSignal.aborted || disposed || rev !== revision || !verification.isCurrent() || sessionState.snapshot(sessionId, '').paused) {
+          return null
+        }
+        const cached = {
+          sessionId,
+          turnId: anchor.turnId,
+          completedEventSeq: anchor.completedEventSeq,
+          revision: rev,
+          strategyKey,
+          maxOutputTokens: callConfig.maxOutputTokens,
+          context,
+          preparedHandle,
+          route,
+          modelWindow,
+          expiresAt: now() + PREWARM_TTL_MS,
+        }
+        prewarmCache.delete(sessionId)
+        prewarmCache.set(sessionId, cached)
+        while (prewarmCache.size > MAX_PREWARM_ENTRIES) {
+          prewarmCache.delete(prewarmCache.keys().next().value)
+        }
+        ensureIdleSweep()
+        return cached
+      } catch {
+        return null
+      } finally {
+        if (prewarmInflight.get(sessionId) === record) prewarmInflight.delete(sessionId)
+      }
+    })()
+    record.promise = promise
+    prewarmInflight.set(sessionId, record)
+    return promise.then((entry) => entry !== null)
   }
 
   diagnostics.record('service-ready', {
@@ -619,6 +811,49 @@ export function createPredictorService(options) {
       : baseOutputCap !== (Number(config.maxOutputTokens) || 0)
         ? { ...config, maxOutputTokens: baseOutputCap }
         : config
+    // Check zero-LLM speculative turn/end pre-warm cache (or join an in-flight pre-warm for the exact same anchor).
+    const prewarmStrategyKey = prewarmStrategyKeyFor(config, revision)
+    let prewarmHit = prewarmCache.get(request.anchor.sessionId) ?? null
+    if (
+      prewarmHit !== null &&
+      (prewarmHit.turnId !== request.anchor.turnId ||
+        prewarmHit.completedEventSeq !== request.anchor.completedEventSeq ||
+        prewarmHit.strategyKey !== prewarmStrategyKey ||
+        prewarmHit.expiresAt <= now())
+    ) {
+      prewarmHit = null
+    }
+    if (prewarmHit === null) {
+      const inflightPrewarm = prewarmInflight.get(request.anchor.sessionId)
+      if (
+        inflightPrewarm !== undefined &&
+        inflightPrewarm.turnId === request.anchor.turnId &&
+        inflightPrewarm.completedEventSeq === request.anchor.completedEventSeq &&
+        inflightPrewarm.strategyKey === prewarmStrategyKey
+      ) {
+        let onAbort
+        const joinedPrewarm = await Promise.race([
+          inflightPrewarm.promise,
+          new Promise((resolve) => {
+            if (combinedSignal?.aborted) { resolve(null); return }
+            onAbort = () => resolve(null)
+            combinedSignal?.addEventListener('abort', onAbort, { once: true })
+          }),
+        ]).finally(() => {
+          if (onAbort !== undefined) combinedSignal?.removeEventListener('abort', onAbort)
+        })
+        if (joinedPrewarm !== null && joinedPrewarm.expiresAt > now() && verification.isCurrent()) {
+          prewarmHit = joinedPrewarm
+        }
+      }
+    }
+    if (timeoutSignal?.aborted && !signal?.aborted) {
+      diagnostics.count('unavailable')
+      diagnostics.record('context-timeout', { elapsedMs: Date.now() - started })
+      return { kind: 'unavailable', reason: 'timeout' }
+    }
+    reason = invalidated()
+    if (reason) return { kind: RESULT_STALE, reason }
     // Overlap route prepareOnly() with contextReader.read() for BOTH fixed mode AND live session mode
     // (skipping synthetic `deepseek-chat-export`), using a child AbortController so abandoned prep aborts cleanly.
     let eagerPrep = null
@@ -629,43 +864,49 @@ export function createPredictorService(options) {
         try { eagerAbort.abort() } catch { /* ignore */ }
       }
     }
-    if (typeof modelProvider.prepareOnly === 'function') {
-      let hintSelection
-      if (config.modelMode === 'session') {
-        try {
-          const liveSess = getSession(request.anchor.sessionId)
-          const reqCtx = typeof liveSess?.requestContext === 'function' ? liveSess.requestContext() : null
-          const p = reqCtx?.provider ?? reqCtx?.modelSelection?.provider
-          const m = reqCtx?.model ?? reqCtx?.modelSelection?.model
-          if (typeof p === 'string' && p !== '' && p !== 'deepseek-chat-export' && typeof m === 'string' && m !== '') {
-            hintSelection = { provider: p, model: m }
+    let context
+    if (prewarmHit !== null && verification.isCurrent()) {
+      context = prewarmHit.context
+      diagnostics.count('prewarmHits')
+    } else {
+      if (typeof modelProvider.prepareOnly === 'function') {
+        let hintSelection
+        if (config.modelMode === 'session') {
+          try {
+            const liveSess = getSession(request.anchor.sessionId)
+            const reqCtx = typeof liveSess?.requestContext === 'function' ? liveSess.requestContext() : null
+            const p = reqCtx?.provider ?? reqCtx?.modelSelection?.provider
+            const m = reqCtx?.model ?? reqCtx?.modelSelection?.model
+            if (typeof p === 'string' && p !== '' && p !== 'deepseek-chat-export' && typeof m === 'string' && m !== '') {
+              hintSelection = { provider: p, model: m }
+            }
+          } catch { /* fallback to post-read resolve */ }
+        }
+        if (config.modelMode === 'fixed' || hintSelection !== undefined) {
+          const earlyRoute = modelProvider.resolveRoute(config, hintSelection)
+          if (earlyRoute.ok === true) {
+            eagerRouteKey = `${earlyRoute.provider}\u0000${earlyRoute.model}\u0000${earlyRoute.reasoningEffort ?? ''}`
+            eagerAbort = new AbortController()
+            const eagerSignal = combinedSignal === undefined ? eagerAbort.signal : AbortSignal.any([combinedSignal, eagerAbort.signal])
+            eagerPrep = Promise.resolve(
+              modelProvider.prepareOnly({
+                route: earlyRoute,
+                sessionSelection: hintSelection,
+                config: callConfig,
+                signal: eagerSignal,
+                allowFallback: false,
+              }),
+            ).catch(() => null)
           }
-        } catch { /* fallback to post-read resolve */ }
-      }
-      if (config.modelMode === 'fixed' || hintSelection !== undefined) {
-        const earlyRoute = modelProvider.resolveRoute(config, hintSelection)
-        if (earlyRoute.ok === true) {
-          eagerRouteKey = `${earlyRoute.provider}\u0000${earlyRoute.model}\u0000${earlyRoute.reasoningEffort ?? ''}`
-          eagerAbort = new AbortController()
-          const eagerSignal = combinedSignal === undefined ? eagerAbort.signal : AbortSignal.any([combinedSignal, eagerAbort.signal])
-          eagerPrep = Promise.resolve(
-            modelProvider.prepareOnly({
-              route: earlyRoute,
-              sessionSelection: hintSelection,
-              config: callConfig,
-              signal: eagerSignal,
-              allowFallback: false,
-            }),
-          ).catch(() => null)
         }
       }
+      // 1) 权威上下文（受统一 timeoutMs 保护，避免卡死并发槽）。
+      context = await contextReader.read(request.anchor, config, verification, combinedSignal, {
+        trimStrategy: strat.trimStrategy,
+        promptOptions: basePromptOptions,
+        turnFactsMode: strat.turnFactsMode,
+      })
     }
-    // 1) 权威上下文（受统一 timeoutMs 保护，避免卡死并发槽）。
-    const context = await contextReader.read(request.anchor, config, verification, combinedSignal, {
-      trimStrategy: strat.trimStrategy,
-      promptOptions: basePromptOptions,
-      turnFactsMode: strat.turnFactsMode,
-    })
     if (timeoutSignal?.aborted && !signal?.aborted) {
       abortEager()
       diagnostics.count('unavailable')
@@ -706,39 +947,50 @@ export function createPredictorService(options) {
     let route = resolvedRoute
     let modelWindow = 0
     if (typeof modelProvider.prepareOnly === 'function') {
-      const resolvedKey = `${resolvedRoute.provider}\u0000${resolvedRoute.model}\u0000${resolvedRoute.reasoningEffort ?? ''}`
-      let prep = null
-      if (eagerPrep !== null && eagerRouteKey === resolvedKey) {
-        prep = await eagerPrep
+      if (
+        prewarmHit !== null &&
+        prewarmHit.preparedHandle?.ok === true &&
+        prewarmHit.maxOutputTokens === callConfig.maxOutputTokens &&
+        prewarmHit.route !== null
+      ) {
+        preparedHandle = prewarmHit.preparedHandle
+        route = prewarmHit.route
+        modelWindow = prewarmHit.modelWindow
       } else {
-        abortEager()
-      }
-      const nonFallbackEagerFail = prep !== null && prep.ok !== true && (
-        (typeof prep.reason === 'string' && prep.reason.includes('unsupported-reasoning-effort') && resolvedRoute.source !== 'fixed') ||
-        prep.reason === 'cancelled' ||
-        prep.reason === 'llm-service-unavailable'
-      )
-      if (!nonFallbackEagerFail && (prep === null || prep.ok !== true)) {
-        prep = await modelProvider.prepareOnly({
-          route: resolvedRoute,
-          sessionSelection: context.modelSelection,
-          config: callConfig,
-          signal: combinedSignal,
-          allowFallback: true,
-        })
-      }
-      if (timeoutSignal?.aborted && !signal?.aborted) {
-        diagnostics.count('unavailable')
-        return { kind: 'unavailable', reason: 'timeout' }
-      }
-      if (!prep.ok) {
-        diagnostics.count('unavailable')
-        return { kind: 'unavailable', reason: prep.reason }
-      }
-      preparedHandle = prep
-      route = prep.route
-      if (Number.isFinite(prep.modelInfo?.contextWindow) && prep.modelInfo.contextWindow > 0) {
-        modelWindow = prep.modelInfo.contextWindow
+        const resolvedKey = `${resolvedRoute.provider}\u0000${resolvedRoute.model}\u0000${resolvedRoute.reasoningEffort ?? ''}`
+        let prep = null
+        if (eagerPrep !== null && eagerRouteKey === resolvedKey) {
+          prep = await eagerPrep
+        } else {
+          abortEager()
+        }
+        const nonFallbackEagerFail = prep !== null && prep.ok !== true && (
+          (typeof prep.reason === 'string' && prep.reason.includes('unsupported-reasoning-effort') && resolvedRoute.source === 'fixed') ||
+          prep.reason === 'cancelled' ||
+          prep.reason === 'llm-service-unavailable'
+        )
+        if (!nonFallbackEagerFail && (prep === null || prep.ok !== true)) {
+          prep = await modelProvider.prepareOnly({
+            route: resolvedRoute,
+            sessionSelection: context.modelSelection,
+            config: callConfig,
+            signal: combinedSignal,
+            allowFallback: true,
+          })
+        }
+        if (timeoutSignal?.aborted && !signal?.aborted) {
+          diagnostics.count('unavailable')
+          return { kind: 'unavailable', reason: 'timeout' }
+        }
+        if (!prep.ok) {
+          diagnostics.count('unavailable')
+          return { kind: 'unavailable', reason: prep.reason }
+        }
+        preparedHandle = prep
+        route = prep.route
+        if (Number.isFinite(prep.modelInfo?.contextWindow) && prep.modelInfo.contextWindow > 0) {
+          modelWindow = prep.modelInfo.contextWindow
+        }
       }
     }
     // “换一条”：仅取同一回合内仍未过期且宿主仍认可有效的模型候选（N04 / N18 / R10 / R44）。
@@ -1300,6 +1552,7 @@ export function createPredictorService(options) {
       if (!alreadyRecorded) {
         const origin = offerId !== '' ? offerMetaById.get(offerId) : undefined
         if (origin !== undefined) {
+          offerMetaById.delete(offerId)
           recordResult(result, origin.request, origin.dispatchKey, origin.startedAt, origin.meta, { cached: false })
         } else {
           recordResult(result, request, dispatchKey, requestStartedAt, meta, extra)
@@ -1385,6 +1638,7 @@ export function createPredictorService(options) {
         }
         if (typeof offerResult.suggestionId === 'string' && offerResult.suggestionId !== '' && !recordedOfferIds.has(offerResult.suggestionId)) {
           const origin = offerMetaById.get(offerResult.suggestionId)
+          if (origin !== undefined) offerMetaById.delete(offerResult.suggestionId)
           recordResult(
             offerResult,
             origin?.request ?? prodOwner?.request ?? request,
@@ -1673,7 +1927,7 @@ export function createPredictorService(options) {
       case OPERATION_CONFIG_GET:
         return operationResult(operation, { ...currentConfigStatus(), restarted: false })
       case OPERATION_CONFIG_SET:
-        return handleConfigSet(body)
+        return handleConfigSet(body, signal)
       default:
         diagnostics.count('requestsRejected')
         return operationError(operation === '' ? 'unknown' : operation, 'unknown-operation', 'unsupported operation', 400)
@@ -2008,24 +2262,25 @@ export function createPredictorService(options) {
     }
   }
 
-  function handleConfigSet(body) {
-    const pending = configWriteQueue.then(() => runConfigSet(body))
+  function handleConfigSet(body, signal) {
+    const pending = configWriteQueue.then(() => runConfigSet(body, signal))
     configWriteQueue = pending.catch(() => {})
     return pending
   }
 
-  async function runConfigSet(body) {
-    if (disposed) return operationError(OPERATION_CONFIG_SET, 'disposed', 'plugin is not active')
+  async function runConfigSet(body, signal) {
+    if (signal?.aborted) return operationError(OPERATION_CONFIG_SET, 'cancelled', 'request aborted before write')
     const sanitized = sanitizeConfigPatch(body.patch)
     if (!sanitized.ok) {
       diagnostics.count('requestsRejected')
       return operationError(OPERATION_CONFIG_SET, 'invalid-config', sanitized.error, 400)
     }
     if (body.expectedConfigRevision !== undefined) {
-      if (!isSessionRevision(body.expectedConfigRevision) || body.expectedConfigRevision !== revision) {
+      if (!isSessionRevision(body.expectedConfigRevision) || body.expectedConfigRevision !== lastCommittedRevision) {
         return operationError(OPERATION_CONFIG_SET, 'config-changed', 'configuration changed before this save', 409)
       }
     }
+    if (disposed) return operationError(OPERATION_CONFIG_SET, 'disposed', 'plugin is not active')
     diagnostics.record('config-write', { fields: Object.keys(sanitized.patch).join(',') })
     if (adapter.configEditorAvailable !== true) {
       return operationError(OPERATION_CONFIG_SET, 'config-editor-unavailable', 'this composition cannot persist plugin config')
@@ -2037,11 +2292,15 @@ export function createPredictorService(options) {
     }
     const candidate = normalizeConfig(persisted.config)
     const nextRevision = configRevision(candidate.config)
+    // Track committed revision even if configEditor.edit() disposed this fiber so queued concurrent CAS
+    // writes return 409 config-changed instead of a generic disposed error.
+    lastCommittedRevision = nextRevision
     // DSH normally restarts (disposes) this plugin fiber INSIDE configEditor.edit().
     // Skip mutating the disposed instance, but still return the successful saved config to the caller!
     if (!disposed) {
       if (nextRevision !== revision) {
         lastRoute = null
+        clearPrewarm()
         registry.cancelWhere(() => true)
         resultCache.clear()
         offeredTexts.clear()
@@ -2117,6 +2376,7 @@ export function createPredictorService(options) {
   /** Cancel live/keep-alive productions and evict stale session caches when a session advances. */
   function invalidateSession(sessionId) {
     if (typeof sessionId !== 'string' || sessionId === '') return
+    clearPrewarm(sessionId)
     registry.cancelWhere((owner) => owner?.sessionId === sessionId)
     sessionState.invalidateSessionOffers?.(sessionId)
     const prefix = `${sessionId}\u0000`
@@ -2138,6 +2398,7 @@ export function createPredictorService(options) {
       clearTimeout(idleSweepTimer)
       idleSweepTimer = undefined
     }
+    clearPrewarm()
     unsubscribeSessionState()
     registry.dispose()
     resultCache.clear()
@@ -2148,7 +2409,7 @@ export function createPredictorService(options) {
     diagnostics.record('service-dispose')
   }
 
-  return { handle, statusValue, invalidateSession, dispose, get revision() { return revision } }
+  return { handle, statusValue, invalidateSession, prewarmTurn, dispose, get revision() { return revision } }
 }
 
 /**

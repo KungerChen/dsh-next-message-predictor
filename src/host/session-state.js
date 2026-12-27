@@ -16,15 +16,38 @@ const MAX_SEND_CLAIMS = 65536
  */
 export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = MAX_ACTIVE_OFFER_GROUPS } = {}) {
   if (state == null || typeof state !== 'object') return createSessionState({ now, maxActiveOffers })
-  if (typeof state.isOfferValid === 'function' && typeof state.activeOfferCount === 'function') return state
+  if (
+    typeof state.isOfferValid === 'function' &&
+    typeof state.activeOfferCount === 'function' &&
+    typeof state.invalidateSessionOffers === 'function'
+  ) {
+    return state
+  }
   const tracked = new Map()
+  const invalidatedEpochs = new Map()
+  const offerEpochs = new Map()
   const offerLimit = Number.isInteger(maxActiveOffers) && maxActiveOffers > 0 ? maxActiveOffers : MAX_ACTIVE_OFFER_GROUPS
   const origRegister = typeof state.registerOffer === 'function' ? state.registerOffer.bind(state) : null
   const origSnapshot = typeof state.snapshot === 'function' ? state.snapshot.bind(state) : null
+  const origIsOfferValid = typeof state.isOfferValid === 'function' ? state.isOfferValid.bind(state) : null
+  const origSendableOffer = typeof state.sendableOffer === 'function' ? state.sendableOffer.bind(state) : null
+  const origFinishOffer = typeof state.finishOffer === 'function' ? state.finishOffer.bind(state) : null
+  const isInvalidated = (suggestionId, sessionId) => {
+    const stamped = offerEpochs.get(suggestionId)
+    if (stamped === undefined) {
+      return typeof sessionId === 'string' && sessionId !== '' && (invalidatedEpochs.get(sessionId) ?? 0) > 0
+    }
+    const sid = sessionId ?? stamped.sessionId
+    const curEpoch = invalidatedEpochs.get(sid) ?? 0
+    return stamped.epoch < curEpoch
+  }
   const pruneTracked = () => {
     const ts = now()
     for (const [id, entry] of tracked) {
       if (entry.expiresAt <= ts) tracked.delete(id)
+    }
+    for (const [id, entry] of offerEpochs) {
+      if (entry.expiresAt <= ts) offerEpochs.delete(id)
     }
   }
   if (origRegister !== null) {
@@ -36,7 +59,10 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
           const oldestId = tracked.keys().next().value
           if (oldestId === undefined) break
           tracked.delete(oldestId)
+          offerEpochs.delete(oldestId)
         }
+        const epoch = invalidatedEpochs.get(sessionId) ?? 0
+        offerEpochs.set(offer.suggestionId, { sessionId, epoch, expiresAt: offer.expiresAt })
         tracked.set(offer.suggestionId, {
           sessionId,
           turn,
@@ -48,8 +74,14 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
       return ok
     }
   }
-  if (typeof state.isOfferValid !== 'function') {
+  if (origIsOfferValid !== null) {
     state.isOfferValid = function isOfferValid(suggestionId, sessionId) {
+      if (isInvalidated(suggestionId, sessionId)) return false
+      return origIsOfferValid(suggestionId, sessionId)
+    }
+  } else {
+    state.isOfferValid = function isOfferValid(suggestionId, sessionId) {
+      if (isInvalidated(suggestionId, sessionId)) return false
       const offer = tracked.get(suggestionId)
       if (offer === undefined) return false
       if (sessionId !== undefined && offer.sessionId !== sessionId) return false
@@ -65,18 +97,32 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
       return true
     }
   }
+  if (origSendableOffer !== null) {
+    state.sendableOffer = function sendableOffer(suggestionId, sessionId, expected, configRevision) {
+      if (isInvalidated(suggestionId, sessionId)) return null
+      return origSendableOffer(suggestionId, sessionId, expected, configRevision)
+    }
+  }
+  if (origFinishOffer !== null) {
+    state.finishOffer = function finishOffer(suggestionId, sessionId, event) {
+      if (isInvalidated(suggestionId, sessionId)) return null
+      return origFinishOffer(suggestionId, sessionId, event)
+    }
+  }
   if (typeof state.activeOfferCount !== 'function') {
     state.activeOfferCount = function activeOfferCount() {
       pruneTracked()
       return tracked.size
     }
   }
-  if (typeof state.invalidateSessionOffers !== 'function') {
-    state.invalidateSessionOffers = function invalidateSessionOffers(sessionId) {
-      if (typeof sessionId !== 'string' || sessionId === '') return
-      for (const [id, entry] of tracked) {
-        if (entry.sessionId === sessionId) tracked.delete(id)
-      }
+  state.invalidateSessionOffers = function invalidateSessionOffers(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    invalidatedEpochs.set(sessionId, (invalidatedEpochs.get(sessionId) ?? 0) + 1)
+    while (invalidatedEpochs.size > MAX_PAUSE_SESSIONS) {
+      invalidatedEpochs.delete(invalidatedEpochs.keys().next().value)
+    }
+    for (const [id, entry] of tracked) {
+      if (entry.sessionId === sessionId) tracked.delete(id)
     }
   }
   return state
@@ -182,16 +228,22 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
     const key = terminalKey(sessionId, turn)
     const previous = terminals.get(key)
     if (previous === undefined && terminals.size >= MAX_TERMINALS) {
-      // Evict oldest inactive terminal entry without a live projected offer so long-lived hosts never deadlock at 4096 turns.
+      // 3-pass eviction protecting `accepted` turns until last resort so high-volume unaccepted
+      // sessions never evict a recently accepted turn before its TTL expires.
       const liveTurnKeys = new Set()
       for (const o of projectedOffers.values()) {
         if (o.expiresAt > timestamp) liveTurnKeys.add(terminalKey(o.sessionId, o.turn))
       }
-      for (const oldKey of terminals.keys()) {
-        if (!liveTurnKeys.has(oldKey)) {
+      for (const pass of ['blank', 'dismissed', 'any']) {
+        for (const [oldKey, entry] of terminals) {
+          if (liveTurnKeys.has(oldKey)) continue
+          const ev = entry?.event ?? ''
+          if (pass === 'blank' && ev !== '') continue
+          if (pass === 'dismissed' && ev !== 'dismissed') continue
           terminals.delete(oldKey)
           if (terminals.size < MAX_TERMINALS) break
         }
+        if (terminals.size < MAX_TERMINALS) break
       }
       if (terminals.size >= MAX_TERMINALS) return false
     }
@@ -300,6 +352,7 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
     const concurrentAcceptance = event === 'accepted' && previous?.event === 'dismissed' &&
       previous.previousRevision === offer.turnRevision && previous.pauseRevision === offer.pauseRevision
     if (current.turnRevision !== offer.turnRevision && !concurrentAcceptance) return null
+    terminals.delete(key)
     terminals.set(key, {
       event, revision: ++sequence, previousRevision: offer.turnRevision, pauseRevision: offer.pauseRevision,
       expiresAt: Math.max(previous?.expiresAt ?? 0, now() + OFFER_TTL_MS),

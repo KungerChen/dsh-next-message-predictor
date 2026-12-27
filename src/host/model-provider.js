@@ -133,6 +133,7 @@ export function createModelProvider(deps) {
           (fallback.provider !== route.provider || fallback.model !== route.model)
         ) {
           onEvent({ kind: 'route-fallback', from: `${route.provider}/${route.model}`, to: `${fallback.provider}/${fallback.model}` })
+          resolvedModelInfo = undefined
           try {
             prepared = await llm.prepareCall({ provider: fallback.provider, model: fallback.model, maxTokens }, signal, (controls, model) => {
               resolvedModelInfo = model
@@ -217,6 +218,71 @@ export function createModelProvider(deps) {
     let failure
     let sawToolCall = false
     let toolCallChunks = 0
+    let streamInvalidReason = ''
+    // Lightweight incremental JSON structure scanner for fail-fast abort on runaway/prose streams.
+    // Valid JSON (and fenced JSON) streams are NEVER aborted early so providers always emit final usage!
+    const MAX_STREAM_CHARS = 8192
+    let scanPos = 0
+    let scanStarted = false
+    let scanFenced = false
+    let scanDepth = 0
+    let scanInStr = false
+    let scanEsc = false
+    let scanClosedAt = -1
+    const checkStreamValidity = () => {
+      if (text.length > MAX_STREAM_CHARS) return 'output-response-too-large'
+      if (!scanStarted) {
+        const leading = text.replace(/^[\uFEFF\s]+/u, '')
+        if (leading === '') return ''
+        if (leading.startsWith('```')) {
+          scanFenced = true
+          const nl = leading.indexOf('\n')
+          if (nl < 0) return ''
+          const afterFence = leading.slice(nl + 1).replace(/^\s+/u, '')
+          if (afterFence === '') return ''
+          if (afterFence[0] !== '{') {
+            return afterFence.length >= 8 ? 'output-invalid-json' : ''
+          }
+          scanStarted = true
+          scanPos = text.length - afterFence.length
+        } else if (leading[0] === '`') {
+          // Wait up to 3 chars in case a ```json fence is arriving one char per delta.
+          if (leading.length < 3 && /^`{1,2}$/u.test(leading)) return ''
+          return leading.length >= 8 ? 'output-invalid-json' : ''
+        } else if (leading[0] !== '{') {
+          return leading.length >= 8 ? 'output-invalid-json' : ''
+        } else {
+          scanStarted = true
+          scanPos = text.length - leading.length
+        }
+      }
+      if (scanClosedAt < 0) {
+        for (; scanPos < text.length; scanPos += 1) {
+          const ch = text[scanPos]
+          if (scanInStr) {
+            if (scanEsc) { scanEsc = false }
+            else if (ch === '\\') { scanEsc = true }
+            else if (ch === '"') { scanInStr = false }
+          } else if (ch === '"') {
+            scanInStr = true
+          } else if (ch === '{') {
+            scanDepth += 1
+          } else if (ch === '}') {
+            scanDepth -= 1
+            if (scanDepth === 0) {
+              scanClosedAt = scanPos
+              scanPos += 1
+              break
+            }
+          }
+        }
+      }
+      if (scanClosedAt >= 0 && !scanFenced) {
+        const trailing = text.slice(scanClosedAt + 1).replace(/\s+/gu, '')
+        if (trailing.length > 8) return 'output-invalid-json'
+      }
+      return ''
+    }
     const streamAbort = new AbortController()
     const streamSignal = signal !== undefined && signal !== null
       ? AbortSignal.any([signal, streamAbort.signal])
@@ -243,8 +309,15 @@ export function createModelProvider(deps) {
             streamAbort.abort()
             break
           }
-        } else if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
-        else if (chunk.type === 'usage' && chunk.usage) {
+        } else if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+          text += chunk.text
+          const invalid = checkStreamValidity()
+          if (invalid !== '') {
+            streamInvalidReason = invalid
+            streamAbort.abort()
+            break
+          }
+        } else if (chunk.type === 'usage' && chunk.usage) {
           const hasPositive = ['inputTokens', 'outputTokens', 'reasoningTokens', 'cacheReadTokens', 'cacheWriteTokens']
             .some((field) => Number.isFinite(chunk.usage[field]) && chunk.usage[field] > 0)
           const hasExplicitCacheZero = chunk.usage.cacheReadTokens === 0 || chunk.usage.cacheWriteTokens === 0
@@ -261,9 +334,25 @@ export function createModelProvider(deps) {
         }
       }
     } catch (error) {
+      if (streamInvalidReason !== '') {
+        const elapsedMs = Date.now() - started
+        onEvent({ kind: 'llm-failfast', callId, reason: streamInvalidReason, elapsedMs })
+        return {
+          kind: 'abstain',
+          reason: streamInvalidReason,
+          dispatched: true,
+          callId,
+          route: actualRoute,
+          plannedRoute,
+          effort,
+          ...(usage !== undefined ? { partialUsage: usage } : {}),
+          finishKind: 'aborted',
+          observedOutputTokens: estimateTokens(text),
+          elapsedMs,
+        }
+      }
       if (sawToolCall) {
         const elapsedMs = Date.now() - started
-        const normalizedUsage = usage !== undefined ? normalizeAdapterUsage(usage, { mode: call.usageMode }) : undefined
         return {
           kind: 'abstain',
           reason: 'tool-call-in-prediction',
@@ -272,8 +361,7 @@ export function createModelProvider(deps) {
           route: actualRoute,
           plannedRoute,
           effort,
-          usage,
-          normalizedUsage,
+          ...(usage !== undefined ? { partialUsage: usage } : {}),
           finishKind: 'aborted',
           observedOutputTokens: estimateTokens(text),
           elapsedMs,
@@ -298,8 +386,25 @@ export function createModelProvider(deps) {
     }
     const elapsedMs = Date.now() - started
     const normalizedUsage = usage !== undefined ? normalizeAdapterUsage(usage, { mode: call.usageMode }) : undefined
+    if (streamInvalidReason !== '') {
+      onEvent({ kind: 'llm-failfast', callId, reason: streamInvalidReason, elapsedMs })
+      return {
+        kind: 'abstain',
+        reason: streamInvalidReason,
+        dispatched: true,
+        callId,
+        route: actualRoute,
+        plannedRoute,
+        effort,
+        ...(usage !== undefined ? { partialUsage: usage } : {}),
+        finishKind: 'aborted',
+        observedOutputTokens: estimateTokens(text),
+        elapsedMs,
+      }
+    }
     onEvent({ kind: 'llm-finish', callId, finish: finishKind, elapsedMs, usage: usage === undefined ? 'unknown' : 'reported' })
     if (sawToolCall) {
+      const toolAborted = finishKind !== 'stop'
       return {
         kind: 'abstain',
         reason: 'tool-call-in-prediction',
@@ -308,9 +413,10 @@ export function createModelProvider(deps) {
         route: actualRoute,
         plannedRoute,
         effort,
-        usage,
-        normalizedUsage,
-        finishKind,
+        ...(toolAborted
+          ? (usage !== undefined ? { partialUsage: usage } : {})
+          : { usage, normalizedUsage }),
+        finishKind: toolAborted ? (finishKind === 'missing' ? 'aborted' : finishKind) : finishKind,
         observedOutputTokens: estimateTokens(text),
         elapsedMs,
       }

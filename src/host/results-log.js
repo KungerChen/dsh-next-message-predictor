@@ -881,12 +881,25 @@ export function createResultsLog(options) {
     }
     const candidates = []
     for (const name of names) {
-      if (name === 'events.jsonl') candidates.push({ name, current: true })
-      else if (/^events\..+\.jsonl$/u.test(name)) candidates.push({ name, current: false })
+      if (name === 'events.jsonl') {
+        candidates.push({ name, current: true, time: Infinity, suffix: 0 })
+      } else if (/^events\..+\.jsonl$/u.test(name)) {
+        const suffixMatch = /-(\d+)\.jsonl$/u.exec(name)
+        candidates.push({
+          name,
+          current: false,
+          time: rotationTime(name) ?? 0,
+          suffix: suffixMatch !== null ? Number(suffixMatch[1]) : 0,
+        })
+      }
     }
-    // Read newest-first (events.jsonl first, then newest rotated files backwards) so once
-    // MAX_SUMMARY_LINES is collected we stop JSON.parse immediately and only count remaining lines!
-    candidates.sort((a, b) => Number(b.current) - Number(a.current) || (b.name < a.name ? -1 : b.name > a.name ? 1 : 0))
+    // Read newest-first (events.jsonl first, then newest rotated files backwards with numeric suffix order
+    // so same-ms rotations `events.<ISO>-10.jsonl` > `events.<ISO>-2.jsonl` > `events.<ISO>-1.jsonl` > `events.<ISO>.jsonl`).
+    candidates.sort((a, b) =>
+      Number(b.current) - Number(a.current) ||
+      (b.time - a.time) ||
+      (b.suffix - a.suffix) ||
+      (b.name < a.name ? -1 : b.name > a.name ? 1 : 0))
     for (const candidate of candidates) {
       const path = join(dir, candidate.name)
       let text
