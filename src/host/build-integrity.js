@@ -180,7 +180,7 @@ export async function applyBuildUpdate({ hmr, inspect, entryId, targetBuildId, s
   if (typeof hmr?.runExclusive !== 'function' || typeof hmr?.reconcileProfile !== 'function') return 'update-unavailable'
   try {
     return await hmr.runExclusive(async () => {
-      const current = inspect()
+      const current = await inspect()
       if (!isActive() || signal?.aborted || current.state !== 'update-available' || current.installedId !== targetBuildId || !current.canApply) return 'build-changed'
       const result = await hmr.reconcileProfile([entryId])
       if (!Array.isArray(result?.pending) || !Array.isArray(result?.warnings)) return 'reconcile-failed'

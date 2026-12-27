@@ -20,10 +20,10 @@
 // 保存设置会让插件在同一进程里重启：index.js 用 shareWithinProcess 让新旧实例
 // 共用内存里的待匹配建议，屏幕上那条建议的去向和匹配不因重启而丢失。
 
-import { appendFile, mkdir, readdir, stat, unlink } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, stat } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { readFileWithRetry, renameWithRetry, writeJsonAtomic } from './atomic-json.js'
+import { readFileWithRetry, renameWithRetry, unlinkWithRetry, writeJsonAtomic } from './atomic-json.js'
 
 import { normalizePhraseKey } from '../shared/output-validation.js'
 import { normalizeAdapterUsage, sanitizeReasonCode } from './usage-accounting.js'
@@ -173,6 +173,7 @@ function newResultsStore() {
     /** 已写入的行数；汇总缓存用它判断“之后有没有新记录”。 */
     writeCount: 0,
     summaryCache: null,
+    inflightSummary: null,
     queue: Promise.resolve(),
     lastCleanup: 0,
     initialized: false,
@@ -199,6 +200,7 @@ function normalizeResultsStore(store) {
   if (!(store.recordedCalls instanceof Set)) store.recordedCalls = new Set()
   if (typeof store.bytes !== 'number') store.bytes = -1
   if (typeof store.writeCount !== 'number') store.writeCount = 0
+  if (store.inflightSummary === undefined) store.inflightSummary = null
   if (store.queue == null || typeof store.queue.then !== 'function') store.queue = Promise.resolve()
   if (typeof store.lastCleanup !== 'number') store.lastCleanup = 0
   if (typeof store.initialized !== 'boolean') store.initialized = false
@@ -433,7 +435,7 @@ export function createResultsLog(options) {
         const path = join(dir, name)
         try {
           const info = await stat(path)
-          if (info.mtimeMs < cutoff) await unlink(path)
+          if (info.mtimeMs < cutoff) await unlinkWithRetry(path)
         } catch {
           /* 单个文件失败忽略 */
         }
@@ -915,6 +917,7 @@ export function createResultsLog(options) {
       }
       const rawLines = text.split('\n')
       let sinceYield = 0
+      let consecutiveOld = 0
       for (let i = rawLines.length - 1; i >= 0; i -= 1) {
         const line = rawLines[i]
         if (line === '') continue
@@ -923,16 +926,25 @@ export function createResultsLog(options) {
           result.partial = true
           continue
         }
+        let obj
+        try {
+          obj = JSON.parse(line)
+        } catch {
+          /* 损坏行忽略 */
+          continue
+        }
+        if (Number.isFinite(windowStart) && typeof obj?.t === 'number' && obj.t < windowStart) {
+          consecutiveOld += 1
+          if (consecutiveOld >= 64) break
+          continue
+        }
+        consecutiveOld = 0
         result.scannedLines += 1
         if (reversed.length >= MAX_SUMMARY_LINES) {
           result.droppedLines += 1
           result.partial = true
         } else {
-          try {
-            reversed.push(JSON.parse(line))
-          } catch {
-            /* 损坏行忽略 */
-          }
+          reversed.push(obj)
         }
         sinceYield += 1
         if (sinceYield >= SUMMARY_YIELD_EVERY) {
@@ -960,17 +972,27 @@ export function createResultsLog(options) {
       return cache.value
     }
     const writesBefore = store.writeCount
+    const inflightKey = `${windowDays}\u0000${timeZone}\u0000${writesBefore}`
+    if (store.inflightSummary !== null && store.inflightSummary.key === inflightKey) {
+      return store.inflightSummary.promise
+    }
     store.activeReaders += 1
-    let value
-    try {
-      value = await computeSummary(windowDays)
-    } finally {
-      store.activeReaders = Math.max(0, store.activeReaders - 1)
-    }
-    if (store.writeCount === writesBefore) {
-      store.summaryCache = { days: windowDays, timeZone, at: now(), writes: writesBefore, value }
-    }
-    return value
+    const promise = (async () => {
+      try {
+        const value = await computeSummary(windowDays)
+        if (store.writeCount === writesBefore) {
+          store.summaryCache = { days: windowDays, timeZone, at: now(), writes: writesBefore, value }
+        }
+        return value
+      } finally {
+        store.activeReaders = Math.max(0, store.activeReaders - 1)
+        if (store.inflightSummary !== null && store.inflightSummary.promise === promise) {
+          store.inflightSummary = null
+        }
+      }
+    })()
+    store.inflightSummary = { key: inflightKey, promise }
+    return promise
   }
 
   async function computeSummary(days) {

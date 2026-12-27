@@ -390,6 +390,12 @@ export function createPredictorService(options) {
       : config
     const record = { sessionId, turnId: anchor.turnId, completedEventSeq: anchor.completedEventSeq, revision: rev, strategyKey, ac, promise: null }
     const promise = (async () => {
+      let eagerAbort = null
+      const abortEager = () => {
+        if (eagerAbort !== null && !eagerAbort.signal.aborted) {
+          try { eagerAbort.abort() } catch { /* ignore */ }
+        }
+      }
       try {
         const verification = await contextReader.verifyAnchor(anchor)
         if (!verification.ok || prewarmSignal.aborted || disposed || rev !== revision) return null
@@ -412,11 +418,13 @@ export function createPredictorService(options) {
             const earlyRoute = modelProvider.resolveRoute(config, hintSelection)
             if (earlyRoute.ok === true) {
               eagerRouteKey = `${earlyRoute.provider}\u0000${earlyRoute.model}\u0000${earlyRoute.reasoningEffort ?? ''}`
+              eagerAbort = new AbortController()
+              const eagerSignal = AbortSignal.any([prewarmSignal, eagerAbort.signal])
               eagerPrep = Promise.resolve(modelProvider.prepareOnly({
                 route: earlyRoute,
                 sessionSelection: hintSelection,
                 config: callConfig,
-                signal: prewarmSignal,
+                signal: eagerSignal,
                 allowFallback: false,
               })).catch(() => null)
             }
@@ -427,14 +435,22 @@ export function createPredictorService(options) {
           promptOptions: basePromptOptions,
           turnFactsMode: strat.turnFactsMode,
         })
-        if (!context?.ok || prewarmSignal.aborted || disposed || rev !== revision || !verification.isCurrent()) return null
+        if (!context?.ok || prewarmSignal.aborted || disposed || rev !== revision || !verification.isCurrent()) {
+          abortEager()
+          return null
+        }
         const resolvedRoute = modelProvider.resolveRoute(config, context.modelSelection)
         let preparedHandle = null
         let route = resolvedRoute.ok === true ? resolvedRoute : null
         let modelWindow = 0
         if (resolvedRoute.ok === true && typeof modelProvider?.prepareOnly === 'function') {
           const resolvedKey = `${resolvedRoute.provider}\u0000${resolvedRoute.model}\u0000${resolvedRoute.reasoningEffort ?? ''}`
-          let prep = eagerPrep !== null && eagerRouteKey === resolvedKey ? await eagerPrep : null
+          let prep = null
+          if (eagerPrep !== null && eagerRouteKey === resolvedKey) {
+            prep = await eagerPrep
+          } else {
+            abortEager()
+          }
           const shouldRetryFallback = prep === null || (prep.ok !== true && prep.fallbackEligible === true && resolvedRoute.source === 'fixed')
           if (shouldRetryFallback && !prewarmSignal.aborted) {
             prep = await modelProvider.prepareOnly({
@@ -454,6 +470,8 @@ export function createPredictorService(options) {
               modelWindow = prep.modelInfo.contextWindow
             }
           }
+        } else {
+          abortEager()
         }
         if (prewarmSignal.aborted || disposed || rev !== revision || !verification.isCurrent() || sessionState.snapshot(sessionId, '').paused) {
           return null
@@ -481,6 +499,7 @@ export function createPredictorService(options) {
       } catch {
         return null
       } finally {
+        abortEager()
         if (prewarmInflight.get(sessionId) === record) prewarmInflight.delete(sessionId)
       }
     })()
@@ -1011,6 +1030,8 @@ export function createPredictorService(options) {
         }
       }
     }
+    reason = invalidated()
+    if (reason) return { kind: RESULT_STALE, reason }
     // “换一条”：仅取同一回合内仍未过期且宿主仍认可有效的模型候选（N04 / N18 / R10 / R44）。
     const conversationLanguage = context.conversationLanguage === 'en' ? 'en' : 'zh'
     const langBasePromptOptions = { ...basePromptOptions, conversationLanguage }
@@ -1025,11 +1046,15 @@ export function createPredictorService(options) {
     // §05 Main-session prefix path (auto & manual, strictly pre-dispatch checked, zero post-dispatch fallback retries).
     // Cold-cache cap uses modelWindow & remaining daily budget headroom (subtracting both used AND reserved tokens).
     const dailyLimit = Number(config.dailyTokenBudget) > 0 ? Number(config.dailyTokenBudget) : 0
-    const ledgerSnap = ledger !== null && typeof ledger.snapshot === 'function' ? ledger.snapshot() : null
-    // ledgerSnap.usedTokens already includes reservedTokens (committedTokens = measured + estimated + reserved).
-    const dailyUsed = Number.isFinite(Number(ledgerSnap?.usedTokens))
-      ? Number(ledgerSnap.usedTokens)
-      : (Number(ledgerSnap?.measuredTokens) || 0) + (Number(ledgerSnap?.estimatedTokens) || 0) + (Number(ledgerSnap?.reservedTokens) || 0)
+    let dailyUsed = 0
+    if (ledger !== null && typeof ledger.usedTokensToday === 'function') {
+      dailyUsed = Math.max(0, Number(ledger.usedTokensToday()) || 0)
+    } else if (ledger !== null && typeof ledger.snapshot === 'function') {
+      const ledgerSnap = ledger.snapshot()
+      dailyUsed = Number.isFinite(Number(ledgerSnap?.usedTokens))
+        ? Number(ledgerSnap.usedTokens)
+        : (Number(ledgerSnap?.measuredTokens) || 0) + (Number(ledgerSnap?.estimatedTokens) || 0) + (Number(ledgerSnap?.reservedTokens) || 0)
+    }
     const remainingBudgetCap = dailyLimit > 0 ? Math.max(0, dailyLimit - dailyUsed - effectiveMaxOutput) : 32000
     const mainPrefixCap = Math.min(
       modelWindow > 0 ? Math.max(1000, modelWindow - effectiveMaxOutput) : 64000,
@@ -1806,6 +1831,9 @@ export function createPredictorService(options) {
       if (registry.hasUnwindingForTurn(turnKey)) {
         await registry.awaitUnwindingForTurn(turnKey)
         if (disposed) return operationError(OPERATION_PREDICT, 'disposed', 'plugin is not active')
+        if (registry.hasRequestForOtherProduction(request.requestId, cacheKey)) {
+          return operationError(OPERATION_PREDICT, 'request-id-reused', 'request id already belongs to a different in-flight production', 400)
+        }
         if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
         const afterUnwindStale = staleReason()
         if (afterUnwindStale) return respond({ kind: RESULT_STALE, reason: afterUnwindStale })
@@ -1830,6 +1858,9 @@ export function createPredictorService(options) {
           registry.cancelWhere(preemptableAuto)
           if (registry.hasUnwindingForTurn(turnKey)) await registry.awaitUnwindingForTurn(turnKey)
           if (disposed) return operationError(OPERATION_PREDICT, 'disposed', 'plugin is not active')
+          if (registry.hasRequestForOtherProduction(request.requestId, cacheKey)) {
+            return operationError(OPERATION_PREDICT, 'request-id-reused', 'request id already belongs to a different in-flight production', 400)
+          }
           if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
           const afterPreemptStale = staleReason()
           if (afterPreemptStale) return respond({ kind: RESULT_STALE, reason: afterPreemptStale })
@@ -1967,8 +1998,11 @@ export function createPredictorService(options) {
       }, { sessionId, turn, turnKey, trigger: request.trigger, request, dispatchKey, startedAt: requestStartedAt })
     }
     const result = await registry.attach(production, request.requestId, signal, { viewId: request.viewId })
-    if (result?.reason === 'request-id-reused' && production.waiters.size === 0 && !production.keepAliveOnLastWaiter) {
-      production.abort.abort()
+    if (result?.reason === 'request-id-reused') {
+      if (production.waiters.size === 0 && !production.keepAliveOnLastWaiter) {
+        production.abort.abort()
+      }
+      return operationError(OPERATION_PREDICT, 'request-id-reused', 'request id already belongs to a different in-flight production', 400)
     }
     meta = production.meta
     if (isReleased()) return respond({ kind: RESULT_UNAVAILABLE, reason: 'cancelled' })
@@ -2336,6 +2370,7 @@ export function createPredictorService(options) {
     const timeoutSignal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(8000) : undefined
     const testSignal = signal == null ? timeoutSignal : timeoutSignal == null ? signal : AbortSignal.any([signal, timeoutSignal])
     let timeoutHandle
+    let onCallerAbort
     try {
       const prepPromise = Promise.resolve()
         .then(() => modelProvider.prepareOnly({
@@ -2346,12 +2381,23 @@ export function createPredictorService(options) {
           signal: testSignal,
         }))
         .catch(() => ({ ok: false, reason: 'route-unavailable' }))
-      const prep = await Promise.race([
+      const racers = [
         prepPromise,
         new Promise((resolve) => {
           timeoutHandle = setTimeout(() => resolve({ ok: false, reason: 'timeout' }), 8000)
         }),
-      ])
+      ]
+      if (signal != null) {
+        racers.push(new Promise((resolve) => {
+          if (signal.aborted) { resolve({ ok: false, reason: 'cancelled' }); return }
+          onCallerAbort = () => resolve({ ok: false, reason: 'cancelled' })
+          signal.addEventListener('abort', onCallerAbort, { once: true })
+        }))
+      }
+      const prep = await Promise.race(racers)
+      if (signal?.aborted) {
+        return operationResult(operation, { valid: false, reason: 'cancelled', provider: route.provider, model: route.model })
+      }
       if (timeoutSignal?.aborted && !signal?.aborted) {
         return operationResult(operation, { valid: false, reason: 'timeout', provider: route.provider, model: route.model })
       }
@@ -2394,6 +2440,7 @@ export function createPredictorService(options) {
       return operationResult(operation, { valid: false, reason: timeoutSignal?.aborted && !signal?.aborted ? 'timeout' : 'route-unavailable' })
     } finally {
       if (timeoutHandle !== undefined) clearTimeout(timeoutHandle)
+      if (onCallerAbort !== undefined && signal != null) signal.removeEventListener('abort', onCallerAbort)
     }
   }
 

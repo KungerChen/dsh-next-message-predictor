@@ -134,6 +134,7 @@ export function createModelProvider(deps) {
           route = { ok: true, provider: fallback.provider, model: fallback.model, source: 'fallback-session' }
           return null
         } catch (fallbackError) {
+          if (signal?.aborted) return { ok: false, reason: 'cancelled' }
           const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
           return { ok: false, reason: `fallback-failed:${fallbackMessage.slice(0, 120)}` }
         }
@@ -156,6 +157,7 @@ export function createModelProvider(deps) {
           return { ...controls, reasoningEffort: picked.effort }
         })
       } catch (error) {
+        if (signal?.aborted) return { ok: false, reason: 'cancelled' }
         const message = error instanceof Error ? error.message : String(error)
         onEvent({ kind: 'llm-prepare-failed', reason: message.slice(0, 200) })
         const eligibleFallback = route.source === 'fixed' && isRouteUnavailableError(message)
@@ -244,8 +246,12 @@ export function createModelProvider(deps) {
     const checkStreamValidity = () => {
       if (text.length > MAX_STREAM_CHARS) return 'output-response-too-large'
       if (!scanStarted) {
-        const leading = text.replace(/^[\uFEFF\s]+/u, '')
-        if (leading === '') return ''
+        while (scanPos < text.length && /[\uFEFF\s]/u.test(text[scanPos])) scanPos += 1
+        if (scanPos >= text.length) {
+          return scanPos > 128 ? 'output-invalid-json' : ''
+        }
+        if (scanPos > 128) return 'output-invalid-json'
+        const leading = text.slice(scanPos)
         if (leading.startsWith('```')) {
           const nl = leading.indexOf('\n')
           if (nl < 0) {
@@ -254,13 +260,16 @@ export function createModelProvider(deps) {
             }
             return ''
           }
-          const afterFence = leading.slice(nl + 1).replace(/^\s+/u, '')
-          if (afterFence === '') return ''
-          if (afterFence[0] !== '{') {
-            return afterFence.length >= 8 ? 'output-invalid-json' : ''
+          let afterPos = scanPos + nl + 1
+          while (afterPos < text.length && /\s/u.test(text[afterPos])) afterPos += 1
+          if (afterPos >= text.length) {
+            return afterPos - (scanPos + nl + 1) > 128 ? 'output-invalid-json' : ''
+          }
+          if (text[afterPos] !== '{') {
+            return text.length - afterPos >= 8 ? 'output-invalid-json' : ''
           }
           scanStarted = true
-          scanPos = text.length - afterFence.length
+          scanPos = afterPos
         } else if (leading[0] === '`') {
           // Wait up to 3 chars in case a ```json fence is arriving one char per delta.
           if (leading.length < 3 && /^`{1,2}$/u.test(leading)) return ''
@@ -269,7 +278,6 @@ export function createModelProvider(deps) {
           return leading.length >= 8 ? 'output-invalid-json' : ''
         } else {
           scanStarted = true
-          scanPos = text.length - leading.length
         }
       }
       if (scanClosedAt < 0) {
@@ -420,7 +428,7 @@ export function createModelProvider(deps) {
     }
     onEvent({ kind: 'llm-finish', callId, finish: finishKind, elapsedMs, usage: usage === undefined ? 'unknown' : 'reported' })
     if (sawToolCall) {
-      const toolAborted = finishKind !== 'stop'
+      const toolAborted = streamAbort.signal.aborted || finishKind === 'missing' || finishKind === 'aborted' || finishKind === 'error'
       return {
         kind: 'abstain',
         reason: 'tool-call-in-prediction',

@@ -15,11 +15,14 @@
 // - The `settings/document-updated` host event fires after a profile entry's
 //   form values change.
 
+import { dirname, isAbsolute } from 'node:path'
 import { ENTRY_ID, ROUTE } from '../shared/config.js'
 import { PLUGIN_BUILD_ID } from '../shared/build-id.js'
 import { applyBuildUpdate, inspectLocalBuild, inspectLocalBuildAsync } from './build-integrity.js'
 
 const ROUTE_REGISTERED = Symbol('nmp.route')
+const BUILD_CACHE_TTL_MS = 15000
+const UTF8_DECODER = new TextDecoder()
 
 /**
  * Resolve a host service without assuming it is composed.
@@ -66,25 +69,31 @@ export function createHostAdapter(ctx) {
     }
     return result
   }
+  const resolveProfileDir = () => {
+    const dir = tryGetService(ctx, 'profileContext')?.dir
+    if (typeof dir === 'string' && isAbsolute(dir)) return dir
+    const doc = getConfigEditor()?.documentPath
+    return typeof doc === 'string' && isAbsolute(doc) ? dirname(doc) : undefined
+  }
   const inspectLocalBuildFresh = () => {
     const gen = ++buildInspectGen
     inflightBuildInspect = null
     const hmr = tryGetService(ctx, 'hmr')
     const available = typeof hmr?.runExclusive === 'function' && typeof hmr?.reconcileProfile === 'function'
-    return storeBuildCache(inspectLocalBuild(tryGetService(ctx, 'profileContext')?.dir, available, undefined, PLUGIN_BUILD_ID), gen)
+    return storeBuildCache(inspectLocalBuild(resolveProfileDir(), available, undefined, PLUGIN_BUILD_ID), gen)
   }
   const localBuild = (options) => {
-    if (options?.fresh !== true && cachedBuild !== null && monotonicNow() - cachedBuildAt < 3000) return cachedBuild
+    if (options?.fresh !== true && cachedBuild !== null && monotonicNow() - cachedBuildAt < BUILD_CACHE_TTL_MS) return cachedBuild
     return inspectLocalBuildFresh()
   }
   const localBuildAsync = async (options) => {
     const isFresh = options?.fresh === true
-    if (!isFresh && cachedBuild !== null && monotonicNow() - cachedBuildAt < 3000) return cachedBuild
+    if (!isFresh && cachedBuild !== null && monotonicNow() - cachedBuildAt < BUILD_CACHE_TTL_MS) return cachedBuild
     if (!isFresh && inflightBuildInspect !== null) return inflightBuildInspect
     const gen = isFresh ? ++buildInspectGen : buildInspectGen
     const hmr = tryGetService(ctx, 'hmr')
     const available = typeof hmr?.runExclusive === 'function' && typeof hmr?.reconcileProfile === 'function'
-    const promise = inspectLocalBuildAsync(tryGetService(ctx, 'profileContext')?.dir, available, undefined, PLUGIN_BUILD_ID)
+    const promise = inspectLocalBuildAsync(resolveProfileDir(), available, undefined, PLUGIN_BUILD_ID)
       .then((res) => storeBuildCache(res, gen))
       .finally(() => {
         if (inflightBuildInspect === promise) inflightBuildInspect = null
@@ -94,7 +103,14 @@ export function createHostAdapter(ctx) {
   }
   async function applyLocalUpdate(targetBuildId, signal, isActive) {
     invalidateBuildCache()
-    return applyBuildUpdate({ hmr: tryGetService(ctx, 'hmr'), inspect: inspectLocalBuildFresh, entryId: ENTRY_ID, targetBuildId, signal, isActive })
+    return applyBuildUpdate({
+      hmr: tryGetService(ctx, 'hmr'),
+      inspect: () => localBuildAsync({ fresh: true }),
+      entryId: ENTRY_ID,
+      targetBuildId,
+      signal,
+      isActive,
+    })
   }
 
   /**
@@ -345,5 +361,5 @@ async function readBoundedText(request, limit) {
     combined.set(chunk, offset)
     offset += chunk.byteLength
   }
-  return { text: new TextDecoder().decode(combined), size }
+  return { text: UTF8_DECODER.decode(combined), size }
 }

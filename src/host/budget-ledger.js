@@ -25,9 +25,9 @@
 // DSH_HOME 时没有跨进程锁（已知限制，写入是原子替换，最坏情况是账本被后写者覆盖）。
 
 import { randomUUID } from 'node:crypto'
-import { copyFile, readdir, stat } from 'node:fs/promises'
+import { readdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { readFileWithRetry, unlinkWithRetry, writeJsonAtomic } from './atomic-json.js'
+import { copyFileWithRetry, readFileWithRetry, unlinkWithRetry, writeJsonAtomic } from './atomic-json.js'
 
 const DISPATCH_TTL_MS = 24 * 60 * 60 * 1000
 /** 回合调用次数的保留时间：与派发标记相同。 */
@@ -455,7 +455,7 @@ export function createPersistentLedger(options) {
           const backup = `${filePath}.corrupt-${new Date(now()).toISOString().replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}`
           let backedUp = false
           try {
-            await copyFile(filePath, backup)
+            await copyFileWithRetry(filePath, backup)
             backedUp = true
             await pruneCorruptBackups()
           } catch (error) {
@@ -609,7 +609,7 @@ export function createPersistentLedger(options) {
         // A reset cannot silently discard even a readable, manually repaired ledger.
         try {
           const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-')
-          await copyFile(filePath, `${filePath}.corrupt-${stamp}-${Math.random().toString(36).slice(2, 8)}`)
+          await copyFileWithRetry(filePath, `${filePath}.corrupt-${stamp}-${Math.random().toString(36).slice(2, 8)}`)
           await pruneCorruptBackups()
         } catch (error) {
           if (error.code !== 'ENOENT') return { ok: false, reason: 'ledger-recovery-failed' }
@@ -866,13 +866,31 @@ export function createPersistentLedger(options) {
     return saved
   }
 
+  /** Fast zero-alloc read of today's committed tokens (measured + estimated + reserved). */
+  function usedTokensToday() {
+    const entry = store.state.budgetDays[today()]
+    return entry === undefined ? 0 : committedTokens(entry)
+  }
+
   /** 只读快照，供 status/设置页展示。 */
   function snapshot() {
     const day = today()
     const entry = store.state.budgetDays[day] ?? emptyDay()
     const limits = getLimits()
     const measuredTokens = entry.inputTokens + entry.outputTokens + entry.reasoningTokens
-    const live = Object.values(store.state.dispatches).filter((record) => record.at >= now() - DISPATCH_TTL_MS)
+    const cutoff = now() - DISPATCH_TTL_MS
+    let totalDispatches = 0
+    let unshownDispatches = 0
+    let inflightDispatches = 0
+    for (const key in store.state.dispatches) {
+      if (!Object.prototype.hasOwnProperty.call(store.state.dispatches, key)) continue
+      totalDispatches += 1
+      const record = store.state.dispatches[key]
+      if (record.at >= cutoff) {
+        if (record.shown !== true) unshownDispatches += 1
+        if (record.reserved > 0) inflightDispatches += 1
+      }
+    }
     return {
       day,
       timeZone: getTimeZone(),
@@ -882,9 +900,9 @@ export function createPersistentLedger(options) {
       usedTokens: committedTokens(entry),
       dailyRequestLimit: limits.dailyRequestLimit,
       dailyTokenBudget: limits.dailyTokenBudget,
-      dispatches: Object.keys(store.state.dispatches).length,
-      unshownDispatches: live.filter((record) => record.shown !== true).length,
-      inflightDispatches: live.filter((record) => record.reserved > 0).length,
+      dispatches: totalDispatches,
+      unshownDispatches,
+      inflightDispatches,
       trackedTurns: Object.keys(store.state.turns).length,
       // 损坏/读失败时暂停模型；可解析的部分数字也不能当作完整用量。
       // 写盘失败时内存里的结算还没落盘，会在后续串行操作重试写出。
@@ -926,6 +944,7 @@ export function createPersistentLedger(options) {
     reserve: serialize(reserve),
     settle: serialize(settle),
     markShown: serialize(markShown),
+    usedTokensToday,
     snapshot,
     dispatchKeys,
     flush: () => store.mutations,

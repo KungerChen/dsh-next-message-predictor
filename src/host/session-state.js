@@ -53,6 +53,29 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
       if (entry.expiresAt <= ts) offerEpochs.delete(id)
     }
   }
+  let legacyProbeTested = false
+  let legacyProbeWorks = false
+  const isPreReloadLegacyOffer = (suggestionId, sessionId, turn, snap, anchor, configRevision) => {
+    if (origSendableOffer !== null && snap != null && origSendableOffer(suggestionId, sessionId, snap, configRevision) !== null) {
+      return true
+    }
+    if (!legacyProbeTested && origRegister !== null) {
+      legacyProbeTested = true
+      try {
+        legacyProbeWorks = origRegister({ suggestionId: '__nmp_legacy_probe__', expiresAt: -1 }, sessionId, turn, snap, anchor, configRevision) === false
+      } catch {
+        legacyProbeWorks = false
+      }
+    }
+    if (legacyProbeWorks && origRegister !== null) {
+      try {
+        return origRegister({ suggestionId, expiresAt: -1 }, sessionId, turn, snap, anchor, configRevision) === true
+      } catch {
+        return false
+      }
+    }
+    return false
+  }
   if (origRegister !== null) {
     state.registerOffer = function registerOffer(offer, sessionId, turn, snap, anchor, configRevision) {
       pruneTracked()
@@ -61,8 +84,12 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
         const stamped = offerEpochs.get(offer.suggestionId)
         if (stamped !== undefined) {
           if (stamped.epoch < curEpoch) return false
-        } else if (curEpoch > 0 && origIsOfferValid !== null && origIsOfferValid(offer.suggestionId, sessionId) === true) {
-          return false
+        } else if (curEpoch > 0) {
+          if (origIsOfferValid !== null) {
+            if (origIsOfferValid(offer.suggestionId, sessionId) === true) return false
+          } else if (isPreReloadLegacyOffer(offer.suggestionId, sessionId, turn, snap, anchor, configRevision)) {
+            return false
+          }
         }
         if (tracked.has(offer.suggestionId)) return true
       }
@@ -73,6 +100,11 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
           if (oldestId === undefined) break
           tracked.delete(oldestId)
           offerEpochs.delete(oldestId)
+        }
+        while (offerEpochs.size >= MAX_TERMINALS) {
+          const oldestEpochId = offerEpochs.keys().next().value
+          if (oldestEpochId === undefined) break
+          offerEpochs.delete(oldestEpochId)
         }
         const epoch = invalidatedEpochs.get(sessionId) ?? 0
         offerEpochs.set(offer.suggestionId, { sessionId, epoch, expiresAt: offer.expiresAt })
@@ -125,7 +157,19 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
   if (origFinishOffer !== null) {
     state.finishOffer = function finishOffer(suggestionId, sessionId, event) {
       if (isInvalidated(suggestionId, sessionId)) return null
-      return origFinishOffer(suggestionId, sessionId, event)
+      const res = origFinishOffer(suggestionId, sessionId, event)
+      if (res != null && event === 'accepted') {
+        const acceptedEntry = tracked.get(suggestionId)
+        tracked.delete(suggestionId)
+        const targetSid = acceptedEntry?.sessionId ?? sessionId
+        const targetTurn = res.turn ?? acceptedEntry?.turn
+        if (targetSid !== undefined && targetTurn !== undefined) {
+          for (const [id, entry] of tracked) {
+            if (entry.sessionId === targetSid && entry.turn === targetTurn) tracked.delete(id)
+          }
+        }
+      }
+      return res
     }
   }
   if (typeof state.activeOfferCount !== 'function') {

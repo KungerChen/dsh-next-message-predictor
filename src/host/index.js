@@ -93,10 +93,12 @@ export function apply(ctx, rawConfig) {
   // §05 / Stage 1–2 host contract: exclude prediction auxiliary calls from DeepSeek session-log uploads
   // so passing sessionId never appends `session-log-deepseek/delivery-accepted` to the main session.
   // Resolve lazily as well because `sessionLogDeepSeek` and `llm` may mount after `apply()`.
+  let fiberDisposed = false
   let sessionLogExcluded = false
   let registeredSessionLogService = null
   let disposeSessionLogExclusion = null
   const ensureSessionLogExclusion = () => {
+    if (fiberDisposed) return false
     const svc = safeGet(ctx, 'sessionLogDeepSeek')
     if (svc == null) return false
     if (svc === registeredSessionLogService && sessionLogExcluded) return true
@@ -117,6 +119,7 @@ export function apply(ctx, rawConfig) {
   }
   ensureSessionLogExclusion()
   ctx.effect(() => () => {
+    fiberDisposed = true
     if (typeof disposeSessionLogExclusion === 'function') {
       try { disposeSessionLogExclusion() } catch { /* ignore */ }
       disposeSessionLogExclusion = null
@@ -229,6 +232,7 @@ export function apply(ctx, rawConfig) {
           cancelPrewarmTimer(sessionId)
           const timer = setTimeout(() => {
             prewarmTimers.delete(sessionId)
+            if (fiberDisposed) return
             void service.prewarmTurn(sessionId, anchor).catch(() => {})
           }, 50)
           timer?.unref?.()
@@ -258,6 +262,7 @@ export function apply(ctx, rawConfig) {
 
   ctx.effect(
     () => () => {
+      fiberDisposed = true
       for (const timer of prewarmTimers.values()) clearTimeout(timer)
       prewarmTimers.clear()
       service.dispose()
