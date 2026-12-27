@@ -12,6 +12,7 @@
 //
 // 上限：条数、码点、估算 token；敏感信息先脱敏。所有截断显式标记。
 
+import { createHash } from 'node:crypto'
 import { detectConversationLanguage, estimateEnvelopeTokens, estimateTokens, buildPredictionInput } from '../shared/prompt.js'
 import { countGraphemes, normalizePhraseKey, validateSuggestionText } from '../shared/output-validation.js'
 import { isAskingHighImpactApproval } from './semantic-filter.js'
@@ -37,14 +38,15 @@ const SECRET_NAME =
 /** 赋值的值：到空白、引号、分隔标点或汉字为止，至少 4 个字符。 */
 const SECRET_VALUE = '[^\\s"\'“”‘’`,;&?#，；。、）)\\u3400-\\u9fff]{4,}'
 // Exclude `_`, `.`, `-` in lookbehind, allow JSON/quoted keys (optional closing quote before `:`),
+// capture optional opening quote before value so quoted strings never bypass via isCodeRefValue,
 // and bound prefix length to prevent O(N^2) ReDoS on long punctuation runs.
 const ASSIGNMENT_RE = new RegExp(
-  `(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*(?:[:=：＝]|是|为)[ \\t]*["'“”‘’\`]?(${SECRET_VALUE})`,
+  `(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*(?:[:=：＝]|是|为)[ \\t]*(["'“”‘’\`]?)(${SECRET_VALUE})`,
   'giu',
 )
 /** 赋值右边这些写法不是秘密本身：字面量、占位符、TS/JS 类型名或环境变量引用（仅放行闭合占位符与无硬编码回退值的环境变量读取；2 参硬编码回退值由专用规则先遮蔽）。 */
 const NOT_A_SECRET_VALUE =
-  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|\[REDACTED(?:_[A-Z]+)?\]|\[(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^\]\r\n]{0,40}\]|<(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^>\r\n]{0,40}>|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\.\w+|\[[^\]]*\]?)|os\.environ(?:\[[A-Za-z0-9_'"-]+\]|\.get\(?)|os\.getenv\(?)$/iu
+  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|\[REDACTED(?:_[A-Z]+)?\]|\[(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^\]\r\n]{0,40}\]|<(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^>\r\n]{0,40}>|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\.\w+|\[[^\]]*\])|os\.environ(?:\[[A-Za-z0-9_'"-]+\]|\.get\(?)|os\.getenv\(?)$/iu
 
 /** 仅放行大小写精确匹配的已知代码根对象属性访问或零参方法调用（如 process.cwd() / store.getValue() / env.DB_PASSWORD），避免漏放 password="env.prod_SuperSecret2026"。 */
 const CODE_REF_PROP_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|env\.[A-Z_][A-Z0-9_]*)$/u
@@ -52,6 +54,7 @@ const CODE_REF_CALL_PREFIX_RE = /^(?:(?:config|options|opts|settings|params|prop
 function isCodeRefValue(value, nextChar) {
   if (CODE_REF_PROP_RE.test(value)) return true
   if (CODE_REF_CALL_PREFIX_RE.test(value) && nextChar === ')') return true
+  if (value === 'process.env[' && (nextChar === "'" || nextChar === '"')) return true
   return false
 }
 
@@ -129,20 +132,20 @@ const REDACTION_RULES = [
       return changed ? `${prefix} ${next}` : null
     },
   ],
-  // HTTP Authorization: Basic / Token / ApiKey 凭据头（支持引号包裹，幂等，避免重复匹配 [REDACTED]）。
+  // HTTP Authorization: Basic / Token / ApiKey 凭据头（支持 JSON 引号键与引号值，幂等，避免重复匹配 [REDACTED]）。
   [
-    /\b(Authorization[ \t]*:[ \t]*(?:Basic|Token|ApiKey))[ \t]+(["']?)([^\s"',;\[\]]{6,})\2/giu,
-    (match, prefix, quote, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : `${prefix} [REDACTED]`),
+    /(["']?)\b(Authorization)\1[ \t]*:[ \t]*(["']?)(Basic|Token|ApiKey)[ \t]+(["']?)([^\s"',;\[\]}]{6,})\5\3/giu,
+    (match, kq, key, vq, scheme, innerQ, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : `${kq}${key}${kq}: ${vq}${scheme} [REDACTED]${vq}`),
   ],
-  // HTTP Cookie / Set-Cookie 多键值头：逐项遮蔽疑似会话/鉴权 Cookie 值（含带空格引号值），放行标准属性（Domain/Path/SameSite 等），保持幂等。
+  // HTTP Cookie / Set-Cookie 多键值头：逐项遮蔽疑似会话/鉴权 Cookie 值（含双引号与单引号值），放行标准属性（Domain/Path/SameSite 等），保持幂等。
   [
     /\b((?:Set-)?Cookie)[ \t]*:[ \t]*([^\r\n]+)/giu,
     (match, header, rawVal) => {
       let changed = false
       const next = rawVal.replace(
-        /\b([A-Za-z0-9_.-]{1,48})=((?:"[^"\r\n]{1,512}"|[^;\r\n\s]+))/gu,
+        /\b([A-Za-z0-9_.-]{1,48})=((?:"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^;\r\n\s]+))/gu,
         (pair, k, v) => {
-          const cleanV = v.startsWith('"') && v.endsWith('"') ? v.slice(1, -1) : v
+          const cleanV = ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) ? v.slice(1, -1) : v
           if (cleanV === '[REDACTED]' || COOKIE_STANDARD_ATTRS.has(String(k).toLowerCase())) return pair
           const isSecretKey = /(?:session|sess|sid|auth|token|jwt|csrf|xsrf|key|secret|pwd|pass|cred)/iu.test(k)
           const isOpaque = cleanV.length >= 16 || (cleanV.length >= 8 && /[A-Za-z]/u.test(cleanV) && /[0-9]/u.test(cleanV))
@@ -169,9 +172,9 @@ const REDACTION_RULES = [
       return `${prefix}[REDACTED]`
     },
   ],
-  // 环境变量读取中的硬编码默认回退密文（如 `os.environ.get("DB_PASS","SuperSecretProdPass123")`）：保留键名，只遮蔽第 2 参数字面量。
+  // 环境变量读取中的硬编码默认回退密文（Python `os.environ.get(KEY, default="secret")` / JS `process.env.DB_PASS || "secret"`）。
   [
-    /\b(os\.environ\.get|os\.getenv)\s*\(\s*(["'][A-Za-z0-9_.-]+["'])\s*,\s*(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')\s*\)/giu,
+    /\b(os\.environ\.get|os\.getenv)\s*\(\s*((?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*))\s*,\s*(?:default\s*=\s*)?(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')\s*\)/giu,
     (match, fn, envKey, dqVal, sqVal) => {
       const value = dqVal ?? sqVal
       const trimmed = value.trim()
@@ -179,44 +182,53 @@ const REDACTION_RULES = [
       return `${fn}(${envKey}, [REDACTED])`
     },
   ],
-  // 引号/反引号包裹的秘密赋值（覆盖双引号内含撇号、超 120 字长口令、中文“密码是”与反引号密码）。
   [
-    new RegExp(`(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*(?:[:=：＝]|是|为)[ \\t]*(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,512})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,512})'|\`([^\`\\r\\n]{4,512})\`)`, 'giu'),
-    (match, name, dqVal, sqVal, btVal) => {
+    /\b(process\.env(?:\.[A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_]*|\[\s*["'][A-Za-z0-9_.-]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_.-]*["']\s*\]))[ \t]*(\|\||\?\?)[ \t]*(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|`([^`\r\n]{4,256})`)/giu,
+    (match, envExpr, op, dqVal, sqVal, btVal) => {
       const value = dqVal ?? sqVal ?? btVal
       const trimmed = value.trim()
-      if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed) || isCodeRefValue(trimmed, '')) return null
+      if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed)) return null
+      return `${envExpr} ${op} [REDACTED]`
+    },
+  ],
+  // 引号/反引号/中文弯引号包裹的秘密赋值（引号内字面量绝不按 isCodeRefValue 豁免，覆盖 `"this.MySuperSecret2026"` / `“我的秘密”`）。
+  [
+    new RegExp(`(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*(?:[:=：＝]|是|为)[ \\t]*(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,512})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,512})'|\`([^\`\\r\\n]{4,512})\`|“([^”\\r\\n]{4,512})”|‘([^’\\r\\n]{4,512})’)`, 'giu'),
+    (match, name, dqVal, sqVal, btVal, cnDqVal, cnSqVal) => {
+      const value = dqVal ?? sqVal ?? btVal ?? cnDqVal ?? cnSqVal
+      const trimmed = value.trim()
+      if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed)) return null
       if (/^pwd$/iu.test(name) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(trimmed)) return null
       return `${name}=[REDACTED]`
     },
   ],
-  // 名字 = 值（支持 JSON 引号键；保留名字，只遮值；pwd 后接路径如 `/workspace/app` 不是密码）。
+  // 名字 = 值（支持 JSON 引号键；引号值不豁免 isCodeRefValue；pwd 后接路径如 `/workspace/app` 不是密码）。
   [
     ASSIGNMENT_RE,
-    (match, name, value, offset, full) => {
+    (match, name, openQuote, value, offset, full) => {
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
-      if (NOT_A_SECRET_VALUE.test(value) || isCodeRefValue(value, nextChar)) return null
+      if (NOT_A_SECRET_VALUE.test(value) || (!openQuote && isCodeRefValue(value, nextChar))) return null
       if (/^pwd$/iu.test(name) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(value)) return null
       return `${name}=[REDACTED]`
     },
   ],
-  // token / cookie（含 *_token / JSON 引号键）：值要么 ≥8 位且同时含字母和数字，要么是 ≥16 位的不透明串；放行代码引用与占位符。
+  // token / cookie（含 *_token / JSON 引号键）：值要么 ≥8 位且同时含字母和数字，要么是 ≥16 位的不透明串；放行裸代码引用与占位符。
   // 因此“输入 token: 1406”这类用量数字、“token=deepseek”以及 `auth_token=process.env.AUTH_TOKEN` 不会被替换。
   [
-    /(?<![A-Za-z0-9])((?:[A-Za-z0-9_-]{1,32}[_-])?(?:token|cookie))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*["']?((?:(?=[^\s"',;&?#]*[A-Za-z])(?=[^\s"',;&?#]*[0-9])[^\s"',;&?#]{8,}|[A-Za-z0-9_+/=.-]{16,}))/giu,
-    (match, name, value, offset, full) => {
+    /(?<![A-Za-z0-9])((?:[A-Za-z0-9_-]{1,32}[_-])?(?:token|cookie))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)((?:(?=[^\s"',;&?#]*[A-Za-z])(?=[^\s"',;&?#]*[0-9])[^\s"',;&?#]{8,}|[A-Za-z0-9_+/=.-]{16,}))/giu,
+    (match, name, openQuote, value, offset, full) => {
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
-      if (NOT_A_SECRET_VALUE.test(value) || isCodeRefValue(value, nextChar)) return null
+      if (NOT_A_SECRET_VALUE.test(value) || (!openQuote && isCodeRefValue(value, nextChar))) return null
       if (!/[0-9+/=]/u.test(value) && /^[a-z]+(?:[._-][a-z]+)+$/u.test(value)) return null
       return `${name}=[REDACTED]`
     },
   ],
-  // key（含 *_key / JSON 引号键）: 后面跟一长串不透明字符；放行代码引用、环境变量与纯小写蛇形/点分标识符（如索引名/i18n 键）。
+  // key（含 *_key / JSON 引号键）: 后面跟一长串不透明字符；放行裸代码引用、环境变量与纯小写蛇形/点分标识符（如索引名/i18n 键）。
   [
-    /(?<![A-Za-z0-9])((?:[A-Za-z0-9_-]{1,32}[_-])?key)\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*["']?([A-Za-z0-9_+/=.-]{24,})/giu,
-    (match, name, value, offset, full) => {
+    /(?<![A-Za-z0-9])((?:[A-Za-z0-9_-]{1,32}[_-])?key)\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)([A-Za-z0-9_+/=.-]{24,})/giu,
+    (match, name, openQuote, value, offset, full) => {
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
-      if (NOT_A_SECRET_VALUE.test(value) || isCodeRefValue(value, nextChar)) return null
+      if (NOT_A_SECRET_VALUE.test(value) || (!openQuote && isCodeRefValue(value, nextChar))) return null
       if (!/[0-9+/=]/u.test(value) && /^[a-z]+(?:[._-][a-z]+)+$/u.test(value)) return null
       return `${name}=[REDACTED]`
     },
@@ -353,11 +365,15 @@ function isPublicHashContext(text, offset) {
 }
 
 const YAML_SECRET_BLOCK_HEADER_RE = new RegExp(
-  `^([ \\t]*(?:-[ \\t]+)?)([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*:[ \\t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \\t]*(?:#[^\\r\\n]*)?$`,
+  `^([ \\t]*(?:-[ \\t]+)?)["'“”‘’\`]?([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*:[ \\t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \\t]*(?:#[^\\r\\n]*)?$`,
+  'iu',
+)
+const YAML_SECRET_PLAIN_HEADER_RE = new RegExp(
+  `^([ \\t]*(?:-[ \\t]+)?)["'“”‘’\`]?([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*:[ \\t]*(?:#[^\\r\\n]*)?$`,
   'iu',
 )
 
-/** O(N) YAML 块标量密码遮蔽：支持列表项 `- db_password: |`、前导空行、以及 `|2` 显式缩进导致后续行比首行更浅的场景。 */
+/** O(N) YAML 块标量与跨行缩进纯标量密码遮蔽：支持引号键、列表项 `- db_password: |`（保留同列兄弟键）、前导空行、多行含占位首行、以及 `db_password:\n  SecretValue`。 */
 function redactYamlMultilineBlocks(text) {
   if (!text.includes('\n')) return { text, redactions: 0 }
   const parts = text.split(/(\r?\n)/u)
@@ -372,39 +388,83 @@ function redactYamlMultilineBlocks(text) {
   let i = 0
   while (i < lines.length) {
     const line = lines[i]
-    const m = YAML_SECRET_BLOCK_HEADER_RE.exec(line)
-    if (m === null) {
-      out.push(line + seps[i])
-      i += 1
-      continue
-    }
-    const leadPrefix = m[1]
-    const keyName = m[2]
-    const baseIndentLen = leadPrefix.replace(/-[ \t]+$/u, '').length
-    let j = i + 1
-    let firstNonBlank = null
-    let lastContentIdx = -1
-    while (j < lines.length) {
-      const cur = lines[j]
-      if (/^[ \t]*$/u.test(cur)) {
+    const blockMatch = YAML_SECRET_BLOCK_HEADER_RE.exec(line)
+    if (blockMatch !== null) {
+      const leadPrefix = blockMatch[1]
+      const keyName = blockMatch[2]
+      // For list items (`- db_password: |`), baseIndentLen = leadPrefix.length so sibling keys at column 2 stay intact!
+      const baseIndentLen = leadPrefix.length
+      let j = i + 1
+      let firstNonBlank = null
+      let nonBlankCount = 0
+      let lastContentIdx = -1
+      while (j < lines.length) {
+        const cur = lines[j]
+        if (/^[ \t]*$/u.test(cur)) {
+          j += 1
+          continue
+        }
+        const curIndentLen = (/^[ \t]*/u.exec(cur)?.[0] ?? '').length
+        if (curIndentLen <= baseIndentLen) break
+        if (firstNonBlank === null) firstNonBlank = cur.trim()
+        nonBlankCount += 1
+        lastContentIdx = j
         j += 1
+      }
+      if (
+        lastContentIdx < 0 ||
+        firstNonBlank === null ||
+        (nonBlankCount === 1 && (firstNonBlank === '[REDACTED]' || NOT_A_SECRET_VALUE.test(firstNonBlank)))
+      ) {
+        out.push(line + seps[i])
+        i += 1
         continue
       }
-      const curIndentLen = (/^[ \t]*/u.exec(cur)?.[0] ?? '').length
-      if (curIndentLen <= baseIndentLen) break
-      if (firstNonBlank === null) firstNonBlank = cur.trim()
-      lastContentIdx = j
-      j += 1
-    }
-    if (lastContentIdx < 0 || firstNonBlank === null || firstNonBlank === '[REDACTED]' || NOT_A_SECRET_VALUE.test(firstNonBlank)) {
-      out.push(line + seps[i])
-      i += 1
+      redactions += 1
+      out.push(`${leadPrefix}${keyName}: [REDACTED]${seps[lastContentIdx]}`)
+      i = lastContentIdx + 1
       continue
     }
-    redactions += 1
-    // Preserve trailing line break of lastContentIdx (any blank lines after lastContentIdx stay intact).
-    out.push(`${leadPrefix}${keyName}: [REDACTED]${seps[lastContentIdx]}`)
-    i = lastContentIdx + 1
+    const plainMatch = YAML_SECRET_PLAIN_HEADER_RE.exec(line)
+    if (plainMatch !== null) {
+      const leadPrefix = plainMatch[1]
+      const keyName = plainMatch[2]
+      const baseIndentLen = leadPrefix.length
+      let j = i + 1
+      while (j < lines.length && /^[ \t]*$/u.test(lines[j])) j += 1
+      if (j < lines.length) {
+        const nextLine = lines[j]
+        const nextIndentLen = (/^[ \t]*/u.exec(nextLine)?.[0] ?? '').length
+        const trimmedNext = nextLine.trim()
+        const isNestedStructure = /^-[ \t]/.test(trimmedNext) || /^[^:\r\n]+:[ \t]*(?:\S|$)/.test(trimmedNext)
+        const unquotedNext = trimmedNext.replace(/^["'`]|["'`]$/gu, '')
+        if (
+          nextIndentLen > baseIndentLen &&
+          !isNestedStructure &&
+          unquotedNext.length >= 4 &&
+          unquotedNext !== '[REDACTED]' &&
+          !NOT_A_SECRET_VALUE.test(unquotedNext)
+        ) {
+          let lastIdx = j
+          let k = j + 1
+          while (k < lines.length) {
+            const cur = lines[k]
+            if (/^[ \t]*$/u.test(cur)) break
+            const curIndentLen = (/^[ \t]*/u.exec(cur)?.[0] ?? '').length
+            const curTrim = cur.trim()
+            if (curIndentLen <= baseIndentLen || /^-[ \t]/.test(curTrim) || /^[^:\r\n]+:[ \t]*(?:\S|$)/.test(curTrim)) break
+            lastIdx = k
+            k += 1
+          }
+          redactions += 1
+          out.push(`${leadPrefix}${keyName}: [REDACTED]${seps[lastIdx]}`)
+          i = lastIdx + 1
+          continue
+        }
+      }
+    }
+    out.push(line + seps[i])
+    i += 1
   }
   return { text: out.join(''), redactions }
 }
@@ -999,8 +1059,31 @@ function clampInt(value, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.round(number)))
 }
 
+function textFingerprint(text) {
+  if (typeof text !== 'string') return ''
+  return createHash('sha256').update(text).digest('hex').slice(0, 16)
+}
+
+function buildExcerptPrefixConfigKey(params) {
+  return [
+    params.maxMessages,
+    params.maxCodePoints,
+    params.targetTokens,
+    params.recentUserChars,
+    params.earlierUserChars,
+    params.earlierUserCount,
+    params.finalAssistantChars,
+    params.earlierAssistantChars,
+    params.strategy,
+    params.conversationLanguage,
+    params.promptVariant,
+    params.maxPromptChars,
+    params.redactSecrets,
+  ].join('\u0000')
+}
+
 /**
- * 固定配额的上下文裁剪（B02）。
+ * 固定配额的上下文裁剪（B02），支持可选的跨轮单调 KV-Cache 前缀锚定（limits.prefixAnchor）。
  *
  * 配额（字符数，grapheme）：
  * - 最近 1 条用户消息必留，上限 600；更早再留 2 条用户消息，各上限 300；
@@ -1026,6 +1109,25 @@ export function trimMessages(messages, limits) {
   const list = Array.isArray(messages) ? messages : []
   const turns = splitTurns(list)
   const clip = strategy === 'enhanced' ? smartTruncateText : truncateText
+  const prefixAnchorOpt = limits?.prefixAnchor && typeof limits.prefixAnchor === 'object' ? limits.prefixAnchor : null
+  const strideTurns = clampInt(prefixAnchorOpt?.strideTurns, 1, 6, 3)
+  const anchorConfigKey = prefixAnchorOpt !== null
+    ? buildExcerptPrefixConfigKey({
+        maxMessages,
+        maxCodePoints,
+        targetTokens,
+        recentUserChars,
+        earlierUserChars,
+        earlierUserCount,
+        finalAssistantChars,
+        earlierAssistantChars,
+        strategy,
+        conversationLanguage: limits?.conversationLanguage ?? 'zh',
+        promptVariant: promptOptions?.variant ?? 'v4-short',
+        maxPromptChars: promptOptions?.maxChars ?? 40,
+        redactSecrets: prefixAnchorOpt.redactSecrets === false ? 'r0' : 'r1',
+      })
+    : ''
 
   let finalIndex = -1
   for (let i = turns.length - 1; i >= 0; i -= 1) {
@@ -1100,6 +1202,159 @@ export function trimMessages(messages, limits) {
 
   function withinLimits(candidates, measured) {
     return measured.estimatedTokens <= targetTokens && measured.codePoints <= maxCodePoints && candidates.length <= maxMessages
+  }
+
+  // Monotonic Cross-Turn KV-Cache Prefix Anchoring (opt-in via limits.prefixAnchor):
+  // Preserves prior turns byte-for-byte for up to `strideTurns` consecutive turns so provider KV-cache
+  // hits across Turn T -> T+1 -> T+2 even in default Excerpt Mode (zero privacy boundary change).
+  if (prefixAnchorOpt !== null) {
+    const prevAnchor = prefixAnchorOpt.anchor
+    const validateAnchor = (anchor) => {
+      if (anchor === null || anchor === undefined || typeof anchor !== 'object') return false
+      if (anchor.configKey !== anchorConfigKey) return false
+      if (!Array.isArray(anchor.entries) || anchor.entries.length === 0 || !Array.isArray(anchor.messages) || anchor.messages.length === 0) return false
+      if (!Number.isInteger(anchor.lastTurnIdx) || anchor.lastTurnIdx < 0 || anchor.lastTurnIdx > finalIndex) return false
+      if (!Number.isInteger(anchor.baseTurnIdx) || anchor.baseTurnIdx < 0 || anchor.baseTurnIdx > anchor.lastTurnIdx) return false
+      let hasTurn0User = false
+      const anchoredAssistantTurns = new Set()
+      for (const entry of anchor.entries) {
+        if (!Number.isInteger(entry.turnIdx) || entry.turnIdx < 0 || entry.turnIdx > finalIndex) return false
+        const t = turns[entry.turnIdx]
+        if (!t) return false
+        if (entry.userClip !== null) {
+          if (t.user === null || textFingerprint(t.user) !== entry.userFp) return false
+          if (entry.turnIdx === 0) hasTurn0User = true
+        }
+        if (entry.assistantClip !== null) {
+          if (t.assistant === null || textFingerprint(t.assistant) !== entry.assistantFp) return false
+          anchoredAssistantTurns.add(entry.turnIdx)
+        }
+      }
+      // Turn-0 protection: if Turn 0 carries root restrictions/agenda and wasn't included, re-anchor cleanly.
+      if (strategy === 'enhanced' && finalIndex > 0 && turns[0]?.user !== null && hasRestrictionOrDecision(turns[0].user, true) && !hasTurn0User) {
+        return false
+      }
+      // R34 list check: if current user references an earlier assistant list not in anchor, re-anchor cleanly.
+      if (strategy === 'enhanced' && recentUserTurn >= 0 && referencesEarlierAssistantList(turns[recentUserTurn].user)) {
+        for (let i = finalIndex - 1; i >= 0; i -= 1) {
+          if (turns[i].assistant !== null && hasReferencedListOrConclusion(turns[i].assistant)) {
+            if (!anchoredAssistantTurns.has(i)) return false
+            break
+          }
+        }
+      }
+      return true
+    }
+
+    if (validateAnchor(prevAnchor)) {
+      if (prevAnchor.lastTurnIdx === finalIndex) {
+        const measured = measure(prevAnchor.messages)
+        if (withinLimits(prevAnchor.messages, measured)) {
+          return {
+            messages: prevAnchor.messages,
+            input: measured.input,
+            truncated: prevAnchor.truncated === true || prevAnchor.messages.some((m) => m.text.includes(TRUNCATION_MARKER)),
+            codePoints: measured.codePoints,
+            estimatedTokens: measured.estimatedTokens,
+            messageTokens: measured.messageTokens,
+            userMessages: measured.userMessages,
+            prefixCacheMode: 'same-turn-hit',
+            prefixReuseRatio: 1,
+            nextPrefixAnchor: prevAnchor,
+          }
+        }
+      } else if (prevAnchor.lastTurnIdx < finalIndex && (finalIndex - prevAnchor.baseTurnIdx) < strideTurns) {
+        // Append newly completed turns byte-for-byte after the pinned prefix, keeping full current-turn budget.
+        const appendedEntries = [...prevAnchor.entries]
+        const appendedMessages = [...prevAnchor.messages]
+        let appendedTruncated = prevAnchor.truncated === true
+        for (let idx = prevAnchor.lastTurnIdx + 1; idx <= finalIndex; idx += 1) {
+          const t = turns[idx]
+          let uClip = null
+          let uFp = ''
+          if (t.user !== null) {
+            const c = clip(t.user, Math.max(120, recentUserChars), 0.4)
+            uClip = c.text
+            uFp = textFingerprint(t.user)
+            if (c.truncated) appendedTruncated = true
+            appendedMessages.push({ role: 'user', text: uClip })
+          }
+          let aClip = null
+          let aFp = ''
+          if (t.assistant !== null) {
+            const c = clip(t.assistant, finalAssistantChars, finalHeadRatio)
+            aClip = c.text
+            aFp = textFingerprint(t.assistant)
+            if (c.truncated) appendedTruncated = true
+            appendedMessages.push({ role: 'assistant', text: aClip })
+          }
+          if (uClip !== null || aClip !== null) {
+            appendedEntries.push({ turnIdx: idx, userFp: uFp, assistantFp: aFp, userClip: uClip, assistantClip: aClip })
+          }
+        }
+        const measured = measure(appendedMessages)
+        if (withinLimits(appendedMessages, measured)) {
+          const prevBodyLen = prevAnchor.messages.reduce((s, m) => s + m.text.length, 0)
+          const nextBodyLen = appendedMessages.reduce((s, m) => s + m.text.length, 0)
+          const ratio = nextBodyLen > 0 ? Math.min(1, Number((prevBodyLen / nextBodyLen).toFixed(3))) : 0
+          const nextAnchor = {
+            configKey: anchorConfigKey,
+            baseTurnIdx: prevAnchor.baseTurnIdx,
+            lastTurnIdx: finalIndex,
+            entries: appendedEntries,
+            messages: appendedMessages,
+            truncated: appendedTruncated,
+          }
+          return {
+            messages: appendedMessages,
+            input: measured.input,
+            truncated: appendedTruncated || appendedMessages.some((m) => m.text.includes(TRUNCATION_MARKER)),
+            codePoints: measured.codePoints,
+            estimatedTokens: measured.estimatedTokens,
+            messageTokens: measured.messageTokens,
+            userMessages: measured.userMessages,
+            prefixCacheMode: 'append-hit',
+            prefixReuseRatio: ratio,
+            nextPrefixAnchor: nextAnchor,
+          }
+        }
+      }
+    }
+  }
+
+  const reanchorHeadroomTokens = prefixAnchorOpt !== null && strideTurns > 1 && finalIndex >= 2
+    ? Math.min(Math.floor(targetTokens * 0.15), 250)
+    : 0
+  const secondaryTokenLimit = Math.max(200, targetTokens - reanchorHeadroomTokens)
+  // Reserve room for (strideTurns - 1) appended turns (2 msgs/turn) during re-anchor Steps 2–3 so long
+  // sessions (Turn 7..100) keep hitting append-hit instead of immediately filling maxMessages!
+  const secondaryMaxMessages = prefixAnchorOpt !== null && strideTurns > 1 && maxMessages >= 6
+    ? Math.max(4, maxMessages - (strideTurns - 1) * 2)
+    : maxMessages
+  const snapshotAnchorFromMaps = (usersMap, assistantsMap, messagesOut, truncatedOut) => {
+    if (prefixAnchorOpt === null) return undefined
+    const indexes = [...new Set([...usersMap.keys(), ...assistantsMap.keys()])].sort((a, b) => a - b)
+    const entries = []
+    for (const idx of indexes) {
+      const uClip = usersMap.get(idx) ?? null
+      const aClip = assistantsMap.get(idx) ?? null
+      const t = turns[idx]
+      entries.push({
+        turnIdx: idx,
+        userFp: uClip !== null && t?.user !== null ? textFingerprint(t.user) : '',
+        assistantFp: aClip !== null && t?.assistant !== null ? textFingerprint(t.assistant) : '',
+        userClip: uClip,
+        assistantClip: aClip,
+      })
+    }
+    return {
+      configKey: anchorConfigKey,
+      baseTurnIdx: finalIndex,
+      lastTurnIdx: finalIndex,
+      entries,
+      messages: messagesOut,
+      truncated: truncatedOut,
+    }
   }
 
   /**
@@ -1206,16 +1461,16 @@ export function trimMessages(messages, limits) {
       }
       let added = 0
       for (const i of candidateIndices) {
-        if (added >= earlierUserCount || users.size + assistants.size >= maxMessages || maxCodePoints - usedCodePoints < 20 || targetTokens - usedTokens < 20) break
+        if (added >= earlierUserCount || users.size + assistants.size >= secondaryMaxMessages || maxCodePoints - usedCodePoints < 4 || secondaryTokenLimit - usedTokens < 6) break
         const scaled = Math.max(120, Math.round(earlierUserChars * plan.earlierUserLimitScale))
         const clipped = clip(turns[i].user, scaled, 0.4)
         const clippedLen = Array.from(clipped.text).length
         if (usedCodePoints + clippedLen > maxCodePoints) continue
-        if (usedTokens + estimateTokens(clipped.text) + 4 > targetTokens) continue
+        if (usedTokens + Math.max(1, estimateTokens(clipped.text) - 2) > secondaryTokenLimit) continue
         users.set(i, clipped.text)
         const candidate = flatten(users, assistants)
         const measured = measure(candidate)
-        if (!withinLimits(candidate, measured)) {
+        if (!withinLimits(candidate, measured) || measured.estimatedTokens > secondaryTokenLimit) {
           users.delete(i)
           continue
         }
@@ -1245,17 +1500,17 @@ export function trimMessages(messages, limits) {
       }
     }
     for (const i of assistantOrder) {
-      if (users.size + assistants.size >= maxMessages || maxCodePoints - usedCodePoints < 20 || targetTokens - usedTokens < 20) break
+      if (users.size + assistants.size >= secondaryMaxMessages || maxCodePoints - usedCodePoints < 4 || secondaryTokenLimit - usedTokens < 6) break
       const text = turns[i].assistant
       if (text === null) continue
       const clipped = clip(text, earlierAssistantChars, finalHeadRatio)
       const clippedLen = Array.from(clipped.text).length
       if (usedCodePoints + clippedLen > maxCodePoints) continue
-      if (usedTokens + estimateTokens(clipped.text) + 4 > targetTokens) continue
+      if (usedTokens + Math.max(1, estimateTokens(clipped.text) - 2) > secondaryTokenLimit) continue
       assistants.set(i, clipped.text)
       const candidate = flatten(users, assistants)
       const measured = measure(candidate)
-      if (!withinLimits(candidate, measured)) {
+      if (!withinLimits(candidate, measured) || measured.estimatedTokens > secondaryTokenLimit) {
         assistants.delete(i)
         continue
       }
@@ -1266,27 +1521,32 @@ export function trimMessages(messages, limits) {
 
     const messagesOut = flatten(users, assistants)
     const measured = measure(messagesOut)
+    const finalTruncated = truncated || messagesOut.some((message) => message.text.includes(TRUNCATION_MARKER))
     return {
       messages: messagesOut,
       input: measured.input,
-      truncated: truncated || messagesOut.some((message) => message.text.includes(TRUNCATION_MARKER)),
+      truncated: finalTruncated,
       codePoints: measured.codePoints,
       estimatedTokens: measured.estimatedTokens,
       messageTokens: measured.messageTokens,
       userMessages: measured.userMessages,
+      ...(prefixAnchorOpt !== null
+        ? {
+            prefixCacheMode: 're-anchor',
+            prefixReuseRatio: 0,
+            nextPrefixAnchor: snapshotAnchorFromMaps(users, assistants, messagesOut, finalTruncated),
+          }
+        : {}),
     }
   }
 
   // 逐步收紧：先压更早助手（assemble 内已按预算处理），再压最终助手，
-  // 再缩更早用户配额，再放弃更早用户，最后缩最近用户与最终助手；最近用户始终保留。
+  // 再放弃更早用户，最后缩最近用户与最终助手；最近用户始终保留。
   const plans = []
   for (const limit of [finalAssistantChars, 900, 700, 500, 300, 220]) {
     plans.push({ finalAssistantLimit: limit, includeEarlierUsers: true, earlierUserLimitScale: 1 })
   }
-  plans.push({ finalAssistantLimit: 300, includeEarlierUsers: true, earlierUserLimitScale: 0.6 })
-  for (const limit of [300, 220]) {
-    plans.push({ finalAssistantLimit: limit, includeEarlierUsers: false, earlierUserLimitScale: 1 })
-  }
+  plans.push({ finalAssistantLimit: 220, includeEarlierUsers: false, earlierUserLimitScale: 1 })
   let result = null
   for (const plan of plans) {
     result = assemble(plan)
@@ -1657,6 +1917,7 @@ export function createSessionContextReader(options) {
         currentTurn: 0,
         statsByTurn: new Map(),
         liveToolResults: new Map(),
+        excerptPrefixAnchor: null,
       }
       liveStates.set(session, state)
     }
@@ -1808,8 +2069,7 @@ export function createSessionContextReader(options) {
             else stats.structured.toolErrors += 1
           } else {
             stats.structured.unknownOutcomes += 1
-            if (isTestCall) cleanTestPass = true
-            else cleanNonTestSuccess = true
+            if (!isTestCall) cleanNonTestSuccess = true
           }
           if (failed) {
             stats.lastErrorUnresolved = true
@@ -1835,6 +2095,7 @@ export function createSessionContextReader(options) {
       state.liveToolResults.clear()
       if (/compact|revert|rewind|rollback|truncate|reset|clear|branch\//iu.test(event.type)) {
         state.statsByTurn.clear()
+        state.excerptPrefixAnchor = null
       }
     }
   }
@@ -2049,21 +2310,27 @@ export function createSessionContextReader(options) {
           if (prevStats.testRuns > 0) break
         }
       }
-      // Zero-LLM User Style Fingerprint (only when >= 3 user messages establish a clear terse vs detailed pattern).
-      const userLens = redacted
+      // Zero-LLM User Style Fingerprint (language-aware: English uses word count, CJK uses char count; requires >= 3 user turns).
+      const userTextsForStyle = redacted
         .filter((m) => m.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '')
-        .map((m) => Array.from(m.text.trim()).length)
-        .sort((a, b) => a - b)
-      if (userLens.length >= 3) {
-        const medLen = userLens[Math.floor(userLens.length / 2)]
-        if (medLen <= 8) {
-          styleCue = conversationLanguage === 'en'
-            ? 'User style: ultra-terse imperatives (2–5 words).'
-            : '用户习惯极简短指令（约4–10字，直接说动作）。'
-        } else if (medLen >= 24) {
-          styleCue = conversationLanguage === 'en'
-            ? 'User style: detailed conditional instructions.'
-            : '用户习惯带条件的完整指令。'
+        .map((m) => m.text.trim())
+      if (userTextsForStyle.length >= 3) {
+        if (conversationLanguage === 'en') {
+          const wordCounts = userTextsForStyle.map((t) => t.split(/\s+/u).length).sort((a, b) => a - b)
+          const medWords = wordCounts[Math.floor(wordCounts.length / 2)]
+          if (medWords <= 4) {
+            styleCue = 'User style: ultra-terse imperatives (2–5 words).'
+          } else if (medWords >= 14) {
+            styleCue = 'User style: detailed conditional instructions.'
+          }
+        } else {
+          const charLens = userTextsForStyle.map((t) => Array.from(t).length).sort((a, b) => a - b)
+          const medLen = charLens[Math.floor(charLens.length / 2)]
+          if (medLen <= 8) {
+            styleCue = '用户习惯极简短指令（约4–10字，直接说动作）。'
+          } else if (medLen >= 24) {
+            styleCue = '用户习惯带条件的完整指令。'
+          }
         }
       }
       // Deterministic Tail Open-Loop Cue from the last 400 chars of redacted final assistant reply.
@@ -2092,7 +2359,8 @@ export function createSessionContextReader(options) {
       1,
       Math.min(2.5, Math.max((Number(config.targetInputTokens) || 2000) / 2000, (Number(config.maxContextCodePoints) || 6000) / 6000)),
     )
-    // 裁剪。
+    const liveStateForAnchor = live !== undefined && live !== null && trimStrategy === 'enhanced' ? getOrCreateLiveState(live) : null
+    // 裁剪（在活会话 enhanced 模式下启用跨轮单调 Excerpt KV-Cache 前缀锚定）。
     const trimmed = trimMessages(redacted, {
       maxMessages: config.contextMessages,
       maxCodePoints: config.maxContextCodePoints,
@@ -2107,7 +2375,19 @@ export function createSessionContextReader(options) {
       conversationLanguage,
       strategy: trimStrategy,
       promptOptions,
+      ...(liveStateForAnchor !== null
+        ? {
+            prefixAnchor: {
+              anchor: liveStateForAnchor.excerptPrefixAnchor,
+              strideTurns: 3,
+              redactSecrets: config?.redactSecrets !== false,
+            },
+          }
+        : {}),
     })
+    if (liveStateForAnchor !== null && trimmed.nextPrefixAnchor !== undefined && verified.isCurrent()) {
+      liveStateForAnchor.excerptPrefixAnchor = trimmed.nextPrefixAnchor
+    }
     const constraints = {
       ...preConstraints,
       evidenceStatus: trimmed.hardCapped === true ? 'truncated' : 'readable',
@@ -2147,6 +2427,8 @@ export function createSessionContextReader(options) {
         ...(inheritedError ? { inheritedError: true } : {}),
       },
       isLiveSession: live !== undefined && live !== null,
+      prefixCacheMode: trimmed.prefixCacheMode ?? 'off',
+      prefixReuseRatio: typeof trimmed.prefixReuseRatio === 'number' ? trimmed.prefixReuseRatio : 0,
       source: 'sessionQuery.readSurface',
     }
   }

@@ -189,6 +189,11 @@ export function createPredictorService(options) {
   const unsubscribeSessionState = sessionState.subscribe((sessionId, turn) => {
     registry.cancelWhere((owner) => owner?.sessionId === sessionId && (turn === '' || owner.turn === turn))
     clearPrewarm(sessionId)
+    if (turn === '') {
+      for (const [id, entry] of offerTextById.entries()) {
+        if (entry?.sessionId === sessionId) offerTextById.delete(id)
+      }
+    }
   })
   const contextReader = options.contextReader !== undefined && options.contextReader !== null ? options.contextReader : ABSENT_CONTEXT_READER
   const modelProvider = options.modelProvider !== undefined && options.modelProvider !== null ? options.modelProvider : null
@@ -252,9 +257,10 @@ export function createPredictorService(options) {
   const PREWARM_TTL_MS = 10_000
   const prewarmCache = new Map()
   const prewarmInflight = new Map()
-  /** RAM-only per-session soft dismissal memory (normalized phrase keys, max 5 per session, cleared on dispose). */
+  /** RAM-only per-session soft dismissal memory ({ key, at }, 15 min TTL, max 5 per session, cleared on dispose). */
+  const DISMISS_MEMORY_TTL_MS = 15 * 60 * 1000
   const recentDismissedKeysBySession = boundedMap(64)
-  /** suggestionId -> { sessionId, text } lightweight RAM map for recording dismissed phrase key (cleared on dispose). */
+  /** suggestionId -> { sessionId, texts } lightweight RAM map for recording/clearing dismissed phrase keys (cleared on dispose). */
   const offerTextById = boundedMap(200)
   let configWriteQueue = Promise.resolve()
   let idleSweepTimer
@@ -938,6 +944,9 @@ export function createPredictorService(options) {
       return { kind: 'abstain', reason: context.reason }
     }
     diagnostics.count('contextBuilds')
+    if (context.prefixCacheMode === 'same-turn-hit' || context.prefixCacheMode === 'append-hit') {
+      diagnostics.count('excerptPrefixHits')
+    }
     diagnostics.record('context-built', {
       source: context.source,
       messages: context.messages.length,
@@ -947,6 +956,8 @@ export function createPredictorService(options) {
       hardCapped: context.hardCapped === true ? true : undefined,
       overBudget: context.overBudget === true ? true : undefined,
       redactions: context.redactions,
+      prefixCacheMode: context.prefixCacheMode && context.prefixCacheMode !== 'off' ? context.prefixCacheMode : undefined,
+      prefixReuseRatio: typeof context.prefixReuseRatio === 'number' && context.prefixReuseRatio > 0 ? context.prefixReuseRatio : undefined,
     })
     // 2) 路由锁定 + 完整预算终检（N05 / N08：预留前获取最终路由与真实模板/手动历史开销）。
     const resolvedRoute = modelProvider.resolveRoute(config, context.modelSelection)
@@ -1366,7 +1377,7 @@ export function createPredictorService(options) {
           .replace(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/gu, ' ')
           .replace(/\b[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml)\b/giu, ' ')
           .replace(/^(?:请|帮我|麻烦|先|再)+/u, '')
-          .replace(/(?:一下|下|个|吧)(?=[\u4e00-\u9fff\s]|$)/gu, '')
+          .replace(/(?:一下|(?<=[看查跑试测改修发提推删等问写读做补核])下|(?<![下每这那哪])个|吧)(?=[\u4e00-\u9fff\s]|$)/gu, '')
           .trim()
         const leadVerb = (/^(?:[\u4e00-\u9fff]{1,2}|[A-Za-z]{2,12})/u.exec(stripped)?.[0] ?? '').toLowerCase()
         const chars = Array.from(normalizePhraseKey(stripped || trimmed))
@@ -1429,7 +1440,7 @@ export function createPredictorService(options) {
         const matchesEntity = (candLower, ent) => {
           if (/^[a-z0-9_.-]+$/u.test(ent)) {
             const escaped = ent.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-            return new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`, 'u').test(candLower)
+            return new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, 'u').test(candLower)
           }
           return candLower.includes(ent)
         }
@@ -1437,7 +1448,14 @@ export function createPredictorService(options) {
         const needsTest = turnStats?.inheritedDirty === true || turnStats?.dirtyAfterLastTest === true || (turnStats?.fileWrites > 0 && turnStats?.testRuns === 0)
         const hasError = turnStats?.inheritedError === true || turnStats?.lastErrorUnresolved === true
         const BARE_GENERIC_RE = /^(?:继续|继续吧|继续做|往下做|下一步|continue|go on|keep going|next)[。．.!！]*$/iu
-        const dismissedKeys = new Set(recentDismissedKeysBySession.get(request.anchor.sessionId) ?? [])
+        const cutoffMs = now() - DISMISS_MEMORY_TTL_MS
+        const rawDismissed = recentDismissedKeysBySession.get(request.anchor.sessionId) ?? []
+        const activeDismissed = rawDismissed.filter((entry) => entry && typeof entry.key === 'string' && typeof entry.at === 'number' && entry.at > cutoffMs)
+        if (activeDismissed.length !== rawDismissed.length) {
+          if (activeDismissed.length === 0) recentDismissedKeysBySession.delete(request.anchor.sessionId)
+          else recentDismissedKeysBySession.set(request.anchor.sessionId, activeDismissed)
+        }
+        const dismissedKeys = new Set(activeDismissed.map((entry) => entry.key))
         const groundWeights = distinct.map((cand) => {
           const lc = cand.toLowerCase()
           for (const ent of tailEntities) {
@@ -1889,7 +1907,7 @@ export function createPredictorService(options) {
             }
             if (typeof result.suggestionId === 'string' && result.suggestionId !== '' && result.fallback !== true) {
               suggestionDispatches.set(result.suggestionId, dispatchKey)
-              offerTextById.set(result.suggestionId, { sessionId, text: result.text })
+              offerTextById.set(result.suggestionId, { sessionId, texts: [result.text, ...(result.alternatives ?? [])] })
             }
             // Only model candidates are remembered for "another one", WITH original suggestionId & expiresAt (N04/N18/R44).
             const existingEntries = (offeredTexts.get(turnKey) ?? []).filter((e) => e && e.expiresAt > now())
@@ -2034,16 +2052,20 @@ export function createPredictorService(options) {
     if (body.sessionId !== undefined && !isSessionId(body.sessionId)) {
       return operationError(OPERATION_DISMISS, 'bad-request', 'invalid sessionId', 400)
     }
+    const dismissedMeta = offerTextById.get(suggestionId)
     const finished = sessionState.finishOffer(suggestionId, body.sessionId, 'dismissed')
     if (finished === null) return operationResult(OPERATION_DISMISS, { dismissed: false })
     dismissedIds.add(suggestionId)
-    const dismissedMeta = offerTextById.get(suggestionId)
     if (dismissedMeta !== undefined) {
       offerTextById.delete(suggestionId)
-      const normKey = normalizePhraseKey(dismissedMeta.text)
+      const dismissedIdx = Number.isInteger(body.index) && body.index >= 0 && body.index < (dismissedMeta.texts?.length ?? 0) ? body.index : 0
+      const dismissedText = dismissedMeta.texts?.[dismissedIdx] ?? ''
+      const normKey = normalizePhraseKey(dismissedText)
       if (normKey !== '' && dismissedMeta.sessionId) {
-        const prev = recentDismissedKeysBySession.get(dismissedMeta.sessionId) ?? []
-        const next = [...prev.filter((k) => k !== normKey), normKey].slice(-5)
+        const ts = now()
+        const cutoffMs = ts - DISMISS_MEMORY_TTL_MS
+        const prev = (recentDismissedKeysBySession.get(dismissedMeta.sessionId) ?? []).filter((e) => e && e.at > cutoffMs)
+        const next = [...prev.filter((e) => e.key !== normKey), { key: normKey, at: ts }].slice(-5)
         recentDismissedKeysBySession.set(dismissedMeta.sessionId, next)
       }
     }
@@ -2058,6 +2080,7 @@ export function createPredictorService(options) {
     if (body.sessionId !== undefined && !isSessionId(body.sessionId)) {
       return operationError(OPERATION_ACCEPTED, 'bad-request', 'invalid sessionId', 400)
     }
+    const acceptedMeta = offerTextById.get(suggestionId)
     const finished = sessionState.finishOffer(suggestionId, body.sessionId, 'accepted')
     // Legacy reports omitted sessionId. Keep their statistics-only behavior for
     // a past offer whose in-memory association is no longer present.
@@ -2066,6 +2089,20 @@ export function createPredictorService(options) {
     // Which ring entry was taken (index, and the source the page saw). A page
     // older than this Host sends neither; the results log then assumes the first entry.
     const choice = acceptedChoice(body)
+    if (acceptedMeta !== undefined) {
+      offerTextById.delete(suggestionId)
+      const acceptedIdx = Number.isInteger(choice?.index) && choice.index >= 0 && choice.index < (acceptedMeta.texts?.length ?? 0) ? choice.index : 0
+      const acceptedText = acceptedMeta.texts?.[acceptedIdx] ?? ''
+      const normKey = normalizePhraseKey(acceptedText)
+      if (normKey !== '' && acceptedMeta.sessionId) {
+        const prev = recentDismissedKeysBySession.get(acceptedMeta.sessionId)
+        if (Array.isArray(prev) && prev.length > 0) {
+          const kept = prev.filter((e) => e && e.key !== normKey)
+          if (kept.length === 0) recentDismissedKeysBySession.delete(acceptedMeta.sessionId)
+          else recentDismissedKeysBySession.set(acceptedMeta.sessionId, kept)
+        }
+      }
+    }
     if (results !== null) void Promise.resolve(results.recordOutcome(suggestionId, 'accepted', '', choice)).catch(() => {})
     diagnostics.count('accepts')
     return operationResult(OPERATION_ACCEPTED, {
@@ -2377,6 +2414,7 @@ export function createPredictorService(options) {
         offeredTexts.clear()
         requestMemory.clear()
         offerMetaById.clear()
+        offerTextById.clear()
         suggestionDispatches.clear()
       }
       effective = candidate
@@ -2459,6 +2497,9 @@ export function createPredictorService(options) {
     }
     for (const [offerId, metaEntry] of offerMetaById.entries()) {
       if (metaEntry?.request?.anchor?.sessionId === sessionId) offerMetaById.delete(offerId)
+    }
+    for (const [offerId, textEntry] of offerTextById.entries()) {
+      if (textEntry?.sessionId === sessionId) offerTextById.delete(offerId)
     }
     offeredTexts.deletePrefix(prefix)
   }

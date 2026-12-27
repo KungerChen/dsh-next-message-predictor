@@ -32,10 +32,12 @@ export function detectConversationLanguage(messages) {
     .replace(/\b[A-Z][a-z]+(?:Error|Exception)(?:\s*\[[^\]]+\])?\s*:\s*[^\n]{0,120}/gu, ' ')
     .replace(/\b(?:(?:git|npm|pnpm|yarn|bun|pytest|cargo|docker|kubectl)\b(?:\s+[^\u3400-\u9fff\n]{1,120})?|\bgo\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b[^\u3400-\u9fff\n]{0,100}|\bnode\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b[^\u3400-\u9fff\n]{0,100}|\bmake\s+(?:-[A-Za-z]|[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)(?=\s|$)[^\u3400-\u9fff\n]{0,60})/gu, ' ')
   const EN_FUNCTION_WORDS_RE = /\b(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b/iu
+  // Exclude CLI flags/paths (`-a`, `-it`, `my-feature`, `a/src/app.js`) when detecting bare CLI commands.
+  const CLI_EN_PROSE_RE = /(?<![-/=:])\b(?:the|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b(?![-/=:])/iu
   const isBareCliMessage = (raw) => {
     const s = String(raw ?? '').trim()
     if (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(s)) return false
-    if (EN_FUNCTION_WORDS_RE.test(s)) return false
+    if (CLI_EN_PROSE_RE.test(s)) return false
     return /^(?:(?:git|npm|pnpm|yarn|bun|pytest|cargo|docker|kubectl)\b|go\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b|node\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b|make(?:\s+-[A-Za-z]|\s+[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)*$)[^\n]{0,80}$/u.test(s)
   }
   const classify = (text) => {

@@ -29,6 +29,7 @@ function emptyCounters() {
     unavailable: 0,
     cacheHits: 0,
     prewarmHits: 0,
+    excerptPrefixHits: 0,
     mainPrefixHits: 0,
     mainPrefixFallbacks: 0,
     releases: 0,

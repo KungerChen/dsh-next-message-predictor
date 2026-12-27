@@ -8,6 +8,7 @@
 
 import { estimateTokens, buildTailPredictionPrompt } from '../shared/prompt.js'
 import { checkPrefixEligibility, PREDICTION_PURPOSE } from './host-feasibility.js'
+import { NO_REASONING_EFFORTS } from './budget-ledger.js'
 
 /**
  * Inspect whether a live session can supply a clean, paired, text-only main prefix
@@ -40,11 +41,12 @@ function estimateMessageContentTokens(content) {
   return total
 }
 
-function hasAssistantText(msg) {
-  if (msg?.role !== 'assistant') return false
-  if (typeof msg.content === 'string') return msg.content.trim() !== ''
-  if (!Array.isArray(msg.content)) return false
-  return msg.content.some((b) => b?.type === 'text' && typeof b.text === 'string' && b.text.trim() !== '')
+function classifyReasoningMode(effort) {
+  if (typeof effort !== 'string') return 'unspecified'
+  const norm = effort.trim().toLowerCase()
+  if (norm === '' || norm === 'default' || norm === 'auto') return 'unspecified'
+  if (NO_REASONING_EFFORTS.has(norm) || norm === 'disabled') return 'off'
+  return 'on'
 }
 
 export function buildMainPrefixRequest(input) {
@@ -156,12 +158,22 @@ export function buildMainPrefixRequest(input) {
     return { ok: false, reason: `prefix-ineligible:${eligibility.reason}` }
   }
 
+  // Prevent silent KV-cache bust when parent session ran with extended thinking enabled and
+  // prediction route explicitly disables thinking (or vice versa).
+  const parentEffortRaw = reqContext?.reasoningEffort ?? header?.reasoningEffort
+  const predEffortRaw = route?.reasoningEffort ?? config?.reasoningEffort
+  const parentMode = classifyReasoningMode(parentEffortRaw)
+  const predMode = classifyReasoningMode(predEffortRaw)
+  if (parentMode !== 'unspecified' && predMode !== 'unspecified' && parentMode !== predMode) {
+    return { ok: false, reason: 'prefix-ineligible:reasoning-mode-mismatch' }
+  }
+
   const tailText = buildTailPredictionPrompt({ maxChars: maxPromptChars, candidates, trigger, earlier, conversationLanguage, activeConstraints, stateCue })
   const tailMessage = { role: 'user', content: [{ type: 'text', text: tailText }] }
   const messages = [...derived, tailMessage]
   let system
   let systemTokens = 0
-  if (header?.system === undefined || header?.system === null) {
+  if (header?.system === undefined || header?.system === null || (Array.isArray(header.system) && header.system.length === 0)) {
     system = undefined
   } else if (typeof header.system === 'string') {
     system = header.system
@@ -175,9 +187,9 @@ export function buildMainPrefixRequest(input) {
   } else {
     return { ok: false, reason: 'prefix-ineligible:unsupported-system-format' }
   }
-  const tools = Array.isArray(toolHistory?.tools)
+  const tools = Array.isArray(toolHistory?.tools) && toolHistory.tools.length > 0
     ? toolHistory.tools
-    : Array.isArray(header?.tools) ? header.tools : undefined
+    : Array.isArray(header?.tools) && header.tools.length > 0 ? header.tools : undefined
 
   // Cold-cache input estimate: system + tools + derived message text + tail prompt (no JSON wrapper bloat).
   let estimatedInputTokens = 24 + systemTokens + estimateTokens(tailText)
