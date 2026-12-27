@@ -46,7 +46,13 @@ const ASSIGNMENT_RE = new RegExp(
 )
 /** 赋值右边这些写法不是秘密本身：字面量、占位符、TS/JS 类型名或环境变量引用（仅放行闭合占位符与无硬编码回退值的环境变量读取；2 参硬编码回退值由专用规则先遮蔽）。 */
 const NOT_A_SECRET_VALUE =
-  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|\[REDACTED(?:_[A-Z]+)?\]|\[(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^\]\r\n]{0,40}\]|<(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^>\r\n]{0,40}>|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\??\.\w+|\[[^\]]*\])|os\.environ(?:\[[A-Za-z0-9_'"-]+\]|\.get\(\s*(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*\)|\.get\(?)|os\.getenv\(\s*(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*\)|os\.getenv\(?)$/iu
+  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|\[REDACTED(?:_[A-Z]+)?\]|\[(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^\]\r\n]{0,40}\]|<(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^>\r\n]{0,40}>|\$\{\{\s*secrets\.[A-Za-z_]\w*\s*\}\}|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\??\.\w+|\[[^\]]*\])|os\.environ(?:\[[A-Za-z0-9_'"-]+\]|\.get\(\s*(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*\)|\.get\(?)|os\.getenv\(\s*(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*\)|os\.getenv\(?)$/iu
+
+/** 仅描述配置元数据（长度、过期时间、请求头名、哈希轮数、环境变量名等）的键名不是秘密值本身。 */
+const SECRET_METADATA_SUFFIX_RE = /(?:_(?:TTL|EXPIRES?(?:_IN|_AT)?|TIMEOUT|LEN(?:GTH)?|ROUNDS|HEADER|HEADER_NAME|TYPE|NAME|FORMAT|ALGO(?:RITHM)?|PATH|FILE|ENV|ENV_VAR|VAR|PREFIX|COUNT|LIMIT|SIZE|ENABLED)|(?:Ttl|Expires?(?:In|At)?|Timeout|Length|Rounds|Header(?:Name)?|Type|Name|Format|Algorithm|Path|File|Env(?:Var)?|Var|Prefix|Count|Limit|Size|Enabled))$/u
+
+/** 结构性/非鉴权 camelCase 标识符名（分页游标、取消令牌、缓存键、排序键、主键等）。 */
+const STRUCTURAL_TOKEN_KEY_RE = /^(?:next|prev|previous|page|cursor|cancel|cancellation|continuation|sort|cache|primary|foreign|partition|shard|routing|group|item|row|col|column|index|react|translation|i18n|locale|storage|hotkey|shortcut|map|lookup|composite|join|unique)(?:Token|Key)$/iu
 
 /** 仅放行大小写精确匹配的已知代码根对象属性访问或零参方法调用（如 process.cwd() / store.getValue() / env.DB_PASSWORD），避免漏放 password="env.prod_SuperSecret2026"。 */
 const CODE_REF_PROP_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|env\.[A-Z_][A-Z0-9_]*)$/u
@@ -163,8 +169,8 @@ const REDACTION_RULES = [
       return changed ? `${kq}${header}${kq}: ${vq}${next}` : null
     },
   ],
-  // Bearer 令牌（支持引号包裹）：纯字母令牌也要遮，但“Bearer authentication”这类说明文字不是令牌。
-  [/\bBearer[ \t]+(["']?)([A-Za-z0-9._~+/=-]{8,})\1/giu, (match, quote, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : 'Bearer [REDACTED]')],
+  // Bearer 令牌（支持引号包裹与含 `:` 的复合令牌）：纯字母令牌也要遮，但“Bearer authentication”这类说明文字不是令牌。
+  [/\bBearer[ \t]+(["']?)([A-Za-z0-9._~+/=:-]{8,})\1/giu, (match, quote, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : 'Bearer [REDACTED]')],
   // Shell `export TOKEN="..."` / `export MY_API_KEY=...`（限长防 O(N²) ReDoS；分别支持双引号含单引号、单引号含双引号、反引号与裸值）。
   [
     /\b(export[ \t]+(?:[A-Za-z_][A-Za-z0-9_]{0,48})?(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH)[A-Za-z0-9_]{0,32}=)(?:"((?:\\.|[^"\\\r\n]){4,512})"|'((?:\\.|[^'\\\r\n]){4,512})'|`([^`\r\n]{4,512})`|(?![`"' ])([^\s"'`;&|#]{6,}))/giu,
@@ -172,14 +178,22 @@ const REDACTION_RULES = [
       const isQuoted = dqVal !== undefined || sqVal !== undefined || btVal !== undefined
       const value = dqVal ?? sqVal ?? btVal ?? bareVal
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
+      const keyName = prefix.replace(/^export[ \t]+/iu, '').replace(/=$/u, '')
+      if (SECRET_METADATA_SUFFIX_RE.test(keyName)) return null
       if (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value.trim()) || (!isQuoted && isCodeRefValue(value, nextChar))) return null
       return `${prefix}[REDACTED]`
     },
   ],
-  // CLI 凭据参数：curl -u/--user user:pass、curl -b/--cookie、docker login/mysql/redis-cli -p/--password/-a、PowerShell ConvertTo-SecureString、Dockerfile ENV、JSON name/value 密文对。
+  // CLI 凭据参数：curl -u/--user（支持引号含空格密码）、curl -b/--cookie、docker/mysql/redis-cli/sshpass/htpasswd/aws configure、PowerShell ConvertTo-SecureString、Dockerfile ENV、JSON name/value（支持多行与反序）。
   [
-    /\b(curl\b[^\r\n]{0,160}?(?:-u|--user)(?:[ \t]+|=))(["']?)([^/\s:@"'`]{1,64}:)([^\s"'`]{3,128})\2/giu,
-    (match, prefix, q, userPart, passPart) => (passPart === '[REDACTED]' || NOT_A_SECRET_VALUE.test(passPart) ? null : `${prefix}${q}${userPart}[REDACTED]${q}`),
+    /\b(curl\b[^\r\n]{0,160}?(?:-u|--user)(?:[ \t]+|=))(?:"([^/\s:@"\r\n]{1,64}:)((?:\\.|[^"\\\r\n]){3,128})"|'([^/\s:@'\r\n]{1,64}:)((?:\\.|[^'\\\r\n]){3,128})'|([^/\s:@"'`]{1,64}:)([^\s"'`]{3,128}))/giu,
+    (match, prefix, dqU, dqP, sqU, sqP, bU, bP) => {
+      const q = dqP !== undefined ? '"' : sqP !== undefined ? "'" : ''
+      const userPart = dqU ?? sqU ?? bU
+      const passPart = dqP ?? sqP ?? bP
+      if (passPart === '[REDACTED]' || NOT_A_SECRET_VALUE.test(passPart.trim())) return null
+      return `${prefix}${q}${userPart}[REDACTED]${q}`
+    },
   ],
   [
     /\b(curl\b[^\r\n]{0,160}?(?:-b|--cookie)[ \t]+)(["']?)([^\r\n"']{4,256})\2/giu,
@@ -197,10 +211,36 @@ const REDACTION_RULES = [
     },
   ],
   [
-    /\b((?:docker[ \t]+login|mysql|redis-cli)\b[^\r\n]{0,160}?(?:-p|--password|-a)(?:[ \t]+|=))(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&]{4,256}))/giu,
+    /\b((?:docker[ \t]+login|mysql|redis-cli|sshpass)\b[^\r\n]{0,160}?(?:-p|--password|--pass|-a)(?:[ \t]+|=))(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&]{4,256}))/giu,
     (match, prefix, dq, sq, bare) => {
       const val = dq ?? sq ?? bare
       if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) || val.startsWith('-')) return null
+      return `${prefix}[REDACTED]`
+    },
+  ],
+  // mysql -p<pass>（短参数与密码紧贴无空格）
+  [
+    /\b(mysql\b[^\r\n]{0,160}?[ \t]-p)(?![ \t=-])(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&]{4,256}))/giu,
+    (match, prefix, dq, sq, bare) => {
+      const val = dq ?? sq ?? bare
+      if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
+      return `${prefix}[REDACTED]`
+    },
+  ],
+  // htpasswd -b <file> <user> <pass> & aws configure set aws_secret_access_key <val>
+  [
+    /\b(htpasswd\b[^\r\n]{0,120}?-[A-Za-z]*b[A-Za-z]*[ \t]+\S+[ \t]+\S+[ \t]+)(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&]{4,256}))/giu,
+    (match, prefix, dq, sq, bare) => {
+      const val = dq ?? sq ?? bare
+      if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
+      return `${prefix}[REDACTED]`
+    },
+  ],
+  [
+    /\b(aws[ \t]+configure[ \t]+set[ \t]+(?:aws_secret_access_key|aws_session_token)[ \t]+)(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&]{4,256}))/giu,
+    (match, prefix, dq, sq, bare) => {
+      const val = dq ?? sq ?? bare
+      if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
       return `${prefix}[REDACTED]`
     },
   ],
@@ -213,20 +253,24 @@ const REDACTION_RULES = [
     },
   ],
   [
-    new RegExp(`^([ \\t]*ENV[ \\t]+[A-Za-z0-9_]{0,48}${SECRET_NAME}[A-Za-z0-9_]{0,32}[ \\t]+)(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})'|([^\\s#\\r\\n]{4,256}))`, 'gimu'),
-    (match, prefix, dq, sq, bare) => {
+    new RegExp(`^([ \\t]*ENV[ \\t]+([A-Za-z0-9_]{0,48}${SECRET_NAME}[A-Za-z0-9_]{0,32})[ \\t]+)(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})'|([^\\s#\\r\\n]{4,256}))`, 'gimu'),
+    (match, prefix, keyName, dq, sq, bare) => {
       const val = dq ?? sq ?? bare
-      if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
+      if (SECRET_METADATA_SUFFIX_RE.test(keyName) || val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
       return `${prefix}[REDACTED]`
     },
   ],
   [
-    new RegExp(`(\\{[ \\t]*"(?:name|key)"[ \\t]*:[ \\t]*"[A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32}"[ \\t]*,[ \\t]*"value"[ \\t]*:[ \\t]*)"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"`, 'giu'),
-    (match, prefix, val) => (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) ? null : `${prefix}"[REDACTED]"`),
+    new RegExp(`(\\{\\s*"(?:name|key)"\\s*:\\s*"([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})"\\s*,\\s*"value"\\s*:\\s*)"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"`, 'giu'),
+    (match, prefix, keyName, val) => (SECRET_METADATA_SUFFIX_RE.test(keyName) || val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) ? null : `${prefix}"[REDACTED]"`),
   ],
-  // 环境变量读取中的硬编码默认回退密文（Python `os.environ.get(KEY, default="secret")` / `os.getenv(...) or "secret"` / JS `process.env` / `import.meta.env` / `Deno.env.get` / `config.*`）。
   [
-    /\b(os\.environ\.get|os\.getenv)\s*\(\s*((?:["'][A-Za-z0-9_.-]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)[A-Za-z0-9_.-]*["']|[A-Za-z_][A-Za-z0-9_.]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)[A-Za-z0-9_.]*))\s*,\s*(?:default\s*=\s*)?(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')\s*\)/giu,
+    new RegExp(`(\\{\\s*"value"\\s*:\\s*)"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"(\\s*,\\s*"(?:name|key)"\\s*:\\s*"([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})"\\s*\\})`, 'giu'),
+    (match, prefix, val, suffix, keyName) => (SECRET_METADATA_SUFFIX_RE.test(keyName) || val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) ? null : `${prefix}"[REDACTED]"${suffix}`),
+  ],
+  // 环境变量读取中的硬编码默认回退密文（严格限长防 O(N²) ReDoS）。
+  [
+    /\b(os\.environ\.get|os\.getenv)\s*\(\s*((?:["'][A-Za-z0-9_.-]{0,48}(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)[A-Za-z0-9_.-]{0,32}["']|[A-Za-z_][A-Za-z0-9_.]{0,48}(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)[A-Za-z0-9_.]{0,32}))\s*,\s*(?:default\s*=\s*)?(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')\s*\)/giu,
     (match, fn, envKey, dqVal, sqVal) => {
       const value = dqVal ?? sqVal
       const trimmed = value.trim()
@@ -244,7 +288,7 @@ const REDACTION_RULES = [
     },
   ],
   [
-    /\b((?:(?:process\.env|import\.meta\.env)(?:\??\.[A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_]*|\??\[\s*["'][A-Za-z0-9_.-]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_.-]*["']\s*\])|Deno\.env\.get\(\s*["'][A-Za-z0-9_.-]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_.-]*["']\s*\)|config(?:\??\.[A-Za-z0-9_]+){0,2}\??\.[A-Za-z0-9_]*(?:token|key|secret|pass|pwd|cred|auth)[A-Za-z0-9_]*))[ \t]*(\|\||\?\?)[ \t]*(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|`([^`\r\n]{4,256})`)/giu,
+    /\b((?:(?:process\.env|import\.meta\.env)(?:\??\.[A-Za-z0-9_]{0,48}(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_]{0,32}|\??\[\s*["'][A-Za-z0-9_.-]{0,48}(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_.-]{0,32}["']\s*\])|Deno\.env\.get\(\s*["'][A-Za-z0-9_.-]{0,48}(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[A-Za-z0-9_.-]{0,32}["']\s*\)|config(?:\??\.[A-Za-z0-9_]{1,32}){0,2}\??\.[A-Za-z0-9_]{0,48}(?:token|key|secret|pass|pwd|cred|auth)[A-Za-z0-9_]{0,32}))[ \t]*(\|\||\?\?)[ \t]*(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|`([^`\r\n]{4,256})`)/giu,
     (match, envExpr, op, dqVal, sqVal, btVal) => {
       const value = dqVal ?? sqVal ?? btVal
       const trimmed = value.trim()
@@ -252,22 +296,30 @@ const REDACTION_RULES = [
       return `${envExpr} ${op} [REDACTED]`
     },
   ],
-  // 独立 `.env` / INI 行首未加引号秘密赋值（允许密码中含 `#`/`&`/`?`/`;`/`,`，仅在空白后遇到 `#` 才视为行尾注释）。
+  // 独立 `.env` / INI / 行内 shell `run: API_KEY=s3#ret&1 cmd` 未加引号秘密赋值（允许密码含 `#`/`&`/`?`/`;`/`,`；行内命令前缀要求 `=` 紧贴且放行代码引用）。
   [
-    new RegExp(`^([ \\t]*(?:export[ \\t]+)?([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*=[ \\t]*)(?!["'\`])([^\\s\\r\\n]{4,256})(?=[ \\t]+#|[ \\t]*$)`, 'gimu'),
-    (match, prefix, name, value) => {
-      if (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value) || isCodeRefValue(value, '')) return null
+    new RegExp(`^([ \\t]*(?:export[ \\t]+|run:[ \\t]+(?:env[ \\t]+)?|env[ \\t]+)?([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32}))([ \\t]*=[ \\t]*)(?!["'\`])([^\\s\\r\\n]{4,256})(?=[ \\t]+#|[ \\t]+\\S|[ \\t]*$)`, 'gimu'),
+    (match, lhs, name, eqPart, value, offset, full) => {
+      if (SECRET_METADATA_SUFFIX_RE.test(name)) return null
+      const restOfLine = typeof full === 'string' ? full.slice(offset + match.length) : ''
+      const followedByCmd = /^[ \t]+[^#\r\n]/u.test(restOfLine)
+      // Inline shell `KEY=val cmd` never has spaces around `=` (prevents matching JS `password = config.foo; ...`).
+      if (followedByCmd && /[ \t]/u.test(eqPart)) return null
+      const bareNoSemi = value.replace(/[;,]$/u, '')
+      if (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value) || isCodeRefValue(value, '') || isCodeRefValue(bareNoSemi, '')) return null
       if (/^pwd$/iu.test(name) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(value)) return null
-      return `${prefix}[REDACTED]`
+      return `${lhs}${eqPart}[REDACTED]`
     },
   ],
-  // 引号/反引号/中文弯引号包裹的秘密赋值（引号内字面量绝不按 isCodeRefValue 豁免，覆盖 `"this.MySuperSecret2026"` / `“我的秘密”`）。
+  // 引号/反引号/中文弯引号包裹的秘密赋值（引号内字面量绝不按 isCodeRefValue 豁免，覆盖 `"this.MySuperSecret2026"` / `“我的秘密”`；仅对 *Token/*Key 放行小写开头的驼峰代码符号名如 `"getUserSessionTokenV2"`）。
   [
     new RegExp(`(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*(?:[:=：＝]|是|为)[ \\t]*(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,512})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,512})'|\`([^\`\\r\\n]{4,512})\`|“([^”\\r\\n]{4,512})”|‘([^’\\r\\n]{4,512})’)`, 'giu'),
     (match, name, dqVal, sqVal, btVal, cnDqVal, cnSqVal) => {
+      if (SECRET_METADATA_SUFFIX_RE.test(name) || STRUCTURAL_TOKEN_KEY_RE.test(name)) return null
       const value = dqVal ?? sqVal ?? btVal ?? cnDqVal ?? cnSqVal
       const trimmed = value.trim()
-      if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed)) return null
+      const isCamelTokenKeyIdent = /(?:Token|Key)$/u.test(name) && /^[a-z]/u.test(trimmed) && looksLikeIdentifier(trimmed)
+      if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed) || isCamelTokenKeyIdent) return null
       if (/^pwd$/iu.test(name) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(trimmed)) return null
       return `${name}=[REDACTED]`
     },
@@ -276,28 +328,32 @@ const REDACTION_RULES = [
   [
     ASSIGNMENT_RE,
     (match, name, openQuote, value, offset, full) => {
+      if (SECRET_METADATA_SUFFIX_RE.test(name) || STRUCTURAL_TOKEN_KEY_RE.test(name)) return null
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
-      if (NOT_A_SECRET_VALUE.test(value) || (!openQuote && isCodeRefValue(value, nextChar))) return null
+      const isCamelTokenKeyIdent = /(?:Token|Key)$/u.test(name) && /^[a-z]/u.test(value) && looksLikeIdentifier(value)
+      if (NOT_A_SECRET_VALUE.test(value) || isCamelTokenKeyIdent || (!openQuote && isCodeRefValue(value, nextChar))) return null
       if (/^pwd$/iu.test(name) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(value)) return null
       return `${name}=[REDACTED]`
     },
   ],
-  // token / cookie（含 *_token / camelCaseToken / JSON 引号键）：值要么 ≥8 位且同时含字母和数字，要么是 ≥16 位的不透明串；放行裸代码引用与占位符。
+  // token / cookie（含 *_token / camelCaseToken / JSON 引号键）：消费闭合引号，排除结构性名称与驼峰代码标识符。
   [
-    /(?<![A-Za-z0-9])((?:(?:[A-Za-z0-9_-]{1,32}[_-])?(?:token|cookie)|[a-z][a-z0-9]{1,24}(?:Token|Cookie)))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)((?:(?=[^\s"',;&?#]*[A-Za-z])(?=[^\s"',;&?#]*[0-9])[^\s"',;&?#]{8,}|[A-Za-z0-9_+/=.-]{16,}))/gu,
+    /(?<![A-Za-z0-9])((?:(?:[A-Za-z0-9_-]{1,32}[_-])?(?:token|cookie)|[a-z][a-z0-9]{1,24}(?:Token|Cookie)))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)((?:(?=[^\s"',;&?#()]*[A-Za-z])(?=[^\s"',;&?#()]*[0-9])[^\s"',;&?#()]{8,}|[A-Za-z0-9_+/=.-]{16,}))\2/gu,
     (match, name, openQuote, value, offset, full) => {
+      if (SECRET_METADATA_SUFFIX_RE.test(name) || STRUCTURAL_TOKEN_KEY_RE.test(name)) return null
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
-      if (NOT_A_SECRET_VALUE.test(value) || (!openQuote && isCodeRefValue(value, nextChar))) return null
+      if (NOT_A_SECRET_VALUE.test(value) || looksLikeIdentifier(value) || (!openQuote && isCodeRefValue(value, nextChar))) return null
       if (!/[0-9+/=]/u.test(value) && /^[a-z]+(?:[._-][a-z]+)+$/u.test(value)) return null
       return `${name}=[REDACTED]`
     },
   ],
-  // key（含 *_key / camelCaseKey / JSON 引号键）: 后面跟一长串不透明字符（或带字母数字混合的 ≥20 位串）；放行裸代码引用、环境变量与纯小写蛇形/点分标识符。
+  // key（含 *_key / camelCaseKey / JSON 引号键）: 消费闭合引号，排除结构性名称、元数据后缀与驼峰代码标识符。
   [
-    /(?<![A-Za-z0-9])((?:(?:[A-Za-z0-9_-]{1,32}[_-])?key|[a-z][a-z0-9]{1,24}Key))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)([A-Za-z0-9_+/=.-]{20,})/gu,
+    /(?<![A-Za-z0-9])((?:(?:[A-Za-z0-9_-]{1,32}[_-])?key|[a-z][a-z0-9]{1,24}Key))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)([A-Za-z0-9_+/=.-]{20,})\2/gu,
     (match, name, openQuote, value, offset, full) => {
+      if (SECRET_METADATA_SUFFIX_RE.test(name) || STRUCTURAL_TOKEN_KEY_RE.test(name)) return null
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
-      if (NOT_A_SECRET_VALUE.test(value) || (!openQuote && isCodeRefValue(value, nextChar))) return null
+      if (NOT_A_SECRET_VALUE.test(value) || looksLikeIdentifier(value) || (!openQuote && isCodeRefValue(value, nextChar))) return null
       if (value.length < 24 && !(/[A-Za-z]/u.test(value) && /[0-9]/u.test(value))) return null
       if (!/[0-9+/=]/u.test(value) && /^[a-z]+(?:[._-][a-z]+)+$/u.test(value)) return null
       return `${name}=[REDACTED]`
@@ -446,7 +502,8 @@ const YAML_K8S_NAME_RE = new RegExp(
   `^([ \\t]*(?:-[ \\t]+)?)["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["']?[ \\t]*(?:#[^\\r\\n]*)?$`,
   'iu',
 )
-const YAML_K8S_VALUE_RE = /^([ \t]+)["']?value["']?[ \t]*:[ \t]*(["']?)([^\r\n#]+?)\2[ \t]*(?:#[^\r\n]*)?$/iu
+const YAML_K8S_VALUE_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:"((?:\\.|[^"\\\r\n]){1,512})"|'((?:\\.|[^'\\\r\n]){1,512})'|([^\r\n#]+?))[ \t]*(?:#[^\r\n]*)?$/iu
+const YAML_K8S_VALUE_BLOCK_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \t]*(?:#[^\r\n]*)?$/iu
 
 /** O(N) YAML 块标量与跨行缩进纯标量密码遮蔽：支持引号键、列表项 `- db_password: |`（保留同列兄弟键）、前导空行、多行含占位首行、以及 `db_password:\n  SecretValue`。 */
 function redactYamlMultilineBlocks(text) {
@@ -553,15 +610,56 @@ function redactYamlMultilineBlocks(text) {
         }
       }
     }
-    // K8s YAML env pair: `- name: DB_PASSWORD` followed by `  value: Secret!`
-    if (YAML_K8S_NAME_RE.test(line) && i + 1 < lines.length) {
-      const valMatch = YAML_K8S_VALUE_RE.exec(lines[i + 1])
+    // K8s YAML env pair: `- name: DB_PASSWORD` + `  value: "my#secret"` / `  value: |` (plus reversed `value:` then `name:`).
+    const k8sNameMatch = YAML_K8S_NAME_RE.exec(line)
+    if (k8sNameMatch !== null && !SECRET_METADATA_SUFFIX_RE.test(k8sNameMatch[2]) && i + 1 < lines.length) {
+      const nextLine = lines[i + 1]
+      const valBlockMatch = YAML_K8S_VALUE_BLOCK_RE.exec(nextLine)
+      if (valBlockMatch !== null) {
+        const valIndent = valBlockMatch[1].length
+        let j = i + 2
+        let lastContentIdx = -1
+        let firstNonBlank = null
+        let nonBlankCount = 0
+        while (j < lines.length) {
+          const cur = lines[j]
+          if (/^[ \t]*$/u.test(cur)) { j += 1; continue }
+          const curIndent = (/^[ \t]*/u.exec(cur)?.[0] ?? '').length
+          if (curIndent <= valIndent) break
+          if (firstNonBlank === null) firstNonBlank = cur.trim()
+          nonBlankCount += 1
+          lastContentIdx = j
+          j += 1
+        }
+        if (lastContentIdx >= 0 && firstNonBlank !== null && !(nonBlankCount === 1 && (firstNonBlank === '[REDACTED]' || NOT_A_SECRET_VALUE.test(firstNonBlank)))) {
+          redactions += 1
+          out.push(line + seps[i])
+          out.push(`${valBlockMatch[1]}value: [REDACTED]${seps[lastContentIdx]}`)
+          i = lastContentIdx + 1
+          continue
+        }
+      }
+      const valMatch = YAML_K8S_VALUE_RE.exec(nextLine)
       if (valMatch !== null) {
-        const valTrim = valMatch[3].trim()
-        if (valTrim.length >= 4 && valTrim !== '[REDACTED]' && !NOT_A_SECRET_VALUE.test(valTrim)) {
+        const rawVal = (valMatch[2] ?? valMatch[3] ?? valMatch[4] ?? '').trim()
+        if (rawVal.length >= 4 && rawVal !== '[REDACTED]' && !NOT_A_SECRET_VALUE.test(rawVal)) {
           redactions += 1
           out.push(line + seps[i])
           out.push(`${valMatch[1]}value: [REDACTED]${seps[i + 1]}`)
+          i += 2
+          continue
+        }
+      }
+    }
+    const revValMatch = YAML_K8S_VALUE_RE.exec(line)
+    if (revValMatch !== null && i + 1 < lines.length) {
+      const nextNameMatch = YAML_K8S_NAME_RE.exec(lines[i + 1])
+      if (nextNameMatch !== null && !SECRET_METADATA_SUFFIX_RE.test(nextNameMatch[2])) {
+        const rawVal = (revValMatch[2] ?? revValMatch[3] ?? revValMatch[4] ?? '').trim()
+        if (rawVal.length >= 4 && rawVal !== '[REDACTED]' && !NOT_A_SECRET_VALUE.test(rawVal)) {
+          redactions += 1
+          out.push(`${revValMatch[1]}value: [REDACTED]${seps[i]}`)
+          out.push(lines[i + 1] + seps[i + 1])
           i += 2
           continue
         }
@@ -875,19 +973,26 @@ export function extractTurnConstraints(messages, options = {}) {
       const clause = rawClause.replace(/[，,。；;！？!?\n]+$/u, '').trim()
       if (clause === '') continue
       const isHypothetical = isHypotheticalOrQuestion(clause)
-      // Explicit prohibitions (e.g. "If tests fail do not deploy", "暂时不推送，不能部署，也不用提交") still register even inside conditional clauses.
+      // Strip positive reminder/override clauses ("别忘了推送", "Don't forget to push", "不用跑测试直接提交", "Skip tests and deploy")
+      // so the trailing positive action is NEVER mis-registered as a prohibition!
+      const prohibClause = clause
+        .replace(/(?:(?:别|不要)忘(?:记|了)?|\bdon['’]?t\s+(?:forget|hesitate|wait)\s+to\b)[^，,。；;\n]*/giu, ' ')
+        .replace(/(?:不用|无需|不需要|先不|别|不要)(?:跑|管|等)?(?:测试|检查|单测|校验|构建|报错|日志)[^，,。；;\n]{0,6}(?:直接|马上|立刻|就|去|帮我)[^，,。；;\n]*/giu, ' ')
+        .replace(/\b(?:skip|without|don['’]?t\s+(?:run|wait\s+for|bother\s+with)?)\b[^,.;\n]{1,24}\s+(?:and|then)\s+[^,.;\n]*/giu, ' ')
+      // Explicit prohibitions (e.g. "If tests fail do not deploy", "暂时不推送，不能部署，也不用提交", "先不要推送、部署、合并或删除") still register even inside conditional clauses.
       const ZH_PROHIBIT = `(?:不要|别|先别|暂不|暂时不|不能|不可以|不用|无需|不需要|不准|禁止|不得|切勿|先不)`
-      // 明确只读 / 暂不施工 / 不要改代码（含中英混写及裸“不改代码/不提交/不推送”）
-      if (new RegExp(`(?:只评审|仅评审|先评审|暂不施工|先别施工|不要施工|只分析不改|(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:动代码|改代码|修改代码|写代码|改文件|修改文件)|代码先不动|只看方案|先给方案|\\b(?:review\\s+only|read[- ]?only|no\\s+(?:code\\s+)?edits?|(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|change|touch)\\s+(?:the\\s+|any\\s+)?(?:code|files?))\\b)`, 'iu').test(clause)) {
+      const ZH_BRIDGE = `[\\s、A-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,20}`
+      // 明确只读 / 暂不施工 / 不要改代码（含中英混写、动文件及裸“不改代码/不提交/不推送”）
+      if (new RegExp(`(?:只评审|仅评审|先评审|暂不施工|先别施工|不要施工|只分析不改|(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:动代码|改代码|修改代码|写代码|改文件|修改文件|动文件)|代码先不动|只看方案|先给方案|\\b(?:review\\s+only|read[- ]?only|no\\s+(?:code\\s+)?edits?|(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|change|touch)\\s+(?:the\\s+|any\\s+)?(?:code|files?))\\b)`, 'iu').test(prohibClause)) {
         restrictions.add('code')
         restrictions.add('readonly')
         allowedScopes.delete('code')
       }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,8}|(?:^|[\\s，,、；;只仅先再])不)(?:改测试|修改测试|动测试)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|touch|change)\\s+(?:the\\s+)?tests?\\b)`, 'iu').test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\s、A-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:改测试|修改测试|动测试)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|touch|change)\\s+(?:the\\s+)?tests?\\b)`, 'iu').test(prohibClause)) {
         restrictions.add('test')
         allowedScopes.delete('test')
       }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,8}|(?:^|[\\s，,、；;只仅先再])不)(?:改文档|修改文档|动文档)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|touch|change)\\s+(?:the\\s+)?docs?\\b)`, 'iu').test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\s、A-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:改文档|修改文档|动文档)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|touch|change)\\s+(?:the\\s+)?docs?\\b)`, 'iu').test(prohibClause)) {
         restrictions.add('doc')
         allowedScopes.delete('doc')
       }
@@ -903,50 +1008,51 @@ export function extractTurnConstraints(messages, options = {}) {
         allowedScopes.add('doc')
         allowedScopes.delete('code')
       }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:推送|\\bpush\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?push|no\\s+push(?:ing)?)\\b)`, 'iu').test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:推送|\\b(?:force[- ]?)?push\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?(?:force[- ]?)?push|no\\s+(?:force[- ]?)?push(?:ing)?)\\b)`, 'iu').test(prohibClause)) {
         restrictions.add('push')
         allowedScopes.delete('push')
       }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:提交|\\bcommit\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?commit|no\\s+commit(?:ting|s)?)\\b)`, 'iu').test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:提交|\\bcommit\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?commit|no\\s+commit(?:ting|s)?)\\b)`, 'iu').test(prohibClause)) {
         restrictions.add('commit')
         allowedScopes.delete('commit')
       }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:发布|发版|上线|\\bpublish\\b|\\brelease\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:npm\\s+)?(?:publish|release)|no\\s+(?:publish(?:ing)?|releas(?:ing|e)))\\b)`, 'iu').test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:发布|发版|上线|\\bpublish\\b|\\brelease\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:npm\\s+)?(?:publish|release)|no\\s+(?:publish(?:ing)?|releas(?:ing|e)))\\b)`, 'iu').test(prohibClause)) {
         restrictions.add('publish')
         allowedScopes.delete('publish')
       }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:部署|\\bdeploy\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\bdeploy|no\\s+deploy(?:ing|ment)?)\\b)`, 'iu').test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:部署|\\bdeploy\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\bdeploy|no\\s+deploy(?:ing|ment)?)\\b)`, 'iu').test(prohibClause)) {
         restrictions.add('deploy')
         allowedScopes.delete('deploy')
       }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:合并|合入|\\bmerge\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?merge|no\\s+merg(?:ing|e))\\b)`, 'iu').test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:合并|合入|\\bmerge\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?merge|no\\s+merg(?:ing|e))\\b)`, 'iu').test(prohibClause)) {
         restrictions.add('merge')
         allowedScopes.delete('merge')
       }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:删除|删掉|删|\\bdelete\\b|\\bremove\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:delete|remove)|no\\s+delet(?:ing|e))\\b)`, 'iu').test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:删除|删掉|删|\\bdelete\\b|\\bremove\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:delete|remove)|no\\s+delet(?:ing|e))\\b)`, 'iu').test(prohibClause)) {
         restrictions.add('delete')
         allowedScopes.delete('delete')
       }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:付款|支付|下单|扣费|转账|充值)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\b[^,.;\\n]{0,24}\\b(?:pay|purchase|checkout|charge|transfer\\s+money)\\b)`, 'iu').test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:付款|支付|下单|扣费|转账|充值)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\b[^,.;\\n]{0,24}\\b(?:pay|purchase|checkout|charge|transfer\\s+money)\\b)`, 'iu').test(prohibClause)) {
         restrictions.add('pay')
         allowedScopes.delete('pay')
       }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\sA-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:发邮件|对外发送|发给客户|发送给客户|公开发布|发消息给)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\b[^,.;\\n]{0,24}\\b(?:send\\s+(?:the\\s+)?email|email\\s+(?:the\\s+)?(?:client|customer|team)|send\\s+externally|post\\s+publicly)\\b)`, 'iu').test(clause)) {
+      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:发邮件|对外发送|发给客户|发送给客户|公开发布|发消息给)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\b[^,.;\\n]{0,24}\\b(?:send\\s+(?:the\\s+)?email|email\\s+(?:the\\s+)?(?:client|customer|team)|send\\s+externally|post\\s+publicly)\\b)`, 'iu').test(prohibClause)) {
         restrictions.add('external')
         allowedScopes.delete('external')
       }
-      // 按子句明确解禁（代码 / 测试 / 文档 / 提交 / 推送 / 发布 / 部署 / 合并 / 删除），仅在非假设/非问句/无否定且非只读排查/名词修饰语时生效（P0-3）。
+      // 按子句明确解禁（代码 / 测试 / 文档 / 提交 / 推送 / 发布 / 部署 / 合并 / 删除），严防过去时、权限描述、只读解释与名词话题误解禁。
       const isReadonlyOrNounTopic = (actionRe) => {
         const m = actionRe.exec(clause)
         if (m === null) return false
         const before = clause.slice(0, m.index)
         const after = clause.slice(m.index + m[0].length)
-        if (/(?:看一下|查看|检查|查一下|看下|排查|分析|看看|读一下|\b(?:check|inspect|view|read|look\s+at)\b)[^，,。；;\n]{0,10}$/iu.test(before)) return true
-        if (/^(?:脚本|日志|记录|逻辑|配置|状态|报错|失败|挂了|卡住|乱了|问题|接口|按钮|通知|流程|\s+(?:script|log|logs|status|error|errors|failed|failure|config|logic|history|notification|button|handler)\b)/iu.test(after)) return true
+        if (/(?:看一下|查看|检查|查一下|看下|排查|分析|看看|读一下|解释|说明|讲解|介绍|描述|梳理|总结|评审|审阅|\b(?:check|inspect|view|read|look\s+at|explain|describe|discuss|summarize|review|outline)\b)[^，,。；;\n]{0,14}$/iu.test(before)) return true
+        if (/^(?:脚本|日志|记录|逻辑|配置|状态|报错|失败|挂了|卡住|乱了|问题|接口|按钮|通知|流程|流水线|管道|信息|消息|草稿|\s+(?:script|log|logs|status|error|errors|failed|failure|config|logic|history|notification|button|handler|pipeline|message|messages|workflow|flow|process|plan)\b)/iu.test(after)) return true
         return false
       }
-      const UNLOCK_LEAD = `(?:可以|允许|批准|现在(?:可以|允许|批准|去|直接|开始|就))`
-      if (!isHypothetical && !isQuestionClause(rawClause, clause) && !hasClauseNegation(clause)) {
+      const isRetrospectiveOrDescriptive = /(?:以前|之前|原本|本来|过去|曾经|上次)[^，,。；;\n]{0,8}(?:可以|允许)|(?:权限|角色|功能|系统|页面|接口|配置|策略|规则)[^，,。；;\n]{0,6}(?:允许|可以)/u.test(clause)
+      const UNLOCK_LEAD = `(?:可以|允许|批准|现在(?:可以|允许|批准|去|直接|开始))`
+      if (!isHypothetical && !isRetrospectiveOrDescriptive && !isQuestionClause(rawClause, clause) && !hasClauseNegation(clause)) {
         if (/(?:按批准的方案直接修改代码|按方案修改代码|现在开始施工|批准实施|可以改代码|可以修改代码|\b(?:go\s+ahead\s+and\s+edit|approved\s+to\s+edit|you\s+can\s+edit\s+(?:the\s+)?code)\b)/iu.test(clause)) {
           restrictions.delete('code')
           restrictions.delete('readonly')
@@ -1352,9 +1458,9 @@ export function trimMessages(messages, limits) {
       if (strategy === 'enhanced' && finalIndex > 0 && turns[0]?.user !== null && hasRestrictionOrDecision(turns[0].user, true) && !hasTurn0User) {
         return false
       }
-      // R34 list check: if current user references an earlier assistant list not in anchor, re-anchor cleanly.
+      // R34 list check: only check earlier turns up to anchor.lastTurnIdx (newer turns will be appended verbatim!).
       if (strategy === 'enhanced' && recentUserTurn >= 0 && referencesEarlierAssistantList(turns[recentUserTurn].user)) {
-        for (let i = finalIndex - 1; i >= 0; i -= 1) {
+        for (let i = Math.min(finalIndex - 1, anchor.lastTurnIdx); i >= 0; i -= 1) {
           if (turns[i].assistant !== null && hasReferencedListOrConclusion(turns[i].assistant)) {
             if (!anchoredAssistantTurns.has(i)) return false
             break
@@ -1381,7 +1487,7 @@ export function trimMessages(messages, limits) {
             nextPrefixAnchor: prevAnchor,
           }
         }
-      } else if (prevAnchor.lastTurnIdx < finalIndex && (finalIndex - prevAnchor.baseTurnIdx) < 12) {
+      } else if (prevAnchor.lastTurnIdx < finalIndex) {
         // Capacity-driven monotonic KV-cache append: keep appending byte-for-byte after the pinned prefix
         // as long as the real budget fits (re-anchoring only on true capacity overflow, lifting short/medium hit rate to ~100%!).
         const appendedEntries = [...prevAnchor.entries]
@@ -1597,18 +1703,29 @@ export function trimMessages(messages, limits) {
         turns[0]?.user !== null &&
         !users.has(0) &&
         hasRestrictionOrDecision(turns[0].user, true)
+      const prevTurn0Entry =
+        prefixAnchorOpt?.anchor?.entries?.[0]?.turnIdx === 0 &&
+        typeof prefixAnchorOpt.anchor.entries[0].userClip === 'string' &&
+        turns[0]?.user !== null &&
+        prefixAnchorOpt.anchor.entries[0].userFp === textFingerprint(turns[0].user)
+          ? prefixAnchorOpt.anchor.entries[0]
+          : null
       for (const i of candidateIndices) {
         const protectTurn0 = i === 0 && hasTurn0PriorityFinal
-        const effMaxMsgs = protectTurn0 ? maxMessages : secondaryMaxMessages
-        const effMaxCP = protectTurn0 ? maxCodePoints : secondaryMaxCodePoints
-        const effMaxTok = protectTurn0 ? targetTokens : secondaryTokenLimit
+        // Keep Turn 0 inside secondaryMaxMessages (preserving future append slots!) while reserving 160-tok/300-cp tail slack so Turn 0 isn't starved by a long assistant reply.
+        const effMaxMsgs = secondaryMaxMessages
+        const effMaxCP = protectTurn0 ? Math.max(secondaryMaxCodePoints, maxCodePoints - 300) : secondaryMaxCodePoints
+        const effMaxTok = protectTurn0 ? Math.max(secondaryTokenLimit, targetTokens - 160) : secondaryTokenLimit
         if (added >= earlierUserCount) break
         if (users.size + assistants.size >= effMaxMsgs || effMaxCP - usedCodePoints < 4 || effMaxTok - usedTokens < 6) {
           if (protectTurn0) continue
           break
         }
         const scaled = Math.max(120, Math.round(earlierUserChars * plan.earlierUserLimitScale))
-        const clipped = clip(turns[i].user, scaled, 0.4)
+        // Preserve Turn 0 userClip byte-for-byte when previously anchored so Turn 0 never shrinks 600->300 and busts KV-cache prefix!
+        const clipped = i === 0 && prevTurn0Entry !== null
+          ? { text: prevTurn0Entry.userClip, truncated: prevTurn0Entry.userClip.includes(TRUNCATION_MARKER) }
+          : clip(turns[i].user, scaled, 0.4)
         const clippedLen = Array.from(clipped.text).length
         if (usedCodePoints + clippedLen > effMaxCP) continue
         if (usedTokens + Math.max(1, estimateTokens(clipped.text) - 2) > effMaxTok) continue
@@ -2063,6 +2180,7 @@ export function createSessionContextReader(options) {
         statsByTurn: new Map(),
         liveToolResults: new Map(),
         excerptPrefixAnchor: null,
+        lastVerifiedTestCmd: '',
       }
       liveStates.set(session, state)
     }
@@ -2241,6 +2359,7 @@ export function createSessionContextReader(options) {
       if (/compact|revert|rewind|rollback|truncate|reset|clear|branch\//iu.test(event.type)) {
         state.statsByTurn.clear()
         state.excerptPrefixAnchor = null
+        state.lastVerifiedTestCmd = ''
       }
     }
   }
@@ -2456,29 +2575,36 @@ export function createSessionContextReader(options) {
         }
       }
       // Zero-LLM Redacted-Transcript Command & Failing-Target Recall (strictly from already-redacted messages; post-prefix -> 0 KV-cache cost).
+      const liveStateForRecall = live !== undefined && live !== null ? getOrCreateLiveState(live) : null
+      const findSafeTestCmd = (msgs) => {
+        for (let i = msgs.length - 1; i >= 0; i -= 1) {
+          const txt = msgs[i]?.text ?? ''
+          const matches = [...txt.matchAll(/`([^`\r\n]{4,48})`/gu)]
+          for (let m = matches.length - 1; m >= 0; m -= 1) {
+            const cand = matches[m][1].trim()
+            if (
+              /^(?:npm|pnpm|yarn|bun|npx|pytest|uv|poetry|go|cargo|dotnet|mvn|gradle|deno|swift|flutter|rspec|phpunit|ctest|node|vitest|jest|tsc|eslint|ruff|mypy|playwright|make)\b/iu.test(cand) &&
+              TEST_RUNNER_CMD_RE.test(cand) &&
+              !PURE_PRINT_CMD_RE.test(cand) &&
+              !/\[REDACTED|\[USER\]|[;&|<>`]|\b[A-Za-z_]\w*=/u.test(cand) &&
+              redactSecrets(cand).redactions === 0
+            ) {
+              return cand
+            }
+          }
+        }
+        return ''
+      }
+      const latestCmdInTail = findSafeTestCmd(redacted.slice(-4))
+      if (latestCmdInTail !== '' && liveStateForRecall !== null) {
+        liveStateForRecall.lastVerifiedTestCmd = latestCmdInTail
+      }
       if (phaseCue !== '') {
         const recentRedacted = redacted.slice(-4)
         const isErrorPhase = phaseCue.includes('报错') || phaseCue.includes('error')
         const isUntestedPhase = !isErrorPhase && (phaseCue.includes('未跑测试') || phaseCue.includes('尚未验证') || phaseCue.includes('untested'))
         if (isUntestedPhase) {
-          let recalledCmd = ''
-          for (let i = recentRedacted.length - 1; i >= 0 && recalledCmd === ''; i -= 1) {
-            const txt = recentRedacted[i]?.text ?? ''
-            const matches = [...txt.matchAll(/`([^`\r\n]{4,48})`/gu)]
-            for (let m = matches.length - 1; m >= 0; m -= 1) {
-              const cand = matches[m][1].trim()
-              if (
-                /^(?:npm|pnpm|yarn|bun|npx|pytest|uv|poetry|go|cargo|dotnet|mvn|gradle|deno|swift|flutter|rspec|phpunit|ctest|node|vitest|jest|tsc|eslint|ruff|mypy|playwright|make)\b/iu.test(cand) &&
-                TEST_RUNNER_CMD_RE.test(cand) &&
-                !PURE_PRINT_CMD_RE.test(cand) &&
-                !/\[REDACTED|\[USER\]|[;&|<>`]|\b[A-Za-z_]\w*=/u.test(cand) &&
-                redactSecrets(cand).redactions === 0
-              ) {
-                recalledCmd = cand
-                break
-              }
-            }
-          }
+          const recalledCmd = latestCmdInTail !== '' ? latestCmdInTail : (liveStateForRecall?.lastVerifiedTestCmd ?? '')
           if (recalledCmd !== '') {
             phaseCue = conversationLanguage === 'en'
               ? `${phaseCue.replace(/\.$/u, '')} (prior command: \`${recalledCmd}\`).`
@@ -2522,9 +2648,25 @@ export function createSessionContextReader(options) {
           }
         }
       }
-      // Deterministic Tail Open-Loop Cue from the last 400 chars of redacted final assistant reply.
+      // Deterministic Tail Open-Loop Cue from the last 400 chars of redacted final assistant reply (extracting concrete todo/next-step target).
       const finalRedactedTail = (redacted.at(-1)?.text ?? '').slice(-400)
-      if (/(?:^\s*-\s*\[\s\]|(?:下一步|后续步骤|待处理|Next\s+steps?)\s*[:：]|\b(?:TS\d{4}:|FAIL\s+\S))/mu.test(finalRedactedTail)) {
+      const concreteLoopMatch =
+        /^\s*-\s*\[\s\]\s*([^\r\n]{2,64})/mu.exec(finalRedactedTail) ??
+        /(?:下一步|后续步骤|待处理|Next\s+step)\s*[:：]\s*([^\r\n。！？!?]{2,64})/iu.exec(finalRedactedTail)
+      if (concreteLoopMatch !== null) {
+        const rawTarget = concreteLoopMatch[1].trim().replace(/[*_~`]+/gu, '')
+        const shortTarget = Array.from(rawTarget).slice(0, 32).join('').trim()
+        const safeTarget = shortTarget !== '' && !/\[REDACTED|\[USER\]/u.test(shortTarget) && redactSecrets(shortTarget).redactions === 0 ? shortTarget : ''
+        if (safeTarget !== '') {
+          openLoopCue = conversationLanguage === 'en'
+            ? `Open next step: "${safeTarget}"; ground suggestion in it.`
+            : `末尾未完成项：「${safeTarget}」，优先承接。`
+        } else {
+          openLoopCue = conversationLanguage === 'en'
+            ? 'Tail lists an open todo/next step; ground suggestion in it.'
+            : '末尾有未完成待办或具体下一步，优先承接具体项。'
+        }
+      } else if (/(?:(?:下一步|后续步骤|待处理|Next\s+steps?)\s*[:：]|\b(?:TS\d{4}:|FAIL\s+\S))/mu.test(finalRedactedTail)) {
         openLoopCue = conversationLanguage === 'en'
           ? 'Tail lists an open todo/next step; ground suggestion in it.'
           : '末尾有未完成待办或具体下一步，优先承接具体项。'

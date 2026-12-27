@@ -160,12 +160,12 @@ export function buildMainPrefixRequest(input) {
   }
 
   // Prevent silent KV-cache bust when parent session ran with a different reasoning effort/budget
-  // (e.g. parent 'high' vs prediction 'off' or 'low' busts thinking-budget cache keys on providers like Anthropic).
+  // (including when parent explicitly ran non-off effort like 'high' while predEffort is unset/default).
   const parentEffortRaw = reqContext?.reasoningEffort ?? header?.reasoningEffort
   const predEffortRaw = predReasoningEffort ?? route?.reasoningEffort ?? config?.reasoningEffort
   const parentEffort = normalizeReasoningEffort(parentEffortRaw)
   const predEffort = normalizeReasoningEffort(predEffortRaw)
-  if (parentEffort !== '' && predEffort !== '' && parentEffort !== predEffort) {
+  if (parentEffort !== '' && (predEffort !== '' ? parentEffort !== predEffort : parentEffort !== 'off')) {
     return { ok: false, reason: 'prefix-ineligible:reasoning-mode-mismatch' }
   }
 

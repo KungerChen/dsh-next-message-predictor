@@ -29,9 +29,10 @@ export function detectConversationLanguage(messages) {
     .replace(/['"“‘][\u3400-\u9fff]{1,6}['"”’]/gu, ' ')
     .replace(/https?:\/\/[^\s]+/giu, ' ')
     .replace(/(?:^|[\s"'`(])(?:[A-Za-z0-9_.-]+\/){1,8}[A-Za-z0-9_.-]+/gu, ' ')
-    .replace(/^\s*(?:at\s+\S+.*|(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|Error|FAIL|Expected:|Received:)[^\n]*)$/gmu, ' ')
+    .replace(/^\s*(?:at\s+\S+.*|File\s+"[^"]+",\s+line\s+\d+.*|Traceback\s+\(most\s+recent\s+call\s+last\):|goroutine\s+\d+.*|thread\s+'[^']+'\s+panicked\s+at.*|error\[E\d+\]:.*|(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|ValueError|KeyError|RuntimeError|Error|FAIL|Expected:|Received:)[^\n]*)$/gmu, ' ')
+    .replace(/(?<=：)\s*(?:[A-Z][a-z]+(?:Error|Exception)|E(?:NOENT|ACCES|TIMEDOUT|CONNREFUSED|BUSY|PERM))[^\n]{0,120}/gu, ' ')
     .replace(/\b[A-Z][a-z]+(?:Error|Exception)(?:\s*\[[^\]]+\])?\s*:\s*[^\n]{0,120}/gu, ' ')
-    .replace(/\b(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker|kubectl|gh|tsc|eslint|vitest|jest)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+(?:=[^\s\u3400-\u9fff]+)?|(?!(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|show|shows|did|does|why|how|what|here|there|when|with|from|into|that|this|but|and|not|fail|failed|fails|work|works|print|prints|return|returns|output|outputs)\b)[A-Za-z0-9_.:/@=-]+)){0,4}|\bgo\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bnode\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bmake\s+(?:-[A-Za-z]|[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)(?=\s|$))/gu, ' ')
+    .replace(/\b(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker|kubectl|gh|tsc|eslint|vitest|jest|curl|deno|psql|redis-cli|aws|ssh|rg|grep|terraform|helm|mvn|gradle|dotnet|swift|flutter|ruff|mypy|playwright)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+(?:=[^\s\u3400-\u9fff]+)?|(?!(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|show|shows|did|does|why|how|what|here|there|when|with|from|into|that|this|but|and|not|fail|failed|fails|work|works|print|prints|return|returns|output|outputs)\b)[A-Za-z0-9_.:/@=-]+)){0,4}|\bgo\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bnode\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bmake\s+(?:-[A-Za-z]|[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)(?=\s|$))/gu, ' ')
   const EN_FUNCTION_WORDS_RE = /\b(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b/iu
   // Exclude CLI flags/paths (`-a`, `-it`, `my-feature`, `a/src/app.js`) and quoted args (`-m "fix the bug"`) when detecting bare CLI commands.
   const CLI_EN_PROSE_RE = /(?<![-/=:])\b(?:the|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b(?![-/=:])/iu
@@ -40,12 +41,14 @@ export function detectConversationLanguage(messages) {
     if (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(s)) return false
     const unquoted = s.replace(/"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'/gu, ' ')
     if (CLI_EN_PROSE_RE.test(unquoted)) return false
-    return /^(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker|kubectl|gh|tsc|eslint|vitest|jest)\b|go\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b|node\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b|make(?:\s+-[A-Za-z]|\s+[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)*$)[^\n]{0,100}$/u.test(s)
+    return /^(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker|kubectl|gh|tsc|eslint|vitest|jest|curl|deno|psql|redis-cli|aws|ssh|rg|grep|terraform|helm|mvn|gradle|dotnet|swift|flutter|ruff|mypy|playwright)\b|go\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b|node\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b|make(?:\s+-[A-Za-z]|\s+[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)*$)[^\n]{0,100}$/u.test(s)
   }
   const classify = (text) => {
     const prose = stripCodeAndPaths(text)
     const cjk = (prose.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/gu) ?? []).length
     const latin = (prose.match(/[A-Za-z]{2,}/gu) ?? []).length
+    // English sentence containing short embedded unquoted CJK UI labels (e.g. "Change 确定 to 保存").
+    if (cjk > 0 && cjk <= 6 && latin >= 2 && EN_FUNCTION_WORDS_RE.test(prose) && /^[A-Za-z]{2,}\s/u.test(prose.trim()) && latin >= Math.ceil(cjk / 2)) return 'en'
     if (cjk >= 2 && latin < cjk * 3 && !(EN_FUNCTION_WORDS_RE.test(prose) && latin >= cjk * 2)) return 'zh'
     if (cjk >= 1 && !EN_FUNCTION_WORDS_RE.test(prose) && latin < cjk * 6) return 'zh'
     if (latin >= 2 && cjk === 0) return 'en'

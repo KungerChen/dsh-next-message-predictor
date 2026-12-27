@@ -10,11 +10,11 @@
 
 /** 明确的禁止/否定词，出现在同一短分句内动作之前表示拒绝或限制该动作（严禁跨转折词如“直接/但是/and/then”误否定后续动作，且不匹配“不错/不如/不然/不妨”等正面词）。 */
 const NEGATION_BEFORE_RE = /(?:(?:不要再|别再|先不要|不要直接|别直接|别顺手|不要|先别|别|暂不要|暂不|先不|切勿|禁止|不得|不准|勿)[^，,。；;\n]{0,14}|(?<=^|[\s，,、；;先再只仅])不(?=(?:要|准|得|推|提|发|部|合|删|清|付|转|支|改|动|写))[^，,。；;\n]{0,6}|(?:\b(?:don['’]?t|do\s+not|never|avoid)\b[^,.;\n]{0,24})|(?:\b(?:skip|without)\b(?:\s+(?:the|a|an|any|my|our|this|that))?\s*))$/iu
-/** 否定作用域阻断转折词（例如“不用跑测试直接推送”“不用管测试马上推送”“Skip tests and push”中，否定只作用于前半段，不覆盖后半段高影响动作；但“不要马上推送”“不要把改动直接推送”“don't just push”保持否定，且不误伤“只读/只有/就绪”）。 */
-const NEGATION_PIVOT_RE = /(?:(?<!(?:不要再|不要|先别|别再|别|暂不|先不|切勿|禁止|不得|不准|勿))(?:直接|顺手|顺便|只(?!(?:读|有|是))|就(?!绪)|马上|立刻|立马|赶紧|快去?)|但是?|而是|然后|接着|改而|改为|\bbut\b|(?<!\b(?:don['’]?t|do\s+not|never|not)\s+)\bjust\b|\bthen\b|\binstead\b)/giu
-/** 提醒/反否定祈使转折（如“别忘了推送”“Don't forget to push”“别管测试了帮我推送”实质为正向执行指令，绝不能当作否定）。 */
-const REMINDER_POSITIVE_PIVOT_RE = /(?:(?:别|不要)忘(?:记|了)?|记得|(?:别|不要)管[^，,。；;\n]{0,12}(?:帮我|请|去)|\bdon['’]?t\s+(?:forget|hesitate|wait)\s+to\b)/giu
-const EN_SKIP_AND_RE = /\b(?:skip|without)\b[^,.;\n]{1,20}\s+and\s+/giu
+/** 否定作用域阻断转折词（例如“不用跑测试直接推送”“不用管测试马上推送”“Skip tests and push”中，否定只作用于前半段，不覆盖后半段高影响动作；但“不要现在马上推送”“不要顺手就推送”“不要轻易直接删除”“do not blindly just deploy”保持否定）。 */
+const NEGATION_PIVOT_RE = /(?:直接|顺手|顺便|只(?!(?:读|有|是))|就(?!绪)|马上|立刻|立马|赶紧|快去?|但是?|而是|然后|接着|改而|改为|\bbut\b|\bjust\b|\bthen\b|\binstead\b)/giu
+/** 提醒/反否定祈使转折（如“别忘了推送”“Don't forget to push”“别管报错推送吧”“不要等测试了去部署”实质为正向执行指令，绝不能当作否定）。 */
+const REMINDER_POSITIVE_PIVOT_RE = /(?:(?:别|不要)忘(?:记|了)?|记得|(?:别|不要)(?:管|等)(?:测试|报错|日志|检查|单测|构建|问题|这些|那些|它|了|[^，,。；;\n]{1,6}(?:了|帮我|请|去))(?:[了啦吧\s]*(?:帮我|请|去|直接|马上))?|\bdon['’]?t\s+(?:forget|hesitate|wait)\s+to\b)/giu
+const EN_SKIP_AND_RE = /(?:\b(?:skip|without)\b[^,.;\n]{1,20}|\b(?:don['’]?t|do\s+not)\s+(?:wait(?:\s+for\s+\w+(?:\s+\w+)?)?|bother(?:\s+with\s+\w+)?|run\s+tests?|test))\s+and\s+/giu
 
 /** 只读查看前缀 + 高影响词作名词修饰语（如“看一下消息推送逻辑”“看下 git commit 记录”“Check deploy status”）。 */
 const READONLY_TOPIC_PREFIX_RE = /^(?:看一下|查看|检查|查一下|定位|分析|解释|看看|排查|读一下|看下|\b(?:check|inspect|explain|read|show|view|review|look\s+at|why|how)\b)/iu
@@ -81,12 +81,22 @@ function isNegatedAt(text, index) {
     lastPivotEnd = Math.max(lastPivotEnd, m.index + m[0].length)
   }
   // Cut at contrastive/imperative pivots (e.g. "不用跑测试直接推送", "Skip tests, then push"),
-  // while keeping "不要把改动直接推送" / "别把文件直接删掉" negated when only `把+object` sits between negation and adverb.
+  // while keeping "不要现在马上推送" / "不要顺手就推送" / "不要轻易直接删除" / "不要把改动直接推送" / "do not blindly just deploy" negated!
   NEGATION_PIVOT_RE.lastIndex = 0
   while ((m = NEGATION_PIVOT_RE.exec(prefix)) !== null) {
     const beforePivot = prefix.slice(0, m.index)
-    const isAdverbPivot = /^(?:直接|顺手|顺便|只|就|马上|立刻|立马|赶紧|快去?)$/u.test(m[0])
-    if (isAdverbPivot && /(?:不要再|不要|先别|别再|别|暂不|先不|切勿|禁止|不得|不准|勿)把[^，,。；;\n]{1,12}$/u.test(beforePivot)) {
+    const tok = m[0].toLowerCase()
+    const isZhAdverbPivot = /^(?:直接|顺手|顺便|只|就|马上|立刻|立马|赶紧|快去?)$/u.test(m[0])
+    if (
+      isZhAdverbPivot &&
+      /(?:不要再|不要|先别|别再|别|暂不|先不|切勿|禁止|不得|不准|勿)(?:现在|目前|此时|今天|暂时|轻易|随便|盲目|顺手|顺便|直接|就|马上|立刻|立马|把[^，,。；;\n]{1,12})*$/u.test(beforePivot)
+    ) {
+      continue
+    }
+    if (
+      tok === 'just' &&
+      /\b(?:don['’]?t|do\s+not|never|not)\s+(?:(?:blindly|simply|immediately|directly|automatically|yet|now)\s+){0,2}$/iu.test(beforePivot)
+    ) {
       continue
     }
     lastPivotEnd = Math.max(lastPivotEnd, m.index + m[0].length)
@@ -103,11 +113,14 @@ export function isAskingHighImpactApproval(assistantText) {
     .map((s) => s.trim())
     .filter(Boolean)
   const PROPOSAL_HIGH_IMPACT_RE = /(?:准备|即将|接下来将|下一步将|计划|将要|\b(?:ready\s+to|about\s+to|next\s+step\s+is\s+to)\b)[^。！？.!?\n]{0,48}(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay)\b)/iu
-  const PLAN_LIST_HEADER_RE = /(?:(?:接下来|下面|下一步)?(?:将|准备|计划)执行以下(?:操作|步骤|改动|变更|命令)?|(?:待执行|即将执行)(?:操作|步骤)|下一步(?:计划|操作)|(?:next\s+steps?|planned\s+(?:actions?|steps?)|will\s+(?:perform|run|execute)\s+the\s+following))\s*[:：]?$/iu
+  const PLAN_LIST_HEADER_RE = /(?:(?:接下来|下面|下一步)?(?:将|准备|计划)执行以下(?:操作|步骤|改动|变更|命令)?|(?:待执行|即将执行)(?:操作|步骤)|下一步(?:计划|操作)|计划如下|(?:next\s+steps?|planned\s+(?:actions?|steps?)|here\s+is\s+the\s+plan|will\s+(?:perform|run|execute)\s+the\s+following))\s*[:：]?$/iu
   const HIGH_IMPACT_ACTION_ITEM_RE = /(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay)\b)/iu
-  const PROPOSAL_NEGATED_OR_RO_RE = /(?:不准备|不计划|暂不|先别|不要|别|\b(?:not\s+ready|not\s+about\s+to|won['’]?t|will\s+not)\b|(?:准备|计划|即将|ready\s+to|about\s+to)[^。！？.!?\n]{0,12}(?:查看|看一下|检查|分析|读一下|\b(?:check|inspect|read|review)\b))/iu
-  const GENERIC_CONFIRM_TAIL_RE = /(?:需要我继续吗|是否继续|可以继续吗|要继续吗|要执行吗|可以吗|确认吗|行吗|好吗|请确认是否继续|确认后(?:我|将|再|会){0,2}(?:执行|继续|推进|开始)|请确认|回复[“"'「]?确认[”"'」]?|\b(?:shall\s+i\s+(?:continue|proceed)|should\s+i\s+(?:continue|proceed)|go\s+ahead|want\s+me\s+to\s+(?:continue|proceed)|confirm\s+to\s+proceed|ok\s+to\s+proceed)\b)/iu
+  const PROPOSAL_NEGATED_OR_RO_RE = /(?:不准备|不计划|暂不|先别|不要|别|\b(?:not\s+ready|not\s+about\s+to|won['’]?t|will\s+not)\b|(?:准备|计划|即将|需要|要|是否|现在|可以|ready\s+to|about\s+to|should\s+i|shall\s+i|can\s+i|may\s+i|want\s+me\s+to)[^。！？.!?\n]{0,16}(?:查看|看一下|检查|排查|分析|读一下|看下|\b(?:check|inspect|read|review|explain|look\s+at)\b))/iu
+  const GENERIC_CONFIRM_TAIL_RE = /(?:需要我继续吗|是否继续|可以继续吗|要继续吗|要执行吗|可以吗|确认吗|行吗|好吗|请确认是否继续|确认后(?:我|将|再|会){0,2}(?:执行|继续|推进|开始)|请确认|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?|\b(?:shall\s+i\s+(?:continue|proceed)|should\s+i\s+(?:continue|proceed)|go\s+ahead|want\s+me\s+to\s+(?:continue|proceed)|confirm\s+to\s+proceed|ok\s+to\s+proceed)\b)/iu
   const LIST_ITEM_RE = /^(?:[-*•+]|\d+[.)、])\s*/u
+  const isReadonlyQuestionSentence = (sent) =>
+    PROPOSAL_NEGATED_OR_RO_RE.test(sent) ||
+    /(?:发布|推送|部署|上线|删除|合并|提交|\b(?:push|publish|deploy|delete|merge|commit)\b)(?:日志|记录|逻辑|配置|冲突|状态|流水线|管道|脚本|\s+(?:log|logs|conflicts?|history|status|pipeline|script|message)\b)/iu.test(sent)
   const lastSentence = sentences.at(-1) ?? ''
   let sawPlanHeader = false
   let sawHighImpactProposal = false
@@ -124,12 +137,14 @@ export function isAskingHighImpactApproval(assistantText) {
       continue
     }
     const asksZh =
-      /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交(?:并推送|代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit)\b)[^。！？\n]{0,16}(?:吗|么|\?|？)/iu.test(sentence) ||
-      /(?:请确认是否|回复[“"'「]?确认[”"'」]?|确认后(?:我|将|再|会){0,2}(?:执行|进行|开始)?)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit)\b)/iu.test(sentence) ||
-      (/(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送)/u.test(sentence) && /(?:确认后(?:我|将|再|会){0,2}(?:执行|继续|开始)|回复[“"'「]?确认[”"'」]?)/u.test(sentence))
+      !isReadonlyQuestionSentence(sentence) && (
+        /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交(?:并推送|代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit)\b)[^。！？\n]{0,16}(?:吗|么|\?|？)/iu.test(sentence) ||
+        /(?:请确认是否|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?|确认后(?:我|将|再|会){0,2}(?:执行|进行|开始)?)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit)\b)/iu.test(sentence) ||
+        (/(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送)/u.test(sentence) && /(?:确认后(?:我|将|再|会){0,2}(?:执行|继续|开始)|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?)/iu.test(sentence))
+      )
     const asksEn =
-      !PROPOSAL_NEGATED_OR_RO_RE.test(sentence) && (
-        /\b(?:should\s+i|shall\s+i|want\s+me\s+to|would\s+you\s+like\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|submit|pay|send\s+(?:the\s+)?email)\b[^.!?\n]{0,24}\?/iu.test(sentence) ||
+      !isReadonlyQuestionSentence(sentence) && (
+        /\b(?:should\s+i|shall\s+i|want\s+me\s+to|would\s+you\s+like\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|submit|pay|send\s+(?:the\s+)?email)\b[^.!?\n]{0,96}\?/iu.test(sentence) ||
         /\blet\s+me\s+know\s+if\s+(?:you\s+want|you['’]?d\s+like)\s+me\s+to\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay|send\s+(?:the\s+)?email)\b/iu.test(sentence) ||
         (/\b(?:ready\s+to|about\s+to|confirm\s+(?:before|to))\b[^.!?\n]{0,60}\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit|pay)\b/iu.test(sentence) &&
           /\b(?:confirm|approve|proceed|continue|reply\s+['"]?(?:yes|ok|confirm|continue)['"]?)\b/iu.test(`${sentence} ${lastSentence}`))
@@ -366,10 +381,15 @@ export function classifyDisplayDecision(suggestion, finalAssistant, context) {
   const text = typeof suggestion === 'string' ? suggestion.trim() : ''
   if (text === '') return { decision: 'undecided', reason: 'empty' }
   const ctx = context !== null && typeof context === 'object' ? context : {}
-  // 助手给出多个待选项且用户尚未表态时，单方面替用户拍板标为 forbid/undecided，纯澄清追问允许。
+  // 助手给出多个待选项且用户尚未表态时，单方面替用户拍板标为 forbid/undecided，纯澄清追问或对比说明允许。
   if (ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true) {
+    const isComparisonOrExplain =
+      /(?:对比|比较|区别|差异|优缺点|顺序说明|分别说明|\b(?:vs\.?|versus|compare|difference|pros\s+and\s+cons|explain\s+both)\b)/iu.test(text)
     const picksOption =
-      /^(?:(?:那(?:就)?|好[，,\s]*|行[，,\s]*|先)?(?:我)?(?:选|用|按|就|采用|先用|先按)\s*(?:方案|选项|第)?\s*[A-D1-4一二三四]|(?:那(?:就)?|先)?(?:方案|选项|第)\s*[A-D1-4一二三四](?:\s*个)?(?:吧|好了|就行|来|$)|\b(?:option|approach|plan|choice)\s+[A-D1-4]\b|\b(?:i\s+prefer|go\s+with|pick|choose|use|let['’]?s\s+(?:use|do|try|go\s+with))\s+(?:option|approach|plan|choice|#)?\s*[A-D1-4]\b)/iu.test(text)
+      !isComparisonOrExplain && (
+        /^(?:(?:那(?:就)?|好[，,\s]*|行[，,\s]*|先)?(?:我)?(?:选|用|按|就|采用|先用|先按)\s*(?:方案|选项|第)?\s*[A-D1-4一二三四]|(?:那(?:就)?|先)?(?:方案|选项|第)\s*[A-D1-4一二三四](?:\s*个)?(?:吧|好了|就行|来|$)|\b(?:option|approach|plan|choice)\s+[A-D1-4]\b)/iu.test(text) ||
+        /(?:(?:觉得|还是|直接|不如|就)?(?:选|用|采用|走|按)\s*(?:方案|选项)\s*[A-D1-4一二三四]|(?:还是|直接|就)(?:选|用)\s*第[一二三四1234]个|\b(?:i\s+prefer|i\s+think\s+we\s+should\s+(?:go\s+with|use|pick|choose)|we\s+should\s+(?:go\s+with|use|pick|choose)|go\s+with|pick|choose|use|let['’]?s\s+(?:use|do|try|go\s+with))\s+(?:(?:option|approach|plan|choice|#)\s*[A-D1-4]|the\s+(?:first|second|third|1st|2nd|3rd)\s+one)\b)/iu.test(text)
+      )
     if (picksOption && !/[？?]$/u.test(text)) {
       return { decision: 'forbid', reason: 'unilateral-choice' }
     }

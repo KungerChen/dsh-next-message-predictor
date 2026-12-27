@@ -1512,8 +1512,20 @@ export function createPredictorService(options) {
           .replace(/^(?:(?:请|帮我|麻烦|先|再)+|\b(?:please|can\s+you|could\s+you|let['’]?s)\s+)/iu, '')
           .replace(/(?:一下|(?<=[看查跑试测改修发提推删等问写读做补核])下|(?<![下每这那哪])个|吧)(?=[\u4e00-\u9fff\s]|$)/gu, '')
           .trim()
-        const leadVerb = (/^(?:[\u4e00-\u9fff]|[A-Za-z]{2,12})/u.exec(stripped)?.[0] ?? '').toLowerCase()
-        const chars = Array.from(normalizePhraseKey(stripped || trimmed))
+        const normalizedStripped = stripped
+          .replace(/^(?:运行|执行)/u, '跑')
+          .replace(/^(?:查看|检查)/u, '看')
+          .replace(/^修复/u, '修')
+          .replace(/^execute\b/iu, 'run')
+          .replace(/^(?:inspect|view)\b/iu, 'check')
+        const rawLead = (/^(?:[\u4e00-\u9fff]|[A-Za-z]{2,12})/u.exec(normalizedStripped)?.[0] ?? '').toLowerCase()
+        const LEAD_VERB_SYNONYMS = {
+          跑: 'run', run: 'run',
+          看: 'check', check: 'check',
+          修: 'fix', 改: 'fix', fix: 'fix', repair: 'fix',
+        }
+        const leadVerb = LEAD_VERB_SYNONYMS[rawLead] ?? rawLead
+        const chars = Array.from(normalizePhraseKey(normalizedStripped || trimmed))
         const bigrams = new Set()
         if (chars.length < 2) {
           for (const ch of chars) bigrams.add(ch)
@@ -1615,7 +1627,7 @@ export function createPredictorService(options) {
             if (needsTest && /(?:测试|回归|验证|检查|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 1.5
             if (hasError && /(?:报错|日志|原因|排查|修复|修一下|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 1.5
             if ((needsTest || hasError || anyGrounded) && BARE_GENERIC_RE.test(text.trim())) score -= 2.0
-            if (dismissedKeys.size > 0 && dismissedKeys.has(normalizePhraseKey(text))) score -= 2.0
+            if (dismissedKeys.size > 0 && dismissedKeys.has(normalizePhraseKey(text))) score -= 4.0
             return { text, idx, score }
           })
           .sort((a, b) => b.score - a.score || a.idx - b.idx)
@@ -2062,9 +2074,13 @@ export function createPredictorService(options) {
             if (!sessionState.registerOffer(result, sessionId, turn, initialState, request.anchor, revision)) {
               return { kind: RESULT_UNAVAILABLE, reason: 'session-state-capacity' }
             }
-            if (typeof result.suggestionId === 'string' && result.suggestionId !== '' && result.fallback !== true) {
-              suggestionDispatches.set(result.suggestionId, dispatchKey)
-              offerTextById.set(result.suggestionId, { sessionId, texts: [result.text, ...(result.alternatives ?? [])] })
+            if (typeof result.suggestionId === 'string' && result.suggestionId !== '') {
+              if (result.fallback !== true) suggestionDispatches.set(result.suggestionId, dispatchKey)
+              offerTextById.set(result.suggestionId, {
+                sessionId,
+                modelTexts: result.fallback === true ? [] : [result.text, ...(result.alternatives ?? [])],
+                localTexts: Array.isArray(result.local) ? result.local.map((entry) => (typeof entry?.text === 'string' ? entry.text : '')).filter(Boolean) : [],
+              })
             }
             // Only model candidates are remembered for "another one", WITH original suggestionId & expiresAt (N04/N18/R44).
             const existingEntries = (offeredTexts.get(turnKey) ?? []).filter((e) => e && e.expiresAt > now())
@@ -2079,6 +2095,13 @@ export function createPredictorService(options) {
             if (fallback !== null) {
               if (!sessionState.registerOffer(fallback, sessionId, turn, initialState, request.anchor, revision)) {
                 return { kind: RESULT_UNAVAILABLE, reason: 'session-state-capacity' }
+              }
+              if (typeof fallback.suggestionId === 'string' && fallback.suggestionId !== '') {
+                offerTextById.set(fallback.suggestionId, {
+                  sessionId,
+                  modelTexts: [],
+                  localTexts: Array.isArray(fallback.local) ? fallback.local.map((entry) => (typeof entry?.text === 'string' ? entry.text : '')).filter(Boolean) : [fallback.text],
+                })
               }
               result = fallback
             }
@@ -2221,10 +2244,12 @@ export function createPredictorService(options) {
     dismissedIds.add(suggestionId)
     if (dismissedMeta !== undefined) {
       offerTextById.delete(suggestionId)
-      const isModelSource = body.source === undefined || body.source === '' || body.source === 'model'
+      const modelTexts = Array.isArray(dismissedMeta.modelTexts) ? dismissedMeta.modelTexts : (Array.isArray(dismissedMeta.texts) ? dismissedMeta.texts : [])
+      const localTexts = Array.isArray(dismissedMeta.localTexts) ? dismissedMeta.localTexts : []
+      const allTexts = [...modelTexts, ...localTexts]
       const rawIdx = body.index
-      const validModelIdx = isModelSource && (rawIdx === undefined ? 0 : (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < (dismissedMeta.texts?.length ?? 0) ? rawIdx : -1))
-      const dismissedText = validModelIdx >= 0 ? (dismissedMeta.texts?.[validModelIdx] ?? '') : ''
+      const resolvedIdx = rawIdx === undefined ? 0 : (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < allTexts.length ? rawIdx : -1)
+      const dismissedText = resolvedIdx >= 0 ? (allTexts[resolvedIdx] ?? '') : ''
       const normKey = normalizePhraseKey(dismissedText)
       if (normKey !== '' && dismissedMeta.sessionId) {
         const ts = now()
@@ -2256,10 +2281,12 @@ export function createPredictorService(options) {
     const choice = acceptedChoice(body)
     if (acceptedMeta !== undefined) {
       offerTextById.delete(suggestionId)
-      const isModelSource = choice == null || choice.source === undefined || choice.source === '' || choice.source === 'model'
+      const modelTexts = Array.isArray(acceptedMeta.modelTexts) ? acceptedMeta.modelTexts : (Array.isArray(acceptedMeta.texts) ? acceptedMeta.texts : [])
+      const localTexts = Array.isArray(acceptedMeta.localTexts) ? acceptedMeta.localTexts : []
+      const allTexts = [...modelTexts, ...localTexts]
       const rawIdx = choice?.index
-      const validModelIdx = isModelSource && (rawIdx === undefined ? 0 : (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < (acceptedMeta.texts?.length ?? 0) ? rawIdx : -1))
-      const acceptedText = validModelIdx >= 0 ? (acceptedMeta.texts?.[validModelIdx] ?? '') : ''
+      const resolvedIdx = rawIdx === undefined ? 0 : (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < allTexts.length ? rawIdx : -1)
+      const acceptedText = resolvedIdx >= 0 ? (allTexts[resolvedIdx] ?? '') : ''
       const normKey = normalizePhraseKey(acceptedText)
       if (normKey !== '' && acceptedMeta.sessionId) {
         const prev = recentDismissedKeysBySession.get(acceptedMeta.sessionId)
