@@ -454,4 +454,6 @@ export const NMP_LOCALE_RU = {
   "settings.keyDeck": "список вариантов",
   "settings.keyPick": "выбрать #1–5",
   "reason.no-matching-candidate": "больше нет вариантов, подходящих под ввод",
+  "settings.copyDiagnostics": "Копировать диагностику",
+  "settings.copied": "Скопировано",
 }

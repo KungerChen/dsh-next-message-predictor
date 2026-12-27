@@ -89,6 +89,7 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'yield', 'await', 'else', 'do', 'new',
 ])
 const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with'])
+const BLOCK_PRECEDING_KEYWORDS = new Set(['else', 'do', 'try', 'finally'])
 
 /**
  * Single-pass lexically-aware JS comment & blank-line compactor (zero-dep):
@@ -104,9 +105,11 @@ function compactJsChunk(source) {
   let mode = 'code'
   const tplBraces = []
   const parenStack = []
+  const braceStack = []
   let regexInClass = false
   let lastTokenKind = 'start'
   let lastWord = ''
+  let lastNonWsChar = ''
   let afterDot = false
 
   const flushLine = () => {
@@ -127,7 +130,18 @@ function compactJsChunk(source) {
     lastTokenKind === 'start' ||
     lastTokenKind === 'keyword' ||
     lastTokenKind === 'punct' ||
+    lastTokenKind === 'controlClose' ||
     lastTokenKind === 'closeBlock'
+  const isExprOpeningBrace = () => {
+    if (lastTokenKind === 'start' || lastTokenKind === 'closeBlock') return false
+    if (lastTokenKind === 'controlClose') return false
+    if (BLOCK_PRECEDING_KEYWORDS.has(lastWord)) return false
+    if (lastTokenKind === 'keyword') return true
+    if (lastTokenKind === 'punct') {
+      return lastNonWsChar !== ';' && lastNonWsChar !== '{' && lastNonWsChar !== '}'
+    }
+    return false
+  }
 
   while (i < n) {
     const ch = source[i]
@@ -144,6 +158,7 @@ function compactJsChunk(source) {
         mode = 'code'
         lastTokenKind = 'string'
         lastWord = ''
+        lastNonWsChar = quote
         afterDot = false
       }
       i += 1
@@ -162,6 +177,7 @@ function compactJsChunk(source) {
         mode = 'code'
         lastTokenKind = 'punct'
         lastWord = ''
+        lastNonWsChar = '('
         afterDot = false
         i += 2
         continue
@@ -171,6 +187,7 @@ function compactJsChunk(source) {
         mode = 'code'
         lastTokenKind = 'string'
         lastWord = ''
+        lastNonWsChar = '`'
         afterDot = false
       }
       i += 1
@@ -183,6 +200,7 @@ function compactJsChunk(source) {
         regexInClass = false
         lastTokenKind = 'punct'
         lastWord = ''
+        lastNonWsChar = '\n'
         afterDot = false
         emit('\n')
         i += 1
@@ -200,6 +218,7 @@ function compactJsChunk(source) {
         mode = 'code'
         lastTokenKind = 'regex'
         lastWord = ''
+        lastNonWsChar = '/'
         afterDot = false
       }
       i += 1
@@ -272,17 +291,19 @@ function compactJsChunk(source) {
       emit(ch + next)
       lastTokenKind = 'inc'
       lastWord = ''
+      lastNonWsChar = ch
       afterDot = false
       i += 2
       continue
     }
-    if (/[A-Za-z_$]/u.test(ch)) {
+    if (/[\p{ID_Start}$_]/u.test(ch)) {
       let j = i + 1
-      while (j < n && /[A-Za-z0-9_$]/u.test(source[j])) j += 1
+      while (j < n && /[\p{ID_Continue}$_\u200C\u200D]/u.test(source[j])) j += 1
       const word = source.slice(i, j)
       emit(word)
       lastWord = afterDot ? '' : word
       lastTokenKind = !afterDot && REGEX_PRECEDING_KEYWORDS.has(word) ? 'keyword' : 'ident'
+      lastNonWsChar = word[word.length - 1]
       afterDot = false
       i = j
       continue
@@ -293,6 +314,7 @@ function compactJsChunk(source) {
       emit(source.slice(i, j))
       lastWord = ''
       lastTokenKind = 'number'
+      lastNonWsChar = source[j - 1]
       afterDot = false
       i = j
       continue
@@ -304,16 +326,23 @@ function compactJsChunk(source) {
         lastTokenKind = 'punct'
       } else if (ch === ')') {
         const isControl = parenStack.length > 0 ? parenStack.pop() : false
-        lastTokenKind = isControl ? 'punct' : 'closeExpr'
+        lastTokenKind = isControl ? 'controlClose' : 'closeExpr'
+      } else if (ch === '[') {
+        lastTokenKind = 'punct'
       } else if (ch === ']') {
         lastTokenKind = 'closeExpr'
+      } else if (ch === '{') {
+        braceStack.push(isExprOpeningBrace())
+        lastTokenKind = 'punct'
       } else if (ch === '}') {
-        lastTokenKind = 'closeBlock'
+        const isExprBrace = braceStack.length > 0 ? braceStack.pop() : false
+        lastTokenKind = isExprBrace ? 'closeExpr' : 'closeBlock'
       } else {
         lastTokenKind = 'punct'
       }
-      afterDot = ch === '.'
+      afterDot = ch === '.' || ch === '#'
       lastWord = ''
+      lastNonWsChar = ch
     }
     i += 1
   }

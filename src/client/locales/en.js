@@ -454,4 +454,6 @@ export const NMP_LOCALE_EN = {
   "settings.keyDeck": "candidate list",
   "settings.keyPick": "pick #1–5",
   "reason.no-matching-candidate": "no more candidates match current input",
+  "settings.copyDiagnostics": "Copy diagnostics",
+  "settings.copied": "Copied",
 }

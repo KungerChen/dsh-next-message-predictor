@@ -364,6 +364,15 @@ export function createClientRuntime(options) {
   }
   /** Instant Ctrl+Z Post-Adopt Ghost Resurrection buffer (draft-only accepts, RAM-only, 10s window). */
   let lastAcceptedOffer = null
+  const isLocalOnlyId = (id) => typeof id === 'string' && (id.startsWith('local-pin:') || id.startsWith('local-undo:'))
+  const isLocalOnlyOffer = (state) => isLocalOnlyId(state?.suggestionId)
+  const sameUndoHostPause = (version, coordinated) =>
+    !coordinating() || (
+      coordinated?.available === true &&
+      coordinated.paused !== true &&
+      version?.hostId === coordinated.hostId &&
+      version?.pauseRevision === coordinated.pauseRevision
+    )
   /** V3.2 #1 (N18/N19/R09/R28): anchors explicitly invalidated by Host BEFORE a new view arrives. */
   const invalidatedAnchors = new Set()
 
@@ -485,7 +494,7 @@ export function createClientRuntime(options) {
 
   /** B06：把当前建议按会话保存，切回时恢复（不再请求 Host）。 */
   function rememberOffer(state, env) {
-    if (state === null || env === null || state.status !== 'offered' || state.suggestionId === '' || state.suggestionId.startsWith('local-pin:')) return false
+    if (state === null || env === null || state.status !== 'offered' || state.suggestionId === '' || isLocalOnlyOffer(state)) return false
     const record = offerRecord(state)
     offersBySession.delete(state.sessionId)
     offersBySession.set(state.sessionId, { record, at: now() })
@@ -533,13 +542,13 @@ export function createClientRuntime(options) {
   /** O01：把当前建议的展示/被覆盖/过期/关闭上报给 Host（不含正文）。 */
   function noteOutcome(event) {
     const state = assistStore.getSnapshot()
-    if (typeof state.suggestionId === 'string' && state.suggestionId.startsWith('local-pin:')) return
+    if (isLocalOnlyOffer(state)) return
     reportOutcome(state.suggestionId, state.sessionId, event)
   }
 
   /** 上报某一条建议的去向；同一条建议的同一种去向只报一次。 */
   function reportOutcome(suggestionId, sessionId, event) {
-    if (typeof suggestionId !== 'string' || suggestionId === '' || suggestionId.startsWith('debug-') || suggestionId.startsWith('local-pin:')) return
+    if (typeof suggestionId !== 'string' || suggestionId === '' || suggestionId.startsWith('debug-') || isLocalOnlyId(suggestionId)) return
     const seen = reportedOutcomes.get(suggestionId)
     if (seen !== undefined && seen.has(event)) return
     const set = seen ?? new Set()
@@ -562,7 +571,7 @@ export function createClientRuntime(options) {
   /** The ghost actually became visible: report "shown" with candidate index & source (N07, R29, R43). */
   function noteShown() {
     const state = assistStore.getSnapshot()
-    if (state.status !== 'offered' || state.suggestionId === '' || state.suggestionId.startsWith('local-pin:')) return
+    if (state.status !== 'offered' || state.suggestionId === '' || isLocalOnlyOffer(state)) return
     const index = Number.isInteger(state.candidateIndex) ? state.candidateIndex : 0
     const source = state.sources[index] ?? SOURCE_MODEL
     const opp = opportunities.get(state.turnKey)
@@ -1043,7 +1052,7 @@ export function createClientRuntime(options) {
     if (configState.capabilities.connectionFetch !== true) return { ok: false, reason: 'host-route-unavailable' }
     if (env === null || env === undefined) return { ok: false, reason: 'no-view' }
     if (!env.sessionId) return { ok: false, reason: 'no-session' }
-    const sessionReason = sessionStateReason(env)
+    const sessionReason = sessionStateReason(env, options)
     if (sessionReason) return { ok: false, reason: sessionReason }
     const allowBlankTurn = options?.allowBlankTurn === true
     if (!allowBlankTurn && env.turnId === '') return { ok: false, reason: 'no-completed-turn' }
@@ -1091,7 +1100,7 @@ export function createClientRuntime(options) {
     return query === null ? '' : JSON.stringify(query)
   }
 
-  function sessionStateReason(env) {
+  function sessionStateReason(env, opts) {
     if (!coordinating()) return ''
     const state = sessionStore.getSnapshot()
     const staleThreshold = sessionRead !== null ? SESSION_FRESH_MS * 2 : SESSION_FRESH_MS
@@ -1100,7 +1109,7 @@ export function createClientRuntime(options) {
       return state.reason || 'session-state-unavailable'
     }
     if (state.paused) return 'session-paused'
-    if (state.terminal === 'accepted') return 'turn-accepted'
+    if (state.terminal === 'accepted' && opts?.allowUndoLocal !== true) return 'turn-accepted'
     return ''
   }
 
@@ -1184,9 +1193,13 @@ export function createClientRuntime(options) {
       previous.paused !== next.paused || previous.terminal !== next.terminal) sessionStore.set(() => next)
     const active = assistStore.getSnapshot()
     if (value.paused) offersBySession.delete(query.sessionId)
-    if (pauseChanged || (value.paused && active.status !== 'paused') || terminalChanged ||
+    const keepLocalUndo = !pauseChanged && !value.paused && active.status === 'offered' &&
+      active.suggestionId.startsWith('local-undo:') &&
+      active.sessionVersion?.hostId === value.hostId &&
+      active.sessionVersion?.pauseRevision === value.pauseRevision
+    if (!keepLocalUndo && (pauseChanged || (value.paused && active.status !== 'paused') || terminalChanged ||
       (value.terminal === 'accepted' && active.status === 'offered') ||
-      (value.terminal === 'dismissed' && active.status === 'offered' && !sameSessionVersion(active.sessionVersion, value))) {
+      (value.terminal === 'dismissed' && active.status === 'offered' && !sameSessionVersion(active.sessionVersion, value)))) {
       const currentTurnKey = latestEnv !== null ? turnKeyOf(latestEnv) : ''
       if (pauseChanged || value.paused || !terminalChanged || active.status !== value.terminal || active.turnKey !== currentTurnKey) {
         invalidateSessionWork(query.sessionId, pauseChanged || value.paused, value)
@@ -1928,6 +1941,70 @@ export function createClientRuntime(options) {
       return
     }
     const tkey = turnKeyOf(env)
+    // Instant Ctrl+Z Post-Adopt Ghost Resurrection (works with real Host session coordination where
+    // terminal === 'accepted'!): keep an active local-undo offer alive or resurrect on empty draft after undo
+    // in strict zero-RPC, zero-send local mode while preserving acceptedTurns & Host session invariants.
+    {
+      const activeUndo = assistStore.getSnapshot()
+      if (activeUndo.status === 'offered' && activeUndo.suggestionId.startsWith('local-undo:')) {
+        const undoAlive =
+          !env.running &&
+          !env.composing &&
+          semanticEmpty(env) &&
+          activeUndo.turnKey === tkey &&
+          activeUndo.completedEventSeq === env.completedEventSeq &&
+          (activeUndo.completedEventSeq > 0 || activeUndo.contextRevision === env.contextRevision) &&
+          activeUndo.configRevision === configState.revision &&
+          activeUndo.expiresAt > now() &&
+          sameUndoHostPause(activeUndo.sessionVersion, coordinated)
+        if (undoAlive) {
+          if (activeUndo.offerDraftRev !== env.draftRev || activeUndo.contextRevision !== env.contextRevision || activeUndo.matchedPrefix !== '') {
+            setAssist({ offerDraftRev: env.draftRev, contextRevision: env.contextRevision, matchedPrefix: '' })
+          }
+          return
+        }
+        clearTimer()
+        clearOffer('idle')
+      }
+      if (
+        semanticEmpty(env) &&
+        !env.composing &&
+        lastAcceptedOffer !== null &&
+        lastAcceptedOffer.turnKey === tkey &&
+        previous !== null &&
+        !semanticEmpty(previous) &&
+        typeof lastAcceptedOffer.acceptedText === 'string' &&
+        lastAcceptedOffer.acceptedText.startsWith(previous.draft) &&
+        now() - lastAcceptedOffer.at <= 10000 &&
+        lastAcceptedOffer.record.expiresAt > now() &&
+        lastAcceptedOffer.record.configRevision === configState.revision &&
+        !env.running &&
+        sameUndoHostPause({ hostId: lastAcceptedOffer.hostId, pauseRevision: lastAcceptedOffer.pauseRevision }, coordinated)
+      ) {
+        const rec = lastAcceptedOffer.record
+        lastAcceptedOffer = null
+        suppressedTurns.delete(tkey)
+        const nextIdx = Array.isArray(rec.candidates) && rec.candidates.length > 1
+          ? ((rec.candidateIndex ?? 0) + 1) % rec.candidates.length
+          : (rec.candidateIndex ?? 0)
+        const nextText = Array.isArray(rec.candidates) && rec.candidates.length > 0 ? rec.candidates[nextIdx] : rec.text
+        const baseId = String(rec.suggestionId || 'undo').replace(/^local-undo:/u, '')
+        showOffer(env, {
+          ...rec,
+          suggestionId: `local-undo:${baseId}`,
+          text: nextText,
+          candidateIndex: nextIdx,
+          restoredAfterUndo: true,
+          contextRevision: env.contextRevision,
+          offerDraftRev: env.draftRev,
+          sessionVersion: coordinating() ? sessionStore.getSnapshot() : rec.sessionVersion,
+        })
+        return
+      }
+      if (lastAcceptedOffer !== null && (lastAcceptedOffer.turnKey !== tkey || now() - lastAcceptedOffer.at > 10000 || env.running)) {
+        lastAcceptedOffer = null
+      }
+    }
     if (coordinating() && coordinated.available && coordinated.terminal === 'accepted') {
       addBounded(acceptedTurns, tkey)
       clearWork('accepted')
@@ -1976,7 +2053,7 @@ export function createClientRuntime(options) {
       const active = assistStore.getSnapshot()
       if (active.status !== 'offered' && coordinating() && !coordinated.available && sessionRead !== null) return
       if (!env.composing && !terminalSameTurn && !acceptedTurns.has(tkey) && !dismissedTurns.has(tkey)) {
-        const activeIsRealOffer = active.status === 'offered' && active.suggestionId !== '' && !active.suggestionId.startsWith('local-pin:')
+        const activeIsRealOffer = active.status === 'offered' && active.suggestionId !== '' && !isLocalOnlyOffer(active)
         const sourceRec = activeIsRealOffer
           ? active
           : suspendedOffers.get(tkey)?.record ?? null
@@ -2025,7 +2102,7 @@ export function createClientRuntime(options) {
       if (!terminalSameTurn) noteSelfInput(tkey)
       // B06：用户开始输入时保留这条建议，草稿清空后可以恢复（不重新请求）。
       let suspendedNow = false
-      if (active.status === 'offered' && active.suggestionId !== '' && !active.suggestionId.startsWith('local-pin:')) {
+      if (active.status === 'offered' && active.suggestionId !== '' && !isLocalOnlyOffer(active)) {
         suspendedOffers.delete(tkey)
         suspendedOffers.set(tkey, { record: offerRecord(active), at: now() })
         while (suspendedOffers.size > SESSION_CACHE_LIMIT) suspendedOffers.delete(suspendedOffers.keys().next().value)
@@ -2114,41 +2191,6 @@ export function createClientRuntime(options) {
       }
       return
     }
-    // Instant Ctrl+Z Post-Adopt Ghost Resurrection: if user accepted a draft-only offer and undid back
-    // to an empty draft within 10s on the exact same turn (never after submit), resurrect the offer
-    // (cycling to the next candidate when available) in strict draft-only mode (0 RPC, 0 tokens).
-    if (
-      lastAcceptedOffer !== null &&
-      lastAcceptedOffer.turnKey === tkey &&
-      previous !== null &&
-      !semanticEmpty(previous) &&
-      now() - lastAcceptedOffer.at <= 10000 &&
-      lastAcceptedOffer.record.expiresAt > now() &&
-      lastAcceptedOffer.record.configRevision === configState.revision &&
-      !env.running &&
-      (!coordinated.available || currentSessionVersion(lastAcceptedOffer.record.sessionVersion))
-    ) {
-      const rec = lastAcceptedOffer.record
-      lastAcceptedOffer = null
-      acceptedTurns.delete(tkey)
-      suppressedTurns.delete(tkey)
-      const nextIdx = Array.isArray(rec.candidates) && rec.candidates.length > 1
-        ? ((rec.candidateIndex ?? 0) + 1) % rec.candidates.length
-        : (rec.candidateIndex ?? 0)
-      const nextText = Array.isArray(rec.candidates) && rec.candidates.length > 0 ? rec.candidates[nextIdx] : rec.text
-      showOffer(env, {
-        ...rec,
-        text: nextText,
-        candidateIndex: nextIdx,
-        restoredAfterUndo: true,
-        contextRevision: env.contextRevision,
-        offerDraftRev: env.draftRev,
-      })
-      return
-    }
-    if (lastAcceptedOffer !== null && (lastAcceptedOffer.turnKey !== tkey || now() - lastAcceptedOffer.at > 10000 || env.running)) {
-      lastAcceptedOffer = null
-    }
     if (suppressedTurns.has(tkey) || dismissedTurns.has(tkey) || acceptedTurns.has(tkey)) {
       clearTimer()
       if (state.status !== 'accepted' && state.status !== 'dismissed') clearOffer('idle')
@@ -2234,7 +2276,7 @@ export function createClientRuntime(options) {
       }
       return false
     }
-    if (state.suggestionId.startsWith('local-pin:')) return state.candidates.length > 1
+    if (isLocalOnlyOffer(state)) return state.candidates.length > 1
     if (state.candidates.length > 1) return true
     if (acceptedTurns.has(state.turnKey)) return false
     return (servedManual.get(state.turnKey) ?? 0) < manualLimit()
@@ -2252,7 +2294,7 @@ export function createClientRuntime(options) {
       }
       return 'none'
     }
-    if (state.suggestionId.startsWith('local-pin:')) return state.candidates.length > 1 ? 'local' : 'none'
+    if (isLocalOnlyOffer(state)) return state.candidates.length > 1 ? 'local' : 'none'
     const total = state.candidates.length
     const used = servedManual.get(state.turnKey) ?? 0
     const limit = manualLimit()
@@ -2340,6 +2382,17 @@ export function createClientRuntime(options) {
         return { ok: true, local: true }
       }
     }
+    // Post-undo local-only ring: cycle strictly locally without ever invoking Host or LLM.
+    if (status === 'offered' && currentAssist.suggestionId.startsWith('local-undo:') && currentAssist.matchedPrefix === '') {
+      const undoCheck = eligibility(env, { allowUndoLocal: true })
+      if (!undoCheck.ok) return refuse(undoCheck.reason)
+      if (currentAssist.candidates.length > 1) {
+        const nextIdx = (currentAssist.candidateIndex + 1) % currentAssist.candidates.length
+        setAssist({ ...currentAssist, text: currentAssist.candidates[nextIdx], candidateIndex: nextIdx })
+        return { ok: true, local: true }
+      }
+      return refuse('turn-closed')
+    }
     const check = eligibility(env)
     if (!check.ok) {
       if (env !== null && sessionStateReason(env) === 'session-state-unavailable') void refreshSessionState()
@@ -2382,7 +2435,7 @@ export function createClientRuntime(options) {
     clearManualFallback(true)
     if (status === 'offered') {
       const state = assistStore.getSnapshot()
-      if (state.suggestionId !== '' && !state.suggestionId.startsWith('local-pin:')) manualFallback = { record: offerRecord(state) }
+      if (state.suggestionId !== '' && !isLocalOnlyOffer(state)) manualFallback = { record: offerRecord(state) }
       clearOffer('idle')
     }
     suppressedTurns.delete(tkey)
@@ -2429,7 +2482,12 @@ export function createClientRuntime(options) {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered' || state.candidates.length <= 1) return false
     const isLocalPin = state.suggestionId.startsWith('local-pin:')
-    if (latestEnv === null || !eligibility(latestEnv, state.matchedPrefix !== '' ? { allowMatchedPrefix: true, allowBlankTurn: isLocalPin } : (isLocalPin && state.manualLocalPin === true ? { allowBlankTurn: true } : undefined)).ok) return false
+    const isLocalUndo = state.suggestionId.startsWith('local-undo:')
+    const eligOpts = {
+      ...(state.matchedPrefix !== '' ? { allowMatchedPrefix: true, allowBlankTurn: isLocalPin } : (isLocalPin && state.manualLocalPin === true ? { allowBlankTurn: true } : {})),
+      ...(isLocalUndo ? { allowUndoLocal: true } : {}),
+    }
+    if (latestEnv === null || !eligibility(latestEnv, eligOpts).ok) return false
     const total = state.candidates.length
     if (state.matchedPrefix !== '') {
       const matching = []
@@ -2453,7 +2511,12 @@ export function createClientRuntime(options) {
     if (state.status !== 'offered' || !Number.isInteger(target) || target < 0 || target >= state.candidates.length) return false
     if (target === state.candidateIndex) return true
     const isLocalPin = state.suggestionId.startsWith('local-pin:')
-    if (latestEnv === null || !eligibility(latestEnv, state.matchedPrefix !== '' ? { allowMatchedPrefix: true, allowBlankTurn: isLocalPin } : (isLocalPin && state.manualLocalPin === true ? { allowBlankTurn: true } : undefined)).ok) return false
+    const isLocalUndo = state.suggestionId.startsWith('local-undo:')
+    const eligOpts = {
+      ...(state.matchedPrefix !== '' ? { allowMatchedPrefix: true, allowBlankTurn: isLocalPin } : (isLocalPin && state.manualLocalPin === true ? { allowBlankTurn: true } : {})),
+      ...(isLocalUndo ? { allowUndoLocal: true } : {}),
+    }
+    if (latestEnv === null || !eligibility(latestEnv, eligOpts).ok) return false
     if (state.matchedPrefix !== '' && !nmpPrefixMatches(state.candidates[target], state.matchedPrefix)) return false
     setAssist({ ...state, text: state.candidates[target], candidateIndex: target })
     return true
@@ -2488,6 +2551,7 @@ export function createClientRuntime(options) {
     if (conflictSource !== '' || state.status !== 'offered' || state.text === '') return 'no-current-offer'
     if (env != null && invalidatedAnchors.has(anchorIdentityKey(env))) return 'stale-context'
     const isLocalPin = state.suggestionId.startsWith('local-pin:')
+    const isLocalUndo = state.suggestionId.startsWith('local-undo:')
     const isManualBlankPin = isLocalPin && state.manualLocalPin === true && state.turnId === '' && env?.draft === ''
     const isMatchedContinuation =
       state.matchedPrefix !== '' &&
@@ -2497,13 +2561,19 @@ export function createClientRuntime(options) {
     if (isLocalPin && !isMatchedContinuation && !isManualBlankPin) return 'no-current-offer'
     const check = eligibility(
       env,
-      isMatchedContinuation
-        ? { allowMatchedPrefix: true, allowBlankTurn: isLocalPin }
-        : isManualBlankPin ? { allowBlankTurn: true } : undefined,
+      {
+        ...(isMatchedContinuation ? { allowMatchedPrefix: true, allowBlankTurn: isLocalPin } : isManualBlankPin ? { allowBlankTurn: true } : {}),
+        ...(isLocalUndo ? { allowUndoLocal: true } : {}),
+      },
     )
     if (!check.ok) return check.reason
     if (state.expiresAt <= now()) return 'offer-expired'
-    if (!offerMatches(state, env) || (!isLocalPin && !currentSessionVersion(state.sessionVersion))) return 'stale-view'
+    const versionOk = isLocalPin
+      ? true
+      : isLocalUndo
+        ? sameUndoHostPause(state.sessionVersion, sessionStore.getSnapshot())
+        : currentSessionVersion(state.sessionVersion)
+    if (!offerMatches(state, env) || !versionOk) return 'stale-view'
     if (configStore.getSnapshot().config.requireInputFocus === true && env.focused !== true) return 'input-not-focused'
     return ''
   }
@@ -2520,7 +2590,7 @@ export function createClientRuntime(options) {
   async function claimSend(painted, signal) {
     const { revision, config, capabilities } = configStore.getSnapshot()
     const sessionVersion = painted.sessionVersion
-    if (typeof painted?.suggestionId === 'string' && painted.suggestionId.startsWith('local-pin:')) return 'send-unavailable'
+    if (isLocalOnlyOffer(painted)) return 'send-unavailable'
     if (!canRunBuild() || config.sendOnTab !== true || !validSessionVersion(sessionVersion) ||
       !currentSessionVersion(sessionVersion)) return 'session-state-changed'
     if (capabilities.sendClaim !== true) return 'send-unavailable'
@@ -2598,9 +2668,30 @@ export function createClientRuntime(options) {
       return
     }
     if (offer?.sent !== true && prevAssist.status === 'offered' && prevAssist.suggestionId === offer?.suggestionId) {
-      lastAcceptedOffer = { record: offerRecord(prevAssist), turnKey: offer.turnKey, at: now() }
+      const snap = sessionStore.getSnapshot()
+      lastAcceptedOffer = {
+        record: offerRecord(prevAssist),
+        acceptedText: typeof offer.text === 'string' ? offer.text : prevAssist.text,
+        turnKey: offer.turnKey,
+        hostId: prevAssist.sessionVersion?.hostId ?? (snap.available ? snap.hostId : ''),
+        pauseRevision: prevAssist.sessionVersion?.pauseRevision ?? (snap.available ? snap.pauseRevision : 0),
+        at: now(),
+      }
     } else {
       lastAcceptedOffer = null
+    }
+    if (typeof offer?.suggestionId === 'string' && offer.suggestionId.startsWith('local-undo:')) {
+      // Post-undo local adoption: turn is already accepted on Host; never re-emit terminal RPCs.
+      clearTimer()
+      setAssist({
+        ...INITIAL_ASSIST,
+        status: 'accepted',
+        suggestionId: offer.suggestionId,
+        turnKey: offer.turnKey,
+        turnId: offer.turnId ?? '',
+        sessionId: offer.sessionId ?? '',
+      })
+      return
     }
     programmaticInsertTurnKey = offer.turnKey
     const opp = opportunities.get(offer.turnKey)
@@ -2661,6 +2752,12 @@ export function createClientRuntime(options) {
       setAssist({ ...INITIAL_ASSIST, status: 'idle', sessionId: state.sessionId, turnKey: state.turnKey, turnId: state.turnId })
       return true
     }
+    if (state.suggestionId.startsWith('local-undo:')) {
+      lastAcceptedOffer = null
+      clearTimer()
+      setAssist({ ...INITIAL_ASSIST, status: 'accepted', sessionId: state.sessionId, turnKey: state.turnKey, turnId: state.turnId })
+      return true
+    }
     addBounded(dismissedTurns, state.turnKey)
     suspendedOffers.delete(state.turnKey)
     clearTimer()
@@ -2671,6 +2768,8 @@ export function createClientRuntime(options) {
       suggestionId: state.suggestionId,
       sessionId: state.sessionId,
       turnKey: state.turnKey,
+      ...(Number.isInteger(state.candidateIndex) ? { index: state.candidateIndex } : {}),
+      ...(typeof state.sources?.[state.candidateIndex] === 'string' ? { source: state.sources[state.candidateIndex] } : {}),
     })
     return true
   }

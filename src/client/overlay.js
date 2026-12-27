@@ -142,8 +142,8 @@ export function nmpNextPartialChunk(text) {
         if (wasInPair && pairStack.length === 0 && accLen < 3) continue
         if ((wordCount >= 2 && accLen >= 3) || accLen >= 6) {
           let k = i + 1
-          // Absorb trailing closing delimiters before optional horizontal whitespace.
-          while (k < segs.length && /^[`)\]"'”’）」』】》]+$/u.test(segs[k].segment)) {
+          // Absorb trailing closing delimiters & CJK clause punctuation before optional horizontal whitespace.
+          while (k < segs.length && /^[`)\]"'”’）」』】》，。；：！？]+$/u.test(segs[k].segment)) {
             acc += segs[k].segment
             k += 1
           }
@@ -456,6 +456,11 @@ export function createOverlayComponent(react, runtime, t) {
     const deckRef = useRef(null)
     const deckPointerPosRef = useRef({ x: -1, y: -1 })
     const deckScrollbarDragRef = useRef(false)
+    const deckScrollbarCleanupRef = useRef(null)
+    useEffect(() => () => {
+      deckScrollbarCleanupRef.current?.()
+      deckScrollbarCleanupRef.current = null
+    }, [])
     const partialModHeldRef = useRef(false)
     const measuredFullPreviewKeyRef = useRef('')
     const inputActionsRef = useRef(inputActions)
@@ -942,7 +947,8 @@ export function createOverlayComponent(react, runtime, t) {
       // N20 (R23 / R46): Never upgrade a draft-only preview, unmeasured candidate, or continuation to direct send in the same operation;
       // check measuredFullPreviewKeyRef + painted.matchedPrefix so rapid Alt+2 -> Tab or Ctrl+→ -> Tab never direct-sends an unmeasured text!
       const paintedContinuation = isContinuation || (typeof painted.matchedPrefix === 'string' && painted.matchedPrefix !== '')
-      const paintedLocalPin = typeof painted.suggestionId === 'string' && painted.suggestionId.startsWith('local-pin:')
+      const paintedLocalPin = typeof painted.suggestionId === 'string' &&
+        (painted.suggestionId.startsWith('local-pin:') || painted.suggestionId.startsWith('local-undo:'))
       const paintedRestoredAfterUndo = painted.restoredAfterUndo === true
       const measuredForPainted = measuredFullPreviewKeyRef.current === `${painted.suggestionId}:${painted.candidateIndex}` &&
         textRef.current?.textContent === painted.text
@@ -1198,6 +1204,7 @@ export function createOverlayComponent(react, runtime, t) {
             setDeckOpen(false)
             return
           }
+          if (readComposing(input) || hasOpenMenuOrDialog(ownCard)) return
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault()
             event.stopPropagation()
@@ -1232,10 +1239,10 @@ export function createOverlayComponent(react, runtime, t) {
             }
             return
           }
-          if (/^[1-5]$/u.test(event.key)) {
+          if (/^[1-9]$/u.test(event.key)) {
             const cur = visibleRef.current
             const inCont = typeof cur.matchedPrefix === 'string' && cur.matchedPrefix !== ''
-            if (!inCont && !readComposing(input)) {
+            if (!inCont) {
               const slot = Number(event.key) - 1
               if (slot < cur.candidates.length) {
                 event.preventDefault()
@@ -1494,7 +1501,8 @@ export function createOverlayComponent(react, runtime, t) {
     }, [deckOpen, showGhost, geometry, isContinuation, caretPos])
 
     const sendOnTab = configState.config.sendOnTab === true
-    const isLocalPinOffer = typeof assist.suggestionId === 'string' && assist.suggestionId.startsWith('local-pin:')
+    const isLocalPinOffer = typeof assist.suggestionId === 'string' &&
+      (assist.suggestionId.startsWith('local-pin:') || assist.suggestionId.startsWith('local-undo:'))
     const willSend = !isContinuation && !isLocalPinOffer && assist.restoredAfterUndo !== true && sendOnTab && fullPreview && configState.capabilities.sendClaim === true &&
       typeof inputActions?.submit === 'function' && !assist.text.trimStart().startsWith('/')
     const announce = configState.config.announceSuggestions !== false
@@ -1520,7 +1528,8 @@ export function createOverlayComponent(react, runtime, t) {
       : anotherBase
     const chipTitle = localHint === '' ? anotherTitle : `${localHint} ${anotherTitle}`
     const compactChips = geometry !== null && geometry.width < 360
-    const adoptLabel = compactChips ? 'Tab' : t(willSend ? 'ghost.send' : 'ghost.adopt')
+    const adoptBaseLabel = compactChips ? 'Tab' : t(willSend ? 'ghost.send' : 'ghost.adopt')
+    const adoptLabel = assist.restoredAfterUndo === true ? `↺ ${adoptBaseLabel}` : adoptBaseLabel
     const stableAdoptMinWidth = sendOnTab && !compactChips
       ? `${Math.max(t('ghost.adopt').length, t('ghost.send').length) + 2}ch`
       : undefined
@@ -2128,9 +2137,35 @@ export function createOverlayComponent(react, runtime, t) {
             onMouseDown: (event) => {
               const el = deckRef.current
               const rect = el && typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null
-              const onScrollbar = rect !== null && el.clientWidth > 0 && event.clientX >= rect.left + el.clientWidth
+              const hasScrollbar = el != null && el.scrollHeight > el.clientHeight && el.clientWidth > 0
+              const isRtl = el != null && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && window.getComputedStyle(el).direction === 'rtl'
+              const innerLeft = rect !== null ? rect.left + (el.clientLeft || 0) : 0
+              const onScrollbar = rect !== null && hasScrollbar && (
+                isRtl
+                  ? event.clientX < innerLeft
+                  : event.clientX >= innerLeft + el.clientWidth
+              )
               if (onScrollbar) {
                 deckScrollbarDragRef.current = true
+                deckScrollbarCleanupRef.current?.()
+                const finishDrag = (refocus) => {
+                  deckScrollbarCleanupRef.current?.()
+                  deckScrollbarCleanupRef.current = null
+                  if (!deckScrollbarDragRef.current) return
+                  deckScrollbarDragRef.current = false
+                  if (refocus) {
+                    const input = findInput(findCard(anchorRef.current))
+                    if (input && !editorHasFocus(input)) input.focus?.()
+                  }
+                }
+                const onWinUp = () => finishDrag(true)
+                const onWinBlur = () => finishDrag(false)
+                window.addEventListener('mouseup', onWinUp, true)
+                window.addEventListener('blur', onWinBlur)
+                deckScrollbarCleanupRef.current = () => {
+                  window.removeEventListener('mouseup', onWinUp, true)
+                  window.removeEventListener('blur', onWinBlur)
+                }
               } else {
                 event.preventDefault()
                 event.stopPropagation()
@@ -2138,6 +2173,8 @@ export function createOverlayComponent(react, runtime, t) {
             },
             onMouseUp: () => {
               if (deckScrollbarDragRef.current) {
+                deckScrollbarCleanupRef.current?.()
+                deckScrollbarCleanupRef.current = null
                 deckScrollbarDragRef.current = false
                 const input = findInput(findCard(anchorRef.current))
                 if (input && !editorHasFocus(input)) input.focus?.()
@@ -2264,7 +2301,7 @@ export function createOverlayComponent(react, runtime, t) {
               color: 'var(--dsw-alias-label-tertiary)',
               userSelect: 'none',
             },
-          }, `↑↓ · Enter/Tab · Esc · ${partialShortcutLabel}`),
+          }, `↑↓ · 1–9 · Enter/Tab · Esc · ${partialShortcutLabel}`),
         )
       : null
 

@@ -454,4 +454,6 @@ export const NMP_LOCALE_KO = {
   "settings.keyDeck": "후보 목록",
   "settings.keyPick": "1–5번 선택",
   "reason.no-matching-candidate": "현재 입력과 일치하는 다른 후보가 없습니다",
+  "settings.copyDiagnostics": "진단 정보 복사",
+  "settings.copied": "복사됨",
 }

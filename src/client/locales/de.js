@@ -454,4 +454,6 @@ export const NMP_LOCALE_DE = {
   "settings.keyDeck": "Vorschlagsliste",
   "settings.keyPick": "#1–5 wählen",
   "reason.no-matching-candidate": "keine weiteren passenden Vorschläge für diese Eingabe",
+  "settings.copyDiagnostics": "Diagnose kopieren",
+  "settings.copied": "Kopiert",
 }

@@ -454,4 +454,6 @@ export const NMP_LOCALE_ZH = {
   "settings.keyDeck": "候选清单",
   "settings.keyPick": "直选第 1–5 条",
   "reason.no-matching-candidate": "没有更多匹配当前输入的候选",
+  "settings.copyDiagnostics": "复制诊断信息",
+  "settings.copied": "已复制",
 }

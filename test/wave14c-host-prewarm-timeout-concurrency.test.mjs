@@ -87,13 +87,15 @@ test('Wave 14C P1-3 & P1-4: two-stage prewarm never blocks manual multi-candidat
   const slowPrepGate = new Promise((resolve) => { slowPrepRelease = resolve })
 
   const service = createPredictorService({
-    config: normalizeConfig({
-      enabled: true,
-      modelMode: 'session',
-      multiCandidates: true,
-      candidateCount: 3,
+    config: {
+      ...normalizeConfig({
+        enabled: true,
+        modelMode: 'session',
+        multiCandidates: true,
+        candidateCount: 3,
+      }).config,
       timeoutMs: 120,
-    }).config,
+    },
     adapter: {
       connectionAvailable: true,
       configEditorAvailable: false,

@@ -811,12 +811,21 @@ export function createPredictorService(options) {
   async function runProduction(request, signal, verification, staleReason, setMeta, spend, production) {
     const config = effective.config
     const dispatchKey = dispatchKeyFor(request)
-    const timeoutSignal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(config.timeoutMs) : undefined
+    const timeoutController = new AbortController()
+    const timeoutSignal = timeoutController.signal
+    const timeoutMs = Number.isFinite(Number(config.timeoutMs)) && Number(config.timeoutMs) > 0 ? Number(config.timeoutMs) : DEFAULT_CONFIG.timeoutMs
+    const timeoutHandle = setTimeout(() => { timeoutController.abort() }, timeoutMs)
     const combinedSignal = signal === undefined || signal === null
       ? timeoutSignal
-      : timeoutSignal === undefined
-        ? signal
-        : AbortSignal.any([signal, timeoutSignal])
+      : AbortSignal.any([signal, timeoutSignal])
+    try {
+      return await runProductionBody(request, signal, verification, staleReason, setMeta, spend, production, config, dispatchKey, timeoutSignal, combinedSignal)
+    } finally {
+      clearTimeout(timeoutHandle)
+    }
+  }
+
+  async function runProductionBody(request, signal, verification, staleReason, setMeta, spend, production, config, dispatchKey, timeoutSignal, combinedSignal) {
     const invalidated = () => (signal?.aborted ? 'cancelled' : staleReason())
     let reason = invalidated()
     if (reason) return { kind: RESULT_STALE, reason }

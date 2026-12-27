@@ -221,18 +221,19 @@ function nmpWriteSavedMessage(msg) {
 function createHelpComponent(react) {
   const { createElement: h, useEffect, useState } = react
   return function NmpHelp(props) {
-    const [hovered, setHovered] = useState(false)
-    const [pinned, setPinned] = useState(false)
-    const open = hovered || pinned
+    const [tipState, setTipState] = useState({ hovered: false, pinned: false })
+    const open = tipState.hovered || tipState.pinned
     const tipId = `nmp-help-${props.name}`
+    const toggleOpen = () => {
+      setTipState((s) => (s.pinned ? { hovered: false, pinned: false } : { hovered: s.hovered, pinned: true }))
+    }
     useEffect(() => {
       if (!open) return undefined
       const onEsc = (event) => {
         if (event.key !== 'Escape') return
         event.preventDefault()
         event.stopPropagation()
-        setHovered(false)
-        setPinned(false)
+        setTipState({ hovered: false, pinned: false })
       }
       window.addEventListener('keydown', onEsc, true)
       return () => window.removeEventListener('keydown', onEsc, true)
@@ -248,31 +249,23 @@ function createHelpComponent(react) {
         onClick: (event) => {
           event.preventDefault()
           event.stopPropagation()
-          setPinned((v) => {
-            const next = !v
-            if (!next) setHovered(false)
-            return next
-          })
+          toggleOpen()
         },
         onKeyDown: (event) => {
           if (event.key === 'Escape' && open) {
             event.preventDefault()
             event.stopPropagation()
-            setHovered(false)
-            setPinned(false)
+            setTipState({ hovered: false, pinned: false })
           } else if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault()
             event.stopPropagation()
-            setPinned((v) => !v)
+            toggleOpen()
           }
         },
-        onMouseEnter: () => setHovered(true),
-        onMouseLeave: () => setHovered(false),
-        onFocus: () => setHovered(true),
-        onBlur: () => {
-          setHovered(false)
-          setPinned(false)
-        },
+        onMouseEnter: () => setTipState((s) => (s.hovered ? s : { ...s, hovered: true })),
+        onMouseLeave: () => setTipState((s) => (!s.hovered ? s : { ...s, hovered: false })),
+        onFocus: () => setTipState((s) => (s.hovered ? s : { ...s, hovered: true })),
+        onBlur: () => setTipState({ hovered: false, pinned: false }),
         style: {
           position: 'relative',
           display: 'inline-flex',
@@ -370,6 +363,10 @@ export function createSettingsComponent(react, runtime, t) {
     const [pinnedDraft, setPinnedDraft] = useState(null)
     const [pinnedText, setPinnedText] = useState('')
     const [pinnedError, setPinnedError] = useState('')
+    const [editingPinnedIdx, setEditingPinnedIdx] = useState(-1)
+    const [editingPinnedText, setEditingPinnedText] = useState('')
+    const [diagCopied, setDiagCopied] = useState(false)
+    const diagCopiedTimerRef = useRef(null)
     const [testingRoute, setTestingRoute] = useState(false)
     const [routeTestResult, setRouteTestResult] = useState(null)
     const mountedRef = useRef(true)
@@ -380,6 +377,7 @@ export function createSettingsComponent(react, runtime, t) {
       mountedRef.current = true
       return () => {
         mountedRef.current = false
+        clearTimeout(diagCopiedTimerRef.current)
         routeTestAbortRef.current?.abort()
         routeTestAbortRef.current = null
       }
@@ -1306,13 +1304,76 @@ export function createSettingsComponent(react, runtime, t) {
     }
     const removePinned = (index) => {
       if (busy) return
+      if (editingPinnedIdx === index) {
+        setEditingPinnedIdx(-1)
+        setEditingPinnedText('')
+      } else if (editingPinnedIdx > index) {
+        setEditingPinnedIdx(editingPinnedIdx - 1)
+      }
       setPinnedIfChanged(pinnedList.filter((_, position) => position !== index))
       setPinnedError('')
+    }
+    const startEditPinned = (index) => {
+      if (busy || index < 0 || index >= pinnedList.length) return
+      setEditingPinnedIdx(index)
+      setEditingPinnedText(pinnedList[index])
+      setPinnedError('')
+    }
+    const cancelEditPinned = () => {
+      setEditingPinnedIdx(-1)
+      setEditingPinnedText('')
+      setPinnedError('')
+    }
+    const commitEditPinned = () => {
+      if (busy || editingPinnedIdx < 0 || editingPinnedIdx >= pinnedList.length) return
+      const trimmed = editingPinnedText.trim()
+      if (trimmed === pinnedList[editingPinnedIdx]) {
+        cancelEditPinned()
+        return
+      }
+      const others = pinnedList.filter((_, i) => i !== editingPinnedIdx)
+      const problem = pinnedPhraseProblem(trimmed, others)
+      if (problem !== '') {
+        setPinnedError(pinnedProblemText(problem))
+        return
+      }
+      const next = [...pinnedList]
+      next[editingPinnedIdx] = trimmed
+      setPinnedIfChanged(next)
+      setEditingPinnedIdx(-1)
+      setEditingPinnedText('')
+      setPinnedError('')
+    }
+    const pastePinnedLines = (event) => {
+      if (busy) return
+      const raw = event?.clipboardData?.getData?.('text')
+      if (typeof raw !== 'string' || !/[\r\n]/u.test(raw)) return
+      event.preventDefault()
+      const lines = raw.split(/\r?\n/u).map((l) => l.trim()).filter((l) => l !== '')
+      if (lines.length === 0) return
+      const next = [...pinnedList]
+      let firstProblem = ''
+      for (const line of lines) {
+        if (next.length >= PINNED_PHRASES_MAX) {
+          if (firstProblem === '') firstProblem = t('settings.pinnedErrorFull').split('{n}').join(String(PINNED_PHRASES_MAX))
+          break
+        }
+        const problem = pinnedPhraseProblem(line, next)
+        if (problem !== '') {
+          if (firstProblem === '') firstProblem = pinnedProblemText(problem)
+          continue
+        }
+        next.push(line)
+      }
+      if (next.length !== pinnedList.length) setPinnedIfChanged(next)
+      setPinnedError(firstProblem)
     }
     const discardPinned = () => {
       setPinnedDraft(null)
       setPinnedText('')
       setPinnedError('')
+      setEditingPinnedIdx(-1)
+      setEditingPinnedText('')
     }
     const savePinned = () => {
       if (busy) return
@@ -1382,6 +1443,7 @@ export function createSettingsComponent(react, runtime, t) {
             setPinnedText(event.target.value)
             if (pinnedError !== '') setPinnedError('')
           },
+          onPaste: pastePinnedLines,
           onKeyDown: (event) => {
             // Enter that confirms an input-method composition is not "add".
             if (event.key === 'Enter' && event.isComposing !== true && event.nativeEvent?.isComposing !== true && event.keyCode !== 229) addPinned()
@@ -1402,8 +1464,38 @@ export function createSettingsComponent(react, runtime, t) {
             pinnedList.map((text, index) =>
               h(
                 'div',
-                { key: text, role: 'listitem', 'data-nmp-pinned-row': String(index), style: { display: 'flex', alignItems: 'center', gap: '6px' } },
-                h('span', { style: { flex: 1, minWidth: 0, fontSize: '13px', lineHeight: '20px', color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere' } }, text),
+                { key: `${index}:${text}`, role: 'listitem', 'data-nmp-pinned-row': String(index), style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+                editingPinnedIdx === index
+                  ? h('input', {
+                      type: 'text',
+                      'data-nmp-pinned-edit': String(index),
+                      'aria-label': t('settings.pinned'),
+                      autoFocus: true,
+                      maxLength: 200,
+                      disabled: busy,
+                      value: editingPinnedText,
+                      style: { ...FIELD_STYLE, height: '28px', flex: 1, minWidth: 0 },
+                      onChange: (event) => {
+                        setEditingPinnedText(event.target.value)
+                        if (pinnedError !== '') setPinnedError('')
+                      },
+                      onBlur: commitEditPinned,
+                      onKeyDown: (event) => {
+                        if (event.key === 'Escape') {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          cancelEditPinned()
+                        } else if (event.key === 'Enter' && event.isComposing !== true && event.nativeEvent?.isComposing !== true && event.keyCode !== 229) {
+                          event.preventDefault()
+                          commitEditPinned()
+                        }
+                      },
+                    })
+                  : h('span', {
+                      'data-nmp-pinned-text': String(index),
+                      onClick: () => startEditPinned(index),
+                      style: { flex: 1, minWidth: 0, fontSize: '13px', lineHeight: '20px', color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere', cursor: busy ? 'default' : 'text' },
+                    }, text),
                 pinnedButton('data-nmp-pinned-up', index, '↑', t('settings.pinnedUp'), busy || index === 0, () => movePinned(index, -1)),
                 pinnedButton('data-nmp-pinned-down', index, '↓', t('settings.pinnedDown'), busy || index === pinnedList.length - 1, () => movePinned(index, 1)),
                 pinnedButton('data-nmp-pinned-remove', index, '×', t('settings.pinnedRemove'), busy, () => removePinned(index)),
@@ -2089,14 +2181,34 @@ export function createSettingsComponent(react, runtime, t) {
             { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
             h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' } },
               h('div', { style: NMP_HINT_STYLE }, t('settings.diagnosticsHint')),
-              h('button', {
-                type: 'button',
-                disabled: busy || statusBusy,
-                onClick: () => {
-                  refreshStatusNow()
-                },
-                style: buttonStyle(busy || statusBusy),
-              }, t('settings.refresh')),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flex: 'none' } },
+                h('button', {
+                  type: 'button',
+                  'data-nmp-setting': 'copyDiagnostics',
+                  disabled: busy,
+                  onClick: () => {
+                    const text = diagLines.join('\n')
+                    const write = globalThis.navigator?.clipboard?.writeText
+                    if (typeof write === 'function') {
+                      void Promise.resolve(write.call(globalThis.navigator.clipboard, text)).then(() => {
+                        if (!mountedRef.current) return
+                        setDiagCopied(true)
+                        clearTimeout(diagCopiedTimerRef.current)
+                        diagCopiedTimerRef.current = setTimeout(() => { if (mountedRef.current) setDiagCopied(false) }, 2000)
+                      }).catch(() => {})
+                    }
+                  },
+                  style: buttonStyle(busy),
+                }, t(diagCopied ? 'settings.copied' : 'settings.copyDiagnostics')),
+                h('button', {
+                  type: 'button',
+                  disabled: busy || statusBusy,
+                  onClick: () => {
+                    refreshStatusNow()
+                  },
+                  style: buttonStyle(busy || statusBusy),
+                }, t('settings.refresh')),
+              ),
             ),
             h(
               'div',

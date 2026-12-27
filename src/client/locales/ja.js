@@ -454,4 +454,6 @@ export const NMP_LOCALE_JA = {
   "settings.keyDeck": "候補一覧",
   "settings.keyPick": "1–5番を選択",
   "reason.no-matching-candidate": "現在の入力に一致する他の候補はありません",
+  "settings.copyDiagnostics": "診断情報をコピー",
+  "settings.copied": "コピーしました",
 }
