@@ -1,6 +1,6 @@
 # 配置参考
 
-适用于 0.8.0。配置定义见 `src/shared/config.js`（`DEFAULT_CONFIG`、取值范围）和 `src/shared/presets.js`（模式）。
+适用于 0.9.1+。配置定义见 `src/shared/config.js`（`DEFAULT_CONFIG`、取值范围）和 `src/shared/presets.js`（模式）。
 
 配置保存在 DSH profile 中本插件的 loader 条目（id `next-message-predictor`）下。通常在设置页修改；也可以在 profile 的 `cordis.patch.yml` 里写：
 
@@ -128,7 +128,7 @@
 1. 目标模式是指定模型（均衡、省流），而当前 `provider` 或 `model` 为空，或 `provider` 是 `fixed-test`：同时写入推荐路由 `deepseek-official / deepseek-flash` 和 `reasoningEffort: off`。已有路由时不动。
 2. 目标模式是仅手动（省流），而 `showPredictButton` 为 `false`：同时写入 `showPredictButton: true`，保证有一个看得见的触发方式。
 
-模式预设保留 `enabled`、`requireInputFocus`、`sendOnTab`、`predictShortcut`、`sidebarEntry`、`language`、`habitSuggestions`、`pinnedPhrases`、`redactSecrets`、`includeTurnFacts`、`announceSuggestions`、`fakeSuggestion`。预设只写其自身管理的字段。
+模式预设保留 `enabled`、`requireInputFocus`、`sendOnTab`、`predictShortcut`、`sidebarEntry`、`language`、`habitSuggestions`、`pinnedPhrases`、`redactSecrets`、`reuseMainPrefix`、`includeTurnFacts`、`announceSuggestions`、`fakeSuggestion`。预设只写其自身管理的字段。
 
 ## 配置版本
 

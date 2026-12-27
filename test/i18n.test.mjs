@@ -50,6 +50,8 @@ test('dictionaries: the same keys in the same order, with the same placeholders'
       assert.equal(placeholders(dictionary[key]), placeholders(reference[key]), `${id}: placeholders of ${key}`)
       // No text may be a leftover key, a line break or padded by accident at the start.
       assert.equal(/[\r\n\t]/.test(dictionary[key]), false, `${id}: ${key} contains a line break or tab`)
+      // Avoid accidental ASCII space immediately after CJK full-width sentence punctuation.
+      assert.equal(/[。，！？：；] /u.test(dictionary[key]), false, `${id}: ${key} has stray ASCII space after CJK punctuation`)
     }
   }
 })

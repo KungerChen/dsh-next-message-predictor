@@ -137,8 +137,13 @@ try {
 }
 
 const out = join(root, 'lib/client.js')
-writeFileSync(out, bundle, 'utf8')
-writeFileSync(join(root, 'src/shared/build-id.js'), buildIdSource, 'utf8')
+const outTmp = `${out}.${process.pid}.tmp`
+writeFileSync(outTmp, bundle, 'utf8')
+renameSync(outTmp, out)
+const buildIdPath = join(root, 'src/shared/build-id.js')
+const buildIdTmp = `${buildIdPath}.${process.pid}.tmp`
+writeFileSync(buildIdTmp, buildIdSource, 'utf8')
+renameSync(buildIdTmp, buildIdPath)
 const manifestPath = join(root, 'lib/build-manifest.json')
 const manifestTmp = `${manifestPath}.${process.pid}.tmp`
 writeFileSync(manifestTmp, JSON.stringify({ buildId, clientSha256: createHash('sha256').update(bundle).digest('hex') }) + '\n', 'utf8')

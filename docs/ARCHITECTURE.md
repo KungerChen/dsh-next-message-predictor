@@ -1,6 +1,6 @@
 # 架构
 
-适用于 0.8.0。
+适用于 0.9.1+。
 
 插件分两半，各自由 DSH 加载：
 
@@ -11,16 +11,18 @@
 
 ```text
 ┌──────────────── 浏览器（DSH 窗口） ────────────────┐      ┌──────────────── Host（DSH 后台） ────────────────┐
-│ overlay.js   输入框覆盖层：幽灵文字、Tab/Esc/快捷键 │      │ index.js            装配、路由注册               │
-│ controller.js 每个视图的状态机、去重、请求生命周期 │ RPC  │ predictor-service.js 协议、资格、去重、缓存      │
-│ settings.js  设置页 / 全局面板                    │─────▶│ context-builder.js  权威上下文、脱敏、裁剪       │
-│ index.js     注册 slot、语言、侧栏入口            │      │ model-provider.js   一次辅助模型调用             │
-│ labels.js    原因码 → 文字                        │      │ budget-ledger.js    派发账本、每日预算（落盘）   │
-│ dom.js       宿主 DOM 选择器与测量                │      │ results-log.js      结果记录、近 7 天汇总（落盘）│
-└───────────────────────────────────────────────────┘      │ request-registry.js 共享生产任务与等待者         │
-            共用：src/shared/                              │ semantic-filter.js  语义过滤                     │
-   config · presets · protocol · prompt ·                  │ dsh-adapter.js      宿主能力适配                 │
-   output-validation · version                             └──────────────────────────────────────────────────┘
+│ overlay.js   输入框覆盖层：幽灵/光标续写/分步采纳   │      │ index.js             装配、路由注册、日志排除    │
+│ controller.js 视图状态机、去重、切会话缓存与续写    │ RPC  │ predictor-service.js 协议、并发(1/2/3)、缓存水合 │
+│ settings.js  设置页 / 路由测试 / 前缀四项状态核对   │─────▶│ context-builder.js   上下文、脱敏、约束与裁剪    │
+│ index.js     注册 slot、语言、侧栏入口、冲突检测    │      │ main-prefix.js       §05 主会话前缀 KV 缓存路径  │
+│ dom.js       DOM 测量、DSH 0.2–0.3 legacy 与 0.4+  │      │ host-feasibility.js  宿主能力与前缀内容安全检查  │
+│              ChatSnapshot(timeline) 双版本回合提取  │      │ model-provider.js    一次辅助模型调用与预检      │
+│ editor-history.js / labels.js / i18n.js            │      │ budget-ledger.js     派发账本、每日预算（落盘）  │
+└───────────────────────────────────────────────────┘      │ results-log.js       结果记录、近 7 天汇总       │
+            共用：src/shared/                              │ request-registry.js  共享任务、keep-alive 抢占   │
+   config · presets · protocol · prompt(nmp-v4-short) ·    │ semantic-filter.js   三态语义与越权过滤          │
+   output-validation · usage-accounting · version          │ dsh-adapter.js / build-integrity.js              │
+                                                           └──────────────────────────────────────────────────┘
 ```
 
 界面语言由 `src/client/i18n.js` 和 `src/client/locales/` 负责：
@@ -45,11 +47,11 @@
 1. **浏览器**：`overlay.js` 每次渲染后把当前视图的快照（会话、最近完成的回合、草稿是否为空、焦点、菜单、输入法状态）交给 `controller.sync()`。
 2. 控制器观察到“运行中 → 空闲”且出现了新的已完成回合，检查资格（`eligibility()`），等待 `triggerDelayMs` 后发出 `predict` 请求。完成投影先于输入框恢复时，只在短暂冻结是唯一阻塞且仍在原五秒观察期内等待；配置版本变化便撤回待触发状态。请求带上回合锚点（`sessionId`、`turnId`、`completedEventSeq`、`contextRevision`）和配置版本。
 3. **Host**：`predictor-service.handlePredict()` 校验请求；`context-builder.verifyAnchor()` 用自己观察到的 `turn/end` 事件（或读取会话日志）确认这个回合确实正常完成，且之后没有新回合、新用户消息、压缩或回退。
-4. 同一回合的相同请求共用一个生产任务（`request-registry`），全局同时只运行一个。
+4. 同一回合的相同请求共用一个生产任务（`request-registry`），支持受控并发（单会话最多 1 个、自动预测最多 2 个、全局最多 3 个，手动预测独占预留槽并抢占同会话无等待者的后台 `keep-alive` 任务）；切走会话时进行中的在途请求可在后台收尾写入缓存，切回时经 `predict(cacheOnly: true)` 零额外模型调用水合。
 5. 生产任务（模型建议排在本机候选之前）：
-   - 读取上下文 → 脱敏 → 按配额裁剪 → 解析模型路由 → 账本预留（含本回合次数）→ 调用模型一次 → 结算用量（见“额度记账”）；
-   - 输出经严格 JSON 解析（`output-validation`）和语义过滤（`semantic-filter`）；
-   - 得到建议后，`localPhrases()` 在模型候选后面接上本机短语（见“候选环”）；手动预测没有得到建议时，`localFallback()` 改为只给本机短语。
+   - 读取上下文（并发重叠 `prepareOnly` 路由预检）→ 脱敏 → 约束提取与按配额裁剪（或满足全部前提时走 `main-prefix.js`）→ 账本预留（含本回合次数）→ 调用模型一次 → 结算用量；
+   - 输出经严格 JSON 解析（`output-validation`）和三态语义/越权过滤（`semantic-filter`）；
+   - 得到建议后，`localPhrases()` 按语种与当前回合工作流阶段在模型候选后面接上本机短语（见“候选环”）；手动预测没有得到建议时，`localFallback()` 改为只给本机短语。
 6. Host 返回 `offer`（建议）、`abstain`（不给建议）、`stale`（已过期）或 `unavailable`（不可用）之一。
 7. **浏览器**：控制器再次核对视图没有变化（同一回合、草稿未动、配置未变），才把建议交给覆盖层显示。显示出来后上报 `shown`；采纳（带上采纳的是环里第几条、来源）、隐藏、被覆盖、过期分别上报。
 
