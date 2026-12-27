@@ -42,12 +42,12 @@ const ASSIGNMENT_RE = new RegExp(
   `(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*(?:[:=：＝]|是|为)[ \\t]*["'“”‘’\`]?(${SECRET_VALUE})`,
   'giu',
 )
-/** 赋值右边这些写法不是秘密本身：字面量、占位符、TS/JS 类型名或环境变量引用（仅放行闭合占位符，绝不放行未闭合 `[secret` / `<secret`）。 */
+/** 赋值右边这些写法不是秘密本身：字面量、占位符、TS/JS 类型名或环境变量引用（仅放行闭合占位符与无硬编码回退值的环境变量读取；2 参硬编码回退值由专用规则先遮蔽）。 */
 const NOT_A_SECRET_VALUE =
-  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|\[REDACTED(?:_[A-Z]+)?\]|\[(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^\]\r\n]{0,40}\]|<(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^>\r\n]{0,40}>|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\.\w+|\[[^\]]*\]?)|os\.environ.*|env\..*)$/iu
+  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|\[REDACTED(?:_[A-Z]+)?\]|\[(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^\]\r\n]{0,40}\]|<(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^>\r\n]{0,40}>|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\.\w+|\[[^\]]*\]?)|os\.environ(?:\[[A-Za-z0-9_'"-]+\]|\.get\(?)|os\.getenv\(?)$/iu
 
-/** 仅放行大小写精确匹配的已知代码根对象属性访问或零参方法调用（如 process.cwd() / store.getValue()），避免漏放 password=admin.pass(2026)。 */
-const CODE_REF_PROP_RE = /^(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*$/u
+/** 仅放行大小写精确匹配的已知代码根对象属性访问或零参方法调用（如 process.cwd() / store.getValue() / env.DB_PASSWORD），避免漏放 password="env.prod_SuperSecret2026"。 */
+const CODE_REF_PROP_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|env\.[A-Z_][A-Z0-9_]*)$/u
 const CODE_REF_CALL_PREFIX_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|[a-z_][a-zA-Z_]*\.[a-z_][a-zA-Z_.]*)\($/u
 function isCodeRefValue(value, nextChar) {
   if (CODE_REF_PROP_RE.test(value)) return true
@@ -134,17 +134,18 @@ const REDACTION_RULES = [
     /\b(Authorization[ \t]*:[ \t]*(?:Basic|Token|ApiKey))[ \t]+(["']?)([^\s"',;\[\]]{6,})\2/giu,
     (match, prefix, quote, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : `${prefix} [REDACTED]`),
   ],
-  // HTTP Cookie / Set-Cookie 多键值头：逐项遮蔽疑似会话/鉴权 Cookie 值，放行标准属性（Domain/Path/SameSite 等），保持幂等。
+  // HTTP Cookie / Set-Cookie 多键值头：逐项遮蔽疑似会话/鉴权 Cookie 值（含带空格引号值），放行标准属性（Domain/Path/SameSite 等），保持幂等。
   [
     /\b((?:Set-)?Cookie)[ \t]*:[ \t]*([^\r\n]+)/giu,
     (match, header, rawVal) => {
       let changed = false
       const next = rawVal.replace(
-        /\b([A-Za-z0-9_.-]{1,48})=([^;\r\n\s]+)/gu,
+        /\b([A-Za-z0-9_.-]{1,48})=((?:"[^"\r\n]{1,512}"|[^;\r\n\s]+))/gu,
         (pair, k, v) => {
-          if (v === '[REDACTED]' || COOKIE_STANDARD_ATTRS.has(String(k).toLowerCase())) return pair
+          const cleanV = v.startsWith('"') && v.endsWith('"') ? v.slice(1, -1) : v
+          if (cleanV === '[REDACTED]' || COOKIE_STANDARD_ATTRS.has(String(k).toLowerCase())) return pair
           const isSecretKey = /(?:session|sess|sid|auth|token|jwt|csrf|xsrf|key|secret|pwd|pass|cred)/iu.test(k)
-          const isOpaque = v.length >= 16 || (v.length >= 8 && /[A-Za-z]/u.test(v) && /[0-9]/u.test(v))
+          const isOpaque = cleanV.length >= 16 || (cleanV.length >= 8 && /[A-Za-z]/u.test(cleanV) && /[0-9]/u.test(cleanV))
           if (isSecretKey || isOpaque) {
             changed = true
             return `${k}=[REDACTED]`
@@ -155,31 +156,34 @@ const REDACTION_RULES = [
       return changed ? `${header}: ${next}` : null
     },
   ],
-  // Bearer 令牌：纯字母令牌也要遮，但“Bearer authentication”这类说明文字不是令牌。
-  [/\bBearer\s+([A-Za-z0-9._~+/=-]{8,})/giu, (match, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : 'Bearer [REDACTED]')],
-  // Shell `export TOKEN="..."` / `export MY_API_KEY=...`（限长防 O(N²) ReDoS；双支完整遮蔽含空格引号口令）。
+  // Bearer 令牌（支持引号包裹）：纯字母令牌也要遮，但“Bearer authentication”这类说明文字不是令牌。
+  [/\bBearer[ \t]+(["']?)([A-Za-z0-9._~+/=-]{8,})\1/giu, (match, quote, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : 'Bearer [REDACTED]')],
+  // Shell `export TOKEN="..."` / `export MY_API_KEY=...`（限长防 O(N²) ReDoS；分别支持双引号含单引号、单引号含双引号、反引号与裸值）。
   [
-    /\b(export[ \t]+(?:[A-Za-z_][A-Za-z0-9_]{0,48})?(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH)[A-Za-z0-9_]{0,32}=)(?:(["'])([^"'\r\n]{4,120})\2|(?!["'])([^\s"'`;&|#]{6,}))/giu,
-    (match, prefix, quote, quotedVal, bareVal, offset, full) => {
-      const value = quotedVal !== undefined ? quotedVal : bareVal
+    /\b(export[ \t]+(?:[A-Za-z_][A-Za-z0-9_]{0,48})?(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH)[A-Za-z0-9_]{0,32}=)(?:"((?:\\.|[^"\\\r\n]){4,512})"|'((?:\\.|[^'\\\r\n]){4,512})'|`([^`\r\n]{4,512})`|(?![`"' ])([^\s"'`;&|#]{6,}))/giu,
+    (match, prefix, dqVal, sqVal, btVal, bareVal, offset, full) => {
+      const isQuoted = dqVal !== undefined || sqVal !== undefined || btVal !== undefined
+      const value = dqVal ?? sqVal ?? btVal ?? bareVal
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
-      if (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value.trim()) || (quotedVal === undefined && isCodeRefValue(value, nextChar))) return null
+      if (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value.trim()) || (!isQuoted && isCodeRefValue(value, nextChar))) return null
       return `${prefix}[REDACTED]`
     },
   ],
-  // 多行 YAML 块标量密码（支持 `|`, `>`, `|2-`, `|-` 等指示符，并完整吞掉缩进 >= 首行的全部后续密文行）。
+  // 环境变量读取中的硬编码默认回退密文（如 `os.environ.get("DB_PASS","SuperSecretProdPass123")`）：保留键名，只遮蔽第 2 参数字面量。
   [
-    new RegExp(`(^|\\r?\\n)([ \\t]*)([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*:[ \\t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n([ \\t]+)([^\\r\\n]+)((?:\\r?\\n(?:\\4[^\\r\\n]*|[ \\t]*(?=\\r?\\n|$)))*)`, 'giu'),
-    (match, lead, keyIndent, name, blockIndent, firstLine) => {
-      if (blockIndent.length <= keyIndent.length) return null
-      if (firstLine.trim() === '[REDACTED]' || NOT_A_SECRET_VALUE.test(firstLine.trim())) return null
-      return `${lead}${keyIndent}${name}: [REDACTED]`
+    /\b(os\.environ\.get|os\.getenv)\s*\(\s*(["'][A-Za-z0-9_.-]+["'])\s*,\s*(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')\s*\)/giu,
+    (match, fn, envKey, dqVal, sqVal) => {
+      const value = dqVal ?? sqVal
+      const trimmed = value.trim()
+      if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed)) return null
+      return `${fn}(${envKey}, [REDACTED])`
     },
   ],
-  // 引号包裹的秘密赋值（覆盖含空格口令及 `#/,/;` 特殊字符密码，如 `password="abc#12345678"` / `passphrase="correct horse battery staple"`）。
+  // 引号/反引号包裹的秘密赋值（覆盖双引号内含撇号、超 120 字长口令、中文“密码是”与反引号密码）。
   [
-    new RegExp(`(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*(?:[:=：＝])[ \\t]*(["'])([^"'\\r\\n]{4,120})\\2`, 'giu'),
-    (match, name, quote, value) => {
+    new RegExp(`(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*(?:[:=：＝]|是|为)[ \\t]*(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,512})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,512})'|\`([^\`\\r\\n]{4,512})\`)`, 'giu'),
+    (match, name, dqVal, sqVal, btVal) => {
+      const value = dqVal ?? sqVal ?? btVal
       const trimmed = value.trim()
       if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed) || isCodeRefValue(trimmed, '')) return null
       if (/^pwd$/iu.test(name) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(trimmed)) return null
@@ -348,11 +352,69 @@ function isPublicHashContext(text, offset) {
   return /(?:sha(?:256|512|384|1)|md5|digest|checksum|build[_-]?id|commit|etag|integrity)\s*[:=@#-]\s*["'`]?$/iu.test(before)
 }
 
+const YAML_SECRET_BLOCK_HEADER_RE = new RegExp(
+  `^([ \\t]*(?:-[ \\t]+)?)([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*:[ \\t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \\t]*(?:#[^\\r\\n]*)?$`,
+  'iu',
+)
+
+/** O(N) YAML 块标量密码遮蔽：支持列表项 `- db_password: |`、前导空行、以及 `|2` 显式缩进导致后续行比首行更浅的场景。 */
+function redactYamlMultilineBlocks(text) {
+  if (!text.includes('\n')) return { text, redactions: 0 }
+  const parts = text.split(/(\r?\n)/u)
+  const lines = []
+  const seps = []
+  for (let i = 0; i < parts.length; i += 2) {
+    lines.push(parts[i])
+    seps.push(parts[i + 1] ?? '')
+  }
+  const out = []
+  let redactions = 0
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    const m = YAML_SECRET_BLOCK_HEADER_RE.exec(line)
+    if (m === null) {
+      out.push(line + seps[i])
+      i += 1
+      continue
+    }
+    const leadPrefix = m[1]
+    const keyName = m[2]
+    const baseIndentLen = leadPrefix.replace(/-[ \t]+$/u, '').length
+    let j = i + 1
+    let firstNonBlank = null
+    let lastContentIdx = -1
+    while (j < lines.length) {
+      const cur = lines[j]
+      if (/^[ \t]*$/u.test(cur)) {
+        j += 1
+        continue
+      }
+      const curIndentLen = (/^[ \t]*/u.exec(cur)?.[0] ?? '').length
+      if (curIndentLen <= baseIndentLen) break
+      if (firstNonBlank === null) firstNonBlank = cur.trim()
+      lastContentIdx = j
+      j += 1
+    }
+    if (lastContentIdx < 0 || firstNonBlank === null || firstNonBlank === '[REDACTED]' || NOT_A_SECRET_VALUE.test(firstNonBlank)) {
+      out.push(line + seps[i])
+      i += 1
+      continue
+    }
+    redactions += 1
+    // Preserve trailing line break of lastContentIdx (any blank lines after lastContentIdx stay intact).
+    out.push(`${leadPrefix}${keyName}: [REDACTED]${seps[lastContentIdx]}`)
+    i = lastContentIdx + 1
+  }
+  return { text: out.join(''), redactions }
+}
+
 /** 脱敏一段文本；返回清理后的文本与命中次数。 */
 export function redactSecrets(text) {
   if (typeof text !== 'string' || text === '') return { text: '', redactions: 0 }
-  let output = text
-  let redactions = 0
+  const yamlRes = redactYamlMultilineBlocks(text)
+  let output = yamlRes.text
+  let redactions = yamlRes.redactions
   for (const [pattern, replacement] of REDACTION_RULES) {
     output = output.replace(pattern, (...args) => {
       const match = args[0]
@@ -1100,21 +1162,40 @@ export function trimMessages(messages, limits) {
       }
     }
 
-    // 2) 更早的用户消息：enhanced 优先保住最新有效限制/解禁/决策轮（由近到远，至少预留 1 条紧邻上轮保证连贯，仍保首轮唯一限制 R14）。
+    // 2) 更早的用户消息：enhanced 优先保住首轮总目标/持续限制（i === 0）与最新有效限制/解禁/决策轮（由近到远，至少预留 1 条紧邻上轮保证连贯）。
+    let currentMeasured = measure(current)
+    let usedCodePoints = currentMeasured.codePoints
+    let usedTokens = currentMeasured.estimatedTokens
     if (plan.includeEarlierUsers) {
       const candidateIndices = []
+      const seenCandidate = new Set()
       if (strategy === 'enhanced') {
         const restrictionCap = earlierUserCount >= 2 ? earlierUserCount - 1 : earlierUserCount
         const restrictionTurns = []
-        for (let i = finalIndex - 1; i >= 0; i -= 1) {
-          if (turns[i].user !== null && !users.has(i) && hasRestrictionOrDecision(turns[i].user, i === 0)) {
+        // Protect Turn 0 root agenda / persistent restrictions first so 3 routine later turns never evict Turn 0.
+        const hasTurn0Priority =
+          finalIndex > 0 &&
+          turns[0].user !== null &&
+          !users.has(0) &&
+          hasRestrictionOrDecision(turns[0].user, true)
+        if (hasTurn0Priority && restrictionCap >= 1) {
+          restrictionTurns.push(0)
+        }
+        for (let i = finalIndex - 1; i >= 1; i -= 1) {
+          if (restrictionTurns.length >= restrictionCap) break
+          if (turns[i].user !== null && !users.has(i) && hasRestrictionOrDecision(turns[i].user, false)) {
             restrictionTurns.push(i)
-            if (restrictionTurns.length >= restrictionCap) break
           }
         }
-        for (const idx of restrictionTurns) candidateIndices.push(idx)
+        for (const idx of restrictionTurns) {
+          if (!seenCandidate.has(idx)) {
+            seenCandidate.add(idx)
+            candidateIndices.push(idx)
+          }
+        }
         for (let i = finalIndex - 1; i >= 0; i -= 1) {
-          if (turns[i].user !== null && !users.has(i) && !candidateIndices.includes(i)) {
+          if (turns[i].user !== null && !users.has(i) && !seenCandidate.has(i)) {
+            seenCandidate.add(i)
             candidateIndices.push(i)
           }
         }
@@ -1124,13 +1205,13 @@ export function trimMessages(messages, limits) {
         }
       }
       let added = 0
-      let usedCodePoints = current.reduce((sum, m) => sum + Array.from(m.text).length, 0)
       for (const i of candidateIndices) {
-        if (added >= earlierUserCount || users.size + assistants.size >= maxMessages || maxCodePoints - usedCodePoints < 20) break
+        if (added >= earlierUserCount || users.size + assistants.size >= maxMessages || maxCodePoints - usedCodePoints < 20 || targetTokens - usedTokens < 20) break
         const scaled = Math.max(120, Math.round(earlierUserChars * plan.earlierUserLimitScale))
         const clipped = clip(turns[i].user, scaled, 0.4)
         const clippedLen = Array.from(clipped.text).length
         if (usedCodePoints + clippedLen > maxCodePoints) continue
+        if (usedTokens + estimateTokens(clipped.text) + 4 > targetTokens) continue
         users.set(i, clipped.text)
         const candidate = flatten(users, assistants)
         const measured = measure(candidate)
@@ -1139,6 +1220,7 @@ export function trimMessages(messages, limits) {
           continue
         }
         usedCodePoints = measured.codePoints
+        usedTokens = measured.estimatedTokens
         added += 1
         if (clipped.truncated) truncated = true
       }
@@ -1147,22 +1229,29 @@ export function trimMessages(messages, limits) {
     // 3) 更早的助手回答：enhanced 当最近用户在回指列表/方案时，优先保住含选项列表或失败结论的助手轮（R34 镜像）。
     const needAssistantList = strategy === 'enhanced' && recentUserTurn >= 0 && referencesEarlierAssistantList(turns[recentUserTurn].user)
     const assistantOrder = []
+    const seenAssistant = new Set()
     if (needAssistantList) {
       for (let i = finalIndex - 1; i >= 0; i -= 1) {
-        if (turns[i].assistant !== null && hasReferencedListOrConclusion(turns[i].assistant)) assistantOrder.push(i)
+        if (turns[i].assistant !== null && hasReferencedListOrConclusion(turns[i].assistant)) {
+          seenAssistant.add(i)
+          assistantOrder.push(i)
+        }
       }
     }
     for (let i = finalIndex - 1; i >= 0; i -= 1) {
-      if (turns[i].assistant !== null && !assistantOrder.includes(i)) assistantOrder.push(i)
+      if (turns[i].assistant !== null && !seenAssistant.has(i)) {
+        seenAssistant.add(i)
+        assistantOrder.push(i)
+      }
     }
-    let usedCodePointsStep3 = flatten(users, assistants).reduce((sum, m) => sum + Array.from(m.text).length, 0)
     for (const i of assistantOrder) {
-      if (users.size + assistants.size >= maxMessages || maxCodePoints - usedCodePointsStep3 < 20) break
+      if (users.size + assistants.size >= maxMessages || maxCodePoints - usedCodePoints < 20 || targetTokens - usedTokens < 20) break
       const text = turns[i].assistant
       if (text === null) continue
       const clipped = clip(text, earlierAssistantChars, finalHeadRatio)
       const clippedLen = Array.from(clipped.text).length
-      if (usedCodePointsStep3 + clippedLen > maxCodePoints) continue
+      if (usedCodePoints + clippedLen > maxCodePoints) continue
+      if (usedTokens + estimateTokens(clipped.text) + 4 > targetTokens) continue
       assistants.set(i, clipped.text)
       const candidate = flatten(users, assistants)
       const measured = measure(candidate)
@@ -1170,7 +1259,8 @@ export function trimMessages(messages, limits) {
         assistants.delete(i)
         continue
       }
-      usedCodePointsStep3 = measured.codePoints
+      usedCodePoints = measured.codePoints
+      usedTokens = measured.estimatedTokens
       if (clipped.truncated) truncated = true
     }
 
@@ -1188,16 +1278,14 @@ export function trimMessages(messages, limits) {
   }
 
   // 逐步收紧：先压更早助手（assemble 内已按预算处理），再压最终助手，
-  // 再放弃更早用户，最后缩最近用户与最终助手；最近用户始终保留。
+  // 再缩更早用户配额，再放弃更早用户，最后缩最近用户与最终助手；最近用户始终保留。
   const plans = []
   for (const limit of [finalAssistantChars, 900, 700, 500, 300, 220]) {
     plans.push({ finalAssistantLimit: limit, includeEarlierUsers: true, earlierUserLimitScale: 1 })
   }
+  plans.push({ finalAssistantLimit: 300, includeEarlierUsers: true, earlierUserLimitScale: 0.6 })
   for (const limit of [300, 220]) {
     plans.push({ finalAssistantLimit: limit, includeEarlierUsers: false, earlierUserLimitScale: 1 })
-  }
-  for (const limit of [220]) {
-    plans.push({ finalAssistantLimit: limit, includeEarlierUsers: false, earlierUserLimitScale: 0.6 })
   }
   let result = null
   for (const plan of plans) {
@@ -1403,11 +1491,9 @@ export function summarizeTurn(events, turnNumber, options = {}) {
         if (/denied|reject|permission/iu.test(errCode)) denied += 1
         else toolErrors += 1
       } else {
-        // Cold read or non-shell tool without structured foreground exit field -> unknown (never fabricate success for metrics),
-        // but allow clean non-error retry to resolve prior non-test tool error / cold-read test pass.
+        // Cold read or non-shell tool without structured foreground exit field -> unknown (never fabricate test pass).
         unknownOutcomes += 1
-        if (isTestCall) cleanTestPass = true
-        else cleanNonTestSuccess = true
+        if (!isTestCall) cleanNonTestSuccess = true
       }
       if (failed) {
         lastErrorUnresolved = true
@@ -1925,8 +2011,12 @@ export function createSessionContextReader(options) {
     const constraintNote = activeRestrictionsText !== ''
       ? (conversationLanguage === 'en' ? `Active restrictions: ${activeRestrictionsText}.` : `当前仍有效的限制：${activeRestrictionsText}。`)
       : ''
-    // Compact chronological workflow-phase cue (enhanced mode; includes 1-turn memory of prior untested edits at 0 disk cost).
+    // Compact chronological workflow-phase cue (enhanced mode; includes 2-turn work carryover even across read-only turns + style/open-loop cues at 0 disk/LLM cost).
     let phaseCue = ''
+    let inheritedDirty = false
+    let inheritedError = false
+    let styleCue = ''
+    let openLoopCue = ''
     if (trimStrategy === 'enhanced' && config?.includeTurnFacts !== false && turnFactsMode !== 'off') {
       if (stats !== null && stats.toolCalls > 0) {
         const hasUnresolvedError = typeof stats.lastErrorUnresolved === 'boolean'
@@ -1940,11 +2030,48 @@ export function createSessionContextReader(options) {
         } else if (needsTest) {
           phaseCue = conversationLanguage === 'en' ? 'Phase: files edited, untested.' : '阶段：已改文件未跑测试。'
         }
-      } else if (verified.turn > 1 && live !== undefined && live !== null) {
-        const prevStats = liveStates.get(live)?.statsByTurn?.get(verified.turn - 1)
-        if (prevStats?.dirtyAfterLastTest === true) {
-          phaseCue = conversationLanguage === 'en' ? 'Prior turn edits still untested.' : '上一回合改动尚未验证。'
+      }
+      if (phaseCue === '' && (stats === null || stats.testRuns === 0) && verified.turn > 1 && live !== undefined && live !== null) {
+        const statsMap = liveStates.get(live)?.statsByTurn
+        for (let back = 1; back <= 2 && verified.turn - back >= 1; back += 1) {
+          const prevStats = statsMap?.get(verified.turn - back)
+          if (prevStats === undefined) continue
+          if (prevStats.lastErrorUnresolved === true) {
+            inheritedError = true
+            phaseCue = conversationLanguage === 'en' ? 'Prior turn error still unresolved.' : '前序回合报错尚未解决。'
+            break
+          }
+          if (prevStats.dirtyAfterLastTest === true) {
+            inheritedDirty = true
+            phaseCue = conversationLanguage === 'en' ? 'Prior turn edits still untested.' : '前序回合改动尚未验证。'
+            break
+          }
+          if (prevStats.testRuns > 0) break
         }
+      }
+      // Zero-LLM User Style Fingerprint (only when >= 3 user messages establish a clear terse vs detailed pattern).
+      const userLens = redacted
+        .filter((m) => m.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '')
+        .map((m) => Array.from(m.text.trim()).length)
+        .sort((a, b) => a - b)
+      if (userLens.length >= 3) {
+        const medLen = userLens[Math.floor(userLens.length / 2)]
+        if (medLen <= 8) {
+          styleCue = conversationLanguage === 'en'
+            ? 'User style: ultra-terse imperatives (2–5 words).'
+            : '用户习惯极简短指令（约4–10字，直接说动作）。'
+        } else if (medLen >= 24) {
+          styleCue = conversationLanguage === 'en'
+            ? 'User style: detailed conditional instructions.'
+            : '用户习惯带条件的完整指令。'
+        }
+      }
+      // Deterministic Tail Open-Loop Cue from the last 400 chars of redacted final assistant reply.
+      const finalRedactedTail = (redacted.at(-1)?.text ?? '').slice(-400)
+      if (/(?:^\s*-\s*\[\s\]|(?:下一步|后续步骤|待处理|Next\s+steps?)\s*[:：]|\b(?:TS\d{4}:|FAIL\s+\S))/mu.test(finalRedactedTail)) {
+        openLoopCue = conversationLanguage === 'en'
+          ? 'Tail lists an open todo/next step; ground suggestion in it.'
+          : '末尾有未完成待办或具体下一步，优先承接具体项。'
       }
     }
     const stateCue = preConstraints.assistantAskingHighImpact
@@ -1956,7 +2083,7 @@ export function createSessionContextReader(options) {
             ? 'User choice pending; do not pick an option—ask a clarifying question or return null.'
             : '待用户二选一，勿代选，可提澄清问题或留空。')
         : ''
-    const turnFacts = [baseTurnFacts, phaseCue, constraintNote, stateCue].filter(Boolean).join(' ')
+    const turnFacts = [baseTurnFacts, phaseCue, styleCue, openLoopCue, constraintNote, stateCue].filter(Boolean).join(' ')
     const promptOptions = readOptions?.promptOptions
       ? { ...readOptions.promptOptions, conversationLanguage }
       : { conversationLanguage }
@@ -2014,7 +2141,11 @@ export function createSessionContextReader(options) {
       overBudget: trimmed.overBudget === true,
       redactions,
       turnFacts,
-      turnStats: stats ?? { toolCalls: 0, fileWrites: 0, testRuns: 0 },
+      turnStats: {
+        ...(stats ?? { toolCalls: 0, fileWrites: 0, testRuns: 0 }),
+        ...(inheritedDirty ? { inheritedDirty: true } : {}),
+        ...(inheritedError ? { inheritedError: true } : {}),
+      },
       isLiveSession: live !== undefined && live !== null,
       source: 'sessionQuery.readSurface',
     }

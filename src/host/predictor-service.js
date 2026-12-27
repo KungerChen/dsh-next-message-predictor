@@ -252,6 +252,10 @@ export function createPredictorService(options) {
   const PREWARM_TTL_MS = 10_000
   const prewarmCache = new Map()
   const prewarmInflight = new Map()
+  /** RAM-only per-session soft dismissal memory (normalized phrase keys, max 5 per session, cleared on dispose). */
+  const recentDismissedKeysBySession = boundedMap(64)
+  /** suggestionId -> { sessionId, text } lightweight RAM map for recording dismissed phrase key (cleared on dispose). */
+  const offerTextById = boundedMap(200)
   let configWriteQueue = Promise.resolve()
   let idleSweepTimer
   let disposed = false
@@ -315,6 +319,9 @@ export function createPredictorService(options) {
     for (const [turnKey, kept] of offeredUpdates) offeredTexts.set(turnKey, kept)
     for (const [id] of offerMetaById.entries()) {
       if (!offerStillValid(id)) offerMetaById.delete(id)
+    }
+    for (const [id] of offerTextById.entries()) {
+      if (!offerStillValid(id)) offerTextById.delete(id)
     }
     for (const [sid, entry] of prewarmCache) {
       if (entry.expiresAt <= ts) prewarmCache.delete(sid)
@@ -641,10 +648,10 @@ export function createPredictorService(options) {
     }
     const turnStats = ctx.turnStats
     const needsTest = turnStats
-      ? (typeof turnStats.dirtyAfterLastTest === 'boolean' ? turnStats.dirtyAfterLastTest : turnStats.fileWrites > 0 && turnStats.testRuns === 0)
+      ? (turnStats.inheritedDirty === true || (typeof turnStats.dirtyAfterLastTest === 'boolean' ? turnStats.dirtyAfterLastTest : turnStats.fileWrites > 0 && turnStats.testRuns === 0))
       : false
     const hasError = turnStats
-      ? (typeof turnStats.lastErrorUnresolved === 'boolean' ? turnStats.lastErrorUnresolved : ((turnStats.structured?.exitNonZero ?? 0) > 0 || (turnStats.structured?.toolErrors ?? 0) > 0))
+      ? (turnStats.inheritedError === true || (typeof turnStats.lastErrorUnresolved === 'boolean' ? turnStats.lastErrorUnresolved : ((turnStats.structured?.exitNonZero ?? 0) > 0 || (turnStats.structured?.toolErrors ?? 0) > 0)))
       : false
     if (config.habitSuggestions === true) {
       let habits = []
@@ -665,6 +672,7 @@ export function createPredictorService(options) {
             maxGraphemes: config.maxSuggestionGraphemes,
             minCount: config.habitMinCount,
             maxPhrases: LOCAL_PHRASES_MAX,
+            splitLines: true,
             conversationLanguage: ctx.conversationLanguage,
           })
         } catch {
@@ -1325,9 +1333,9 @@ export function createPredictorService(options) {
       const fresh = earlierKeys !== null
         ? passed.filter((candidate) => !earlierKeys.has(normalizePhraseKey(candidate)))
         : passed
-      // Intent-preserving semantic diversity dedup across multi-candidate outputs:
-      // NEVER prune candidates with opposite negation polarity, question vs imperative difference,
-      // distinct numbers/option labels/command tail tokens, or distinct leading action verbs on shared filenames!
+      // Target-aware & filler-normalized intent-preserving dedup across multi-candidate outputs:
+      // Preserves distinct target files/commands, opposite polarity, question vs imperative, distinct numbers/option labels,
+      // while collapsing trivial Chinese filler rewrites ("跑下测试" vs "跑一下测试").
       const distinct = []
       const dedupMeta = []
       const NEG_POLARITY_RE = /(?:不要|先别|别|暂不|禁止|不得|不准|\b(?:don['’]?t|do\s+not|never|not|skip|avoid)\b)/iu
@@ -1335,11 +1343,20 @@ export function createPredictorService(options) {
         const trimmed = text.trim()
         const negated = NEG_POLARITY_RE.test(trimmed)
         const isQuestion = /[？?]$/u.test(trimmed)
-        const discTokens = new Set((trimmed.toLowerCase().match(/(?:\d+|\b[a-d]\b|\b(?:test|lint|check|build|diff|status|log|commit|push|fix|run|add|remove)\b)/giu) ?? []))
+        const targets = new Set()
+        for (const m of trimmed.matchAll(/`([^`\n]+)`/gu)) targets.add(m[1].trim().toLowerCase())
+        for (const m of trimmed.matchAll(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/gu)) targets.add(m[0].toLowerCase())
+        for (const m of trimmed.matchAll(/\b[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml)\b/giu)) targets.add(m[0].toLowerCase())
+        const discTokens = new Set([
+          ...(trimmed.toLowerCase().match(/(?:\d+|\b(?:test|lint|check|build|diff|status|log|commit|push|fix|run|add|remove)\b)/giu) ?? []),
+          ...(trimmed.match(/(?:(?:option|approach|plan|方案|选项)\s*[A-Da-d]\b|(?<![A-Za-z])[A-D](?![A-Za-z]))/gu) ?? []).map((s) => s.toLowerCase().replace(/\s+/gu, '')),
+        ])
         const stripped = trimmed
           .replace(/`[^`\n]+`/gu, ' ')
           .replace(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/gu, ' ')
           .replace(/\b[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml)\b/giu, ' ')
+          .replace(/^(?:请|帮我|麻烦|先|再)+/u, '')
+          .replace(/(?:一下|下|个|吧)(?=[\u4e00-\u9fff\s]|$)/gu, '')
           .trim()
         const leadVerb = (/^(?:[\u4e00-\u9fff]{1,2}|[A-Za-z]{2,12})/u.exec(stripped)?.[0] ?? '').toLowerCase()
         const chars = Array.from(normalizePhraseKey(stripped || trimmed))
@@ -1349,7 +1366,7 @@ export function createPredictorService(options) {
         } else {
           for (let i = 0; i < chars.length - 1; i += 1) bigrams.add(chars[i] + chars[i + 1])
         }
-        return { negated, isQuestion, discTokens, leadVerb, bigrams }
+        return { negated, isQuestion, targets, discTokens, leadVerb, bigrams }
       }
       const sameTokenSet = (a, b) => {
         if (a.size !== b.size) return false
@@ -1361,6 +1378,7 @@ export function createPredictorService(options) {
         let nearDup = false
         for (const prev of dedupMeta) {
           if (cur.negated !== prev.negated || cur.isQuestion !== prev.isQuestion) continue
+          if (!sameTokenSet(cur.targets, prev.targets)) continue
           if (!sameTokenSet(cur.discTokens, prev.discTokens)) continue
           if (cur.leadVerb !== '' && prev.leadVerb !== '' && cur.leadVerb !== prev.leadVerb) continue
           if (cur.bigrams.size === 0 || prev.bigrams.size === 0) continue
@@ -1380,34 +1398,55 @@ export function createPredictorService(options) {
         diagnostics.record('model-abstained', { elapsedMs, reason: 'repeated' })
         return { kind: 'abstain', reason: 'repeated-suggestion', filterContext, fullMessages: context.fullMessages }
       }
-      // Grounded specificity reranker (0 extra LLM calls): prefer candidates anchored in real files/commands
-      // from finalAssistantText & aligned with chronological turn phase over bare generic "继续"/"continue".
+      // Tail-weighted, word-boundary grounded reranker + RAM-only in-session soft dismissal penalty (0 extra LLM calls).
       let ranked = distinct
       if (distinct.length > 1) {
-        const assistantEntities = new Set()
-        for (const m of finalAssistantText.matchAll(/`([^`\n]{2,48})`/gu)) assistantEntities.add(m[1].trim().toLowerCase())
-        for (const m of finalAssistantText.matchAll(/\b([A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml))\b/giu)) {
-          assistantEntities.add(m[1].toLowerCase())
+        const ENTITY_STOP = new Set(['for', 'all', 'set', 'get', 'new', 'let', 'var', 'const', 'true', 'false', 'null', 'void', 'yes', 'no', 'and', 'the', 'not', 'use', 'add', 'run'])
+        const extractEntities = (src) => {
+          const out = new Set()
+          for (const m of src.matchAll(/`([^`\n]{3,48})`/gu)) {
+            const tok = m[1].trim().toLowerCase()
+            if (!/^\d{1,4}$/u.test(tok) && !ENTITY_STOP.has(tok)) out.add(tok)
+          }
+          for (const m of src.matchAll(/\b([A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml))\b/giu)) {
+            out.add(m[1].toLowerCase())
+          }
+          return out
+        }
+        const tail400 = finalAssistantText.slice(-400)
+        const tailEntities = extractEntities(tail400)
+        const bodyEntities = extractEntities(finalAssistantText)
+        const matchesEntity = (candLower, ent) => {
+          if (/^[a-z0-9_.-]+$/u.test(ent)) {
+            const escaped = ent.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+            return new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`, 'u').test(candLower)
+          }
+          return candLower.includes(ent)
         }
         const turnStats = context.turnStats
-        const needsTest = turnStats?.dirtyAfterLastTest === true || (turnStats?.fileWrites > 0 && turnStats?.testRuns === 0)
-        const hasError = turnStats?.lastErrorUnresolved === true
+        const needsTest = turnStats?.inheritedDirty === true || turnStats?.dirtyAfterLastTest === true || (turnStats?.fileWrites > 0 && turnStats?.testRuns === 0)
+        const hasError = turnStats?.inheritedError === true || turnStats?.lastErrorUnresolved === true
         const BARE_GENERIC_RE = /^(?:继续|继续吧|继续做|往下做|下一步|continue|go on|keep going|next)[。．.!！]*$/iu
-        const groundedFlags = distinct.map((cand) => {
+        const dismissedKeys = new Set(recentDismissedKeysBySession.get(request.anchor.sessionId) ?? [])
+        const groundWeights = distinct.map((cand) => {
           const lc = cand.toLowerCase()
-          for (const ent of assistantEntities) {
-            if (ent.length >= 3 && lc.includes(ent)) return true
+          for (const ent of tailEntities) {
+            if (matchesEntity(lc, ent)) return 1.2
           }
-          return false
+          for (const ent of bodyEntities) {
+            if (matchesEntity(lc, ent)) return 0.7
+          }
+          return 0
         })
-        const anyGrounded = groundedFlags.some(Boolean)
+        const anyGrounded = groundWeights.some((w) => w > 0)
         ranked = distinct
           .map((text, idx) => {
             let score = Math.max(0, 3 - idx * 1.5)
-            if (groundedFlags[idx]) score += 2.0
+            score += groundWeights[idx]
             if (needsTest && /(?:测试|回归|验证|检查|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 1.5
             if (hasError && /(?:报错|日志|原因|排查|修复|修一下|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 1.5
             if ((needsTest || hasError || anyGrounded) && BARE_GENERIC_RE.test(text.trim())) score -= 2.0
+            if (dismissedKeys.size > 0 && dismissedKeys.has(normalizePhraseKey(text))) score -= 2.0
             return { text, idx, score }
           })
           .sort((a, b) => b.score - a.score || a.idx - b.idx)
@@ -1834,6 +1873,7 @@ export function createPredictorService(options) {
             }
             if (typeof result.suggestionId === 'string' && result.suggestionId !== '' && result.fallback !== true) {
               suggestionDispatches.set(result.suggestionId, dispatchKey)
+              offerTextById.set(result.suggestionId, { sessionId, text: result.text })
             }
             // Only model candidates are remembered for "another one", WITH original suggestionId & expiresAt (N04/N18/R44).
             const existingEntries = (offeredTexts.get(turnKey) ?? []).filter((e) => e && e.expiresAt > now())
@@ -1976,6 +2016,16 @@ export function createPredictorService(options) {
     const finished = sessionState.finishOffer(suggestionId, body.sessionId, 'dismissed')
     if (finished === null) return operationResult(OPERATION_DISMISS, { dismissed: false })
     dismissedIds.add(suggestionId)
+    const dismissedMeta = offerTextById.get(suggestionId)
+    if (dismissedMeta !== undefined) {
+      offerTextById.delete(suggestionId)
+      const normKey = normalizePhraseKey(dismissedMeta.text)
+      if (normKey !== '' && dismissedMeta.sessionId) {
+        const prev = recentDismissedKeysBySession.get(dismissedMeta.sessionId) ?? []
+        const next = [...prev.filter((k) => k !== normKey), normKey].slice(-5)
+        recentDismissedKeysBySession.set(dismissedMeta.sessionId, next)
+      }
+    }
     if (results !== null) void Promise.resolve(results.recordOutcome(suggestionId, 'dismissed')).catch(() => {})
     diagnostics.count('dismisses')
     return operationResult(OPERATION_DISMISS, { dismissed: true, sessionState: finished.state, turn: finished.turn })
@@ -2405,6 +2455,8 @@ export function createPredictorService(options) {
     offeredTexts.clear()
     requestMemory.clear()
     offerMetaById.clear()
+    offerTextById.clear()
+    recentDismissedKeysBySession.clear()
     suggestionDispatches.clear()
     diagnostics.record('service-dispose')
   }

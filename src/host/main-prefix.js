@@ -159,13 +159,28 @@ export function buildMainPrefixRequest(input) {
   const tailText = buildTailPredictionPrompt({ maxChars: maxPromptChars, candidates, trigger, earlier, conversationLanguage, activeConstraints, stateCue })
   const tailMessage = { role: 'user', content: [{ type: 'text', text: tailText }] }
   const messages = [...derived, tailMessage]
-  const system = typeof header?.system === 'string' ? header.system : undefined
+  let system
+  let systemTokens = 0
+  if (header?.system === undefined || header?.system === null) {
+    system = undefined
+  } else if (typeof header.system === 'string') {
+    system = header.system
+    systemTokens = estimateTokens(system)
+  } else if (
+    Array.isArray(header.system) &&
+    header.system.every((block) => block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+  ) {
+    system = header.system
+    systemTokens = estimateMessageContentTokens(system)
+  } else {
+    return { ok: false, reason: 'prefix-ineligible:unsupported-system-format' }
+  }
   const tools = Array.isArray(toolHistory?.tools)
     ? toolHistory.tools
     : Array.isArray(header?.tools) ? header.tools : undefined
 
   // Cold-cache input estimate: system + tools + derived message text + tail prompt (no JSON wrapper bloat).
-  let estimatedInputTokens = 24 + estimateTokens(system ?? '') + estimateTokens(tailText)
+  let estimatedInputTokens = 24 + systemTokens + estimateTokens(tailText)
   if (Array.isArray(tools) && tools.length > 0) {
     try { estimatedInputTokens += estimateTokens(JSON.stringify(tools)) } catch { estimatedInputTokens += 200 }
   }

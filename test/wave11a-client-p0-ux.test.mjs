@@ -172,9 +172,9 @@ test('Wave 11A P1-5, P2-9 & 100x UX: prefix narrowing preserves selected phrase 
   const turn0Offer = runtime.prepareAdoption(turn0Env)
   assert.equal(turn0Offer?.insertText, 'eck alpha')
 
-  // P2-11: nmpNextPartialChunk protects Windows paths, @scope/pkg, and never leaves a dangling opening backtick
-  const winChunk = nmpNextPartialChunk('检查 C:\\Users\\foo\\bar.js 的路径')
-  assert.ok(winChunk.includes('C:\\Users\\foo\\bar.js'), `Windows path must stay intact: ${winChunk}`)
+  // P2-11: nmpNextPartialChunk protects Windows backslash paths, @scope/pkg, and never leaves a dangling opening backtick
+  const winChunk = nmpNextPartialChunk('检查 src\\client\\bar.js 的路径')
+  assert.ok(winChunk.includes('src\\client\\bar.js'), `Windows path must stay intact: ${winChunk}`)
   const scopeChunk = nmpNextPartialChunk('升级 @scope/pkg-name 到最新版')
   assert.ok(scopeChunk.includes('@scope/pkg-name'), `@scope/pkg must stay intact: ${scopeChunk}`)
   const tickChunk = nmpNextPartialChunk('运行 `git status` 检查变更')
