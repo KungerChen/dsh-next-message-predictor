@@ -561,6 +561,14 @@ export function createClientRuntime(options) {
    * Never includes message text.
    */
   function noteLegacy(nodes, turnEnds) {
+    if (nodes !== null && typeof nodes === 'object' && !Array.isArray(nodes) && typeof nodes.mode === 'string') {
+      legacySnapshot = {
+        mode: nodes.mode,
+        nodeCount: Number(nodes.nodeCount) || 0,
+        candidate: nodes.candidate ?? null,
+      }
+      return
+    }
     const list = Array.isArray(nodes) ? nodes : []
     const digest = {
       nodeCount: list.length,
@@ -847,7 +855,30 @@ export function createClientRuntime(options) {
         localBuild: clientBuildId ? nmpLocalBuildStatus(value.localBuild, clientBuildId) : null,
       }
       const prev = configStore.getSnapshot()
-      if (!prev.ready || JSON.stringify(prev) !== JSON.stringify(nextState)) {
+      const fastSame =
+        prev.ready === true &&
+        prev.revision === nextState.revision &&
+        prev.hostError === nextState.hostError &&
+        prev.mode === nextState.mode &&
+        prev.promptVersion === nextState.promptVersion &&
+        prev.provider === nextState.provider &&
+        prev.hostVersion === nextState.hostVersion &&
+        prev.configErrors.length === nextState.configErrors.length &&
+        prev.localBuild?.state === nextState.localBuild?.state &&
+        prev.localBuild?.installedId === nextState.localBuild?.installedId &&
+        prev.localBuild?.runningId === nextState.localBuild?.runningId &&
+        prev.budget?.requests === nextState.budget?.requests &&
+        prev.budget?.inputTokens === nextState.budget?.inputTokens &&
+        prev.budget?.outputTokens === nextState.budget?.outputTokens &&
+        prev.budget?.reservedTokens === nextState.budget?.reservedTokens &&
+        prev.budget?.ledgerState === nextState.budget?.ledgerState &&
+        prev.diagnostics?.counters?.requestsReceived === nextState.diagnostics?.counters?.requestsReceived &&
+        prev.diagnostics?.counters?.offers === nextState.diagnostics?.counters?.offers &&
+        prev.diagnostics?.counters?.providerCalls === nextState.diagnostics?.counters?.providerCalls &&
+        prev.route?.provider === nextState.route?.provider &&
+        prev.route?.model === nextState.route?.model &&
+        prev.mainPrefixStatus?.enabled === nextState.mainPrefixStatus?.enabled
+      if (!fastSame && (!prev.ready || JSON.stringify(prev) !== JSON.stringify(nextState))) {
         configStore.set(nextState)
       }
       return { ok: true, value }
@@ -1077,7 +1108,7 @@ export function createClientRuntime(options) {
       (value.terminal === 'accepted' && active.status === 'offered') ||
       (value.terminal === 'dismissed' && active.status === 'offered' && !sameSessionVersion(active.sessionVersion, value))) {
       const currentTurnKey = latestEnv !== null ? turnKeyOf(latestEnv) : ''
-      if (!terminalChanged || active.status !== value.terminal || active.turnKey !== currentTurnKey) {
+      if (pauseChanged || value.paused || !terminalChanged || active.status !== value.terminal || active.turnKey !== currentTurnKey) {
         invalidateSessionWork(query.sessionId, pauseChanged || value.paused, value)
       }
     }
@@ -1936,6 +1967,14 @@ export function createClientRuntime(options) {
   function canOfferAnother() {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered') return false
+    if (state.matchedPrefix !== '') {
+      let matching = 0
+      for (const text of state.candidates) {
+        if (nmpPrefixMatches(text, state.matchedPrefix)) matching += 1
+        if (matching > 1) return true
+      }
+      return false
+    }
     if (state.candidates.length > 1) return true
     if (acceptedTurns.has(state.turnKey)) return false
     return (servedManual.get(state.turnKey) ?? 0) < manualLimit()
@@ -1945,6 +1984,14 @@ export function createClientRuntime(options) {
   function nextAnotherMode() {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered') return 'none'
+    if (state.matchedPrefix !== '') {
+      let matching = 0
+      for (const text of state.candidates) {
+        if (nmpPrefixMatches(text, state.matchedPrefix)) matching += 1
+        if (matching > 1) return 'local'
+      }
+      return 'none'
+    }
     const total = state.candidates.length
     const used = servedManual.get(state.turnKey) ?? 0
     const limit = manualLimit()
@@ -2076,6 +2123,7 @@ export function createClientRuntime(options) {
   function stepPreviousCandidate() {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered' || state.candidates.length <= 1) return false
+    if (latestEnv === null || !eligibility(latestEnv, state.matchedPrefix !== '' ? { allowMatchedPrefix: true } : undefined).ok) return false
     const total = state.candidates.length
     if (state.matchedPrefix !== '') {
       const matching = []
@@ -2084,7 +2132,7 @@ export function createClientRuntime(options) {
       }
       if (matching.length <= 1) return false
       const pos = matching.indexOf(state.candidateIndex)
-      const prev = matching[(pos - 1 + matching.length) % matching.length]
+      const prev = pos >= 0 ? matching[(pos - 1 + matching.length) % matching.length] : matching[matching.length - 1]
       setAssist({ ...state, text: state.candidates[prev], candidateIndex: prev })
       return true
     }

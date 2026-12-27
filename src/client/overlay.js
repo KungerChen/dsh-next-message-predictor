@@ -19,15 +19,15 @@ import {
   findPlaceholder,
   hasOpenMenuOrDialog,
   isComposingEvent,
-  lastCompletedTurn,
-  lastCompletedTurnFromTimeline,
   measureEditor,
   pageFocused,
   pageVisible,
+  parseChatTurnKey,
   popupChangedDuringSend,
   readCanEdit,
   readComposing,
   readEditorWritable,
+  selectChatTurnKey,
 } from './dom.js'
 import { DEFAULT_PREDICT_SHORTCUT, eventMatchesShortcut, formatPartialShortcut, formatShortcut, nmpPrefixMatches, parseShortcut } from '../shared/config.js'
 import { nmpLookupCode } from './labels.js'
@@ -65,34 +65,35 @@ const NMP_WORD_SEGMENTER =
     ? new Intl.Segmenter('zh', { granularity: 'word' })
     : null
 
-/** Extract the next meaningful word or clause chunk for Ctrl/Alt+ArrowRight partial adoption without splitting identifiers or URLs. */
+/** Extract the next meaningful word or clause chunk for Ctrl/Alt+ArrowRight partial adoption without splitting identifiers, line:col, or URLs. */
 export function nmpNextPartialChunk(text) {
   if (typeof text !== 'string' || text === '') return ''
   // Short clause boundary first (Chinese/English punctuation <= 10 graphemes; bare ASCII `:` only when followed by whitespace/EOL so https:// & line:42 stay intact).
-  const punctMatch = /^(?:[^，,。；;：:！？!?\n]|:(?!\s|$)){1,16}(?:[，,。；;：！？!?]|:(?=\s|$))?\s*/u.exec(text)
+  const punctMatch = /^(?:[^，,。；;：:！？!?\n]|:(?!\s|$)){1,16}(?:[，,。；;：！？!?]|:(?=\s|$))?[ \t]*/u.exec(text)
   if (/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/u.test(text)) {
     if (punctMatch && Array.from(punctMatch[0]).length <= 10 && Array.from(punctMatch[0]).length < Array.from(text).length) {
       return punctMatch[0]
     }
     const chars = Array.from(text)
     if (chars.length <= 5) return text
-    // Use Intl.Segmenter word boundaries so mixed "检查 config.js" never splits "config.js" mid-identifier!
+    // Use Intl.Segmenter word boundaries so mixed "检查 config.js" / "访问 https://example.com" / "line:42 的报错" stay intact!
     if (NMP_WORD_SEGMENTER !== null) {
       let acc = ''
       let wordCount = 0
       const segs = [...NMP_WORD_SEGMENTER.segment(text)]
       for (let i = 0; i < segs.length; i += 1) {
         const seg = segs[i].segment
-        // Glue dot/slash/dash identifier continuations (e.g. config.js, src/auth.js)
         const nextSeg = segs[i + 1]?.segment ?? ''
-        const prevEndsConnector = /[./_-]$/u.test(acc)
-        const isConnector = /^[./_-]+$/u.test(seg)
+        const nextNextSeg = segs[i + 2]?.segment ?? ''
+        const prevEndsConnector = /[./_:-]$/u.test(acc)
+        const isColonGlue = seg === ':' && nextSeg !== '' && !/^\s+$/u.test(nextSeg)
+        const nextIsColonGlue = nextSeg === ':' && nextNextSeg !== '' && !/^\s+$/u.test(nextNextSeg)
+        const isConnector = /^[./_-]+$/u.test(seg) || isColonGlue
         acc += seg
         if (!isConnector && !prevEndsConnector && seg.trim() !== '') wordCount += 1
-        if (isConnector || /^[./_-]+$/u.test(nextSeg)) continue
+        if (isConnector || /^[./_-]+$/u.test(nextSeg) || nextIsColonGlue) continue
         if ((wordCount >= 2 && Array.from(acc).length >= 3) || Array.from(acc).length >= 6) {
-          // Include a single trailing space if present
-          if (i + 1 < segs.length && /^\s+$/u.test(segs[i + 1].segment)) acc += segs[i + 1].segment
+          if (i + 1 < segs.length && /^[ \t]+$/u.test(segs[i + 1].segment)) acc += segs[i + 1].segment
           break
         }
       }
@@ -100,8 +101,8 @@ export function nmpNextPartialChunk(text) {
     }
     return chars.slice(0, Math.min(6, Math.ceil(chars.length / 2))).join('')
   }
-  // Latin / code: include any leading space (e.g. " the unit tests") + next word + trailing space.
-  const wordMatch = /^\s*\S+\s*/u.exec(text)
+  // Latin / code: include any leading space (e.g. " the unit tests") + next word + trailing horizontal space.
+  const wordMatch = /^[ \t]*\S+[ \t]*/u.exec(text)
   return wordMatch ? wordMatch[0] : text
 }
 
@@ -162,10 +163,24 @@ export function nmpMeasureCaretPosition(anchor, input, expectedDraft, lineHeight
         }
       }
     }
+    if (!textNode) {
+      const fallback = nmpLastTextNode(input)
+      if (fallback) {
+        textNode = fallback
+        endOffset = fallback.nodeValue.length
+      }
+    }
     if (textNode && endOffset > 0) {
       try {
+        // Surrogate-pair safe step-back so astral emoji / CJK Ext-B never splits mid-codepoint.
+        let step = 1
+        if (endOffset >= 2) {
+          const lo = textNode.nodeValue.charCodeAt(endOffset - 1)
+          const hi = textNode.nodeValue.charCodeAt(endOffset - 2)
+          if (lo >= 0xDC00 && lo <= 0xDFFF && hi >= 0xD800 && hi <= 0xDBFF) step = 2
+        }
         const probe = document.createRange()
-        probe.setStart(textNode, endOffset - 1)
+        probe.setStart(textNode, Math.max(0, endOffset - step))
         probe.setEnd(textNode, endOffset)
         const r = probe.getBoundingClientRect()
         if (r && r.height > 0) rect = { left: r.right, right: r.right, top: r.top, bottom: r.bottom, height: r.height, width: 1 }
@@ -183,14 +198,17 @@ export function nmpMeasureCaretPosition(anchor, input, expectedDraft, lineHeight
   const padRight = Number.parseFloat(cs.paddingRight) || 0
   const padBottom = Number.parseFloat(cs.paddingBottom) || 0
   const borderLeft = Number.parseFloat(cs.borderLeftWidth) || 0
+  const borderRight = Number.parseFloat(cs.borderRightWidth) || 0
   const contentLeft = inputRect.left + borderLeft + padLeft
+  const contentWidth = Math.max(48, inputRect.width - borderLeft - borderRight - padLeft - padRight)
   if (rect.top < inputRect.top - 4 || rect.bottom > inputRect.bottom + 4) return null
-  if (rect.left < contentLeft - 2 || rect.left > inputRect.right - padRight + 2) return null
+  if (rect.left < contentLeft - 2 || rect.left > inputRect.right - borderRight - padRight + 2) return null
   const lh = Number.isFinite(lineHeightPx) && lineHeightPx > 0 ? lineHeightPx : rect.height
   const lineTop = rect.top - Math.max(0, (lh - rect.height) / 2)
   const maxHeightPx = Math.min(lh * 2 + 4, Math.max(0, inputRect.bottom - padBottom - lineTop))
   if (maxHeightPx < lh * 0.8) return null
   const indentPx = Math.max(0, rect.left - contentLeft)
+  if (indentPx > contentWidth - 24 && maxHeightPx < lh * 1.8) return null
   const topPx = lineTop - anchorRect.top
   return { topPx, indentPx, maxHeightPx }
 }
@@ -384,15 +402,12 @@ export function createOverlayComponent(react, runtime, t) {
     const awaitingFirstTurn =
       typeof useSession === 'function' ? useSession((state) => state.awaitingFirstTurn === true) : false
     const subagent = typeof useSession === 'function' ? useSession((state) => state.subagent ?? null) : null
-    const nodes = typeof useChat === 'function' ? useChat((state) => state?.legacy?.nodes ?? EMPTY_NODES) : EMPTY_NODES
-    const turnEnds = typeof useChat === 'function' ? useChat((state) => state?.legacy?.turnEnds) : undefined
-    const timeline = typeof useChat === 'function' ? useChat((state) => state?.timeline) : undefined
-    const chatOrder = typeof useChat === 'function' ? useChat((state) => state?.order) : undefined
-    const chatNodeStore = typeof useChat === 'function' ? useChat((state) => state?.nodes) : undefined
-    const candidate = useMemo(
-      () => (Array.isArray(nodes) && nodes.length > 0 ? lastCompletedTurn(nodes, turnEnds) : lastCompletedTurnFromTimeline(timeline, chatOrder, chatNodeStore)),
-      [nodes, turnEnds, timeline, chatOrder, chatNodeStore],
-    )
+    // Single primitive-string useChat selector: observes in-place DSH 0.4+ `turn-tail` mutations
+    // while avoiding React re-renders during streaming token frames.
+    const chatTurnKey = typeof useChat === 'function' ? useChat(selectChatTurnKey) : 'T:0:0:0:0'
+    const chatParsed = useMemo(() => parseChatTurnKey(chatTurnKey), [chatTurnKey])
+    const candidate = chatParsed.candidate
+    const nodeCount = chatParsed.nodeCount
     const pendingInteraction =
       typeof useSessionStatus === 'function' && typeof sessionId === 'string'
         ? useSessionStatus((map) => (map === undefined || map === null ? undefined : map.get(sessionId)?.pendingInteraction))
@@ -420,7 +435,7 @@ export function createOverlayComponent(react, runtime, t) {
       const syncComposing = () => runtime.noteComposing(readComposing(findInput(card)))
       const onMutation = (records) => {
         // Ignore our own overlay anchor DOM updates so rendering ghost/buttons never triggers a self-loop render 80ms later.
-        if (Array.isArray(records) && anchorRef.current !== null && records.every((r) => anchorRef.current.contains(r.target))) return
+        if (Array.isArray(records) && anchorRef.current !== null && records.every((r) => r?.target != null && anchorRef.current.contains(r.target))) return
         if (scheduled !== undefined) return
         scheduled = setTimeout(() => {
           scheduled = undefined
@@ -508,7 +523,7 @@ export function createOverlayComponent(react, runtime, t) {
 
     useLayoutEffect(() => () => sendingRef.current?.abort(), [sessionId, inputActions])
     useEffect(() => () => runtime.detachView(sessionId), [sessionId])
-    useEffect(() => runtime.noteLegacy(nodes, turnEnds), [nodes, turnEnds])
+    useEffect(() => runtime.noteLegacy(chatParsed), [chatParsed])
 
     // Compute the current view snapshot from React-owned state plus DOM facts;
     // run after every render so the controller always sees the latest truth.
@@ -522,9 +537,6 @@ export function createOverlayComponent(react, runtime, t) {
         awaitingFirstTurn,
         subagent,
       }
-      const nodeCount = Array.isArray(nodes) && nodes.length > 0
-        ? nodes.length
-        : Array.isArray(chatOrder) ? chatOrder.length : 0
       const nextEnv = {
         sessionId: typeof sessionId === 'string' ? sessionId : '',
         turnId: candidate === null ? '' : `t${candidate.turn}a${candidate.assistantSeq}`,
@@ -602,7 +614,7 @@ export function createOverlayComponent(react, runtime, t) {
       if (notice.kind === 'send-feedback') {
         if (notice.sessionId !== sessionId) runtime.clearNotice()
       } else if (notice.kind !== '' && (draft !== '' || notice.sessionId !== sessionId)) runtime.clearNotice()
-    }, [notice.kind, draft, sessionId])
+    }, [notice.kind, notice.sessionId, draft, sessionId])
 
     // Always-there "predict" button at the right edge of the empty input: the
     // mouse equivalent of Alt+\. Hidden while typing (it would sit on the text),
@@ -811,10 +823,11 @@ export function createOverlayComponent(react, runtime, t) {
       const input = findInput(card)
       const actions = inputActionsRef.current
       const config = runtime.configStore.getSnapshot()
-      // N20 (R23 / R46): Never upgrade a draft-only preview to direct send in the same operation;
-      // require BOTH rendered fullPreview at prompt time AND live full-preview check at gesture time.
-      const previewCompleteNow = !isContinuation && fullPreview && nmpIsFullPreviewVisible(textRef.current)
-      const send = !draftOnly && !isContinuation && config.config.sendOnTab === true && previewCompleteNow
+      // N20 (R23 / R46): Never upgrade a draft-only preview or continuation to direct send in the same operation;
+      // check painted.matchedPrefix too so rapid Ctrl+→ -> Tab never races post-paint render!
+      const paintedContinuation = isContinuation || (typeof painted.matchedPrefix === 'string' && painted.matchedPrefix !== '')
+      const previewCompleteNow = !paintedContinuation && fullPreview && nmpIsFullPreviewVisible(textRef.current)
+      const send = !draftOnly && !paintedContinuation && config.config.sendOnTab === true && previewCompleteNow
       const stopKey = () => {
         event?.preventDefault()
         event?.stopPropagation()
@@ -920,9 +933,18 @@ export function createOverlayComponent(react, runtime, t) {
         if (event.key === 'Control' || event.key === 'Alt') setPartialModHeld(false)
       }
       const onWindowBlur = () => setPartialModHeld(false)
+      const onVisibilityChange = () => {
+        if (typeof document !== 'undefined' && document.hidden) setPartialModHeld(false)
+      }
+      const onFocusOutMod = () => setPartialModHeld(false)
       const onKeyDown = (event) => {
-        if ((event.key === 'Control' || event.key === 'Alt') && visibleRef.current && !event.shiftKey && !event.metaKey) {
-          setPartialModHeld(true)
+        if ((event.key === 'Control' || event.key === 'Alt') && !event.repeat && visibleRef.current && !event.shiftKey && !event.metaKey) {
+          const isAltGr = (event.ctrlKey && event.altKey) || (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph'))
+          const modInput = findInput(findCard(anchorRef.current))
+          if (!isAltGr && editorHasFocus(modInput)) setPartialModHeld(true)
+          else setPartialModHeld(false)
+        } else if (event.key !== 'ArrowRight' && event.key !== 'Control' && event.key !== 'Alt') {
+          setPartialModHeld(false)
         }
         if (event.defaultPrevented === true) return
         if (event.repeat === true) {
@@ -992,7 +1014,8 @@ export function createOverlayComponent(react, runtime, t) {
               if (isPartialModifier) {
                 sendingRef.current?.abort()
                 if (nmpAdoptPartialSuggestion({ runtime, painted: visibleRef.current, card: ownCard, actions: inputActionsRef.current })) {
-                  visibleRef.current = runtime.assistStore.getSnapshot()
+                  const nextAssist = runtime.assistStore.getSnapshot()
+                  visibleRef.current = nextAssist.status === 'offered' ? nextAssist : null
                   event.preventDefault()
                   event.stopPropagation()
                 }
@@ -1018,13 +1041,21 @@ export function createOverlayComponent(react, runtime, t) {
       }
       document.addEventListener('keydown', onKeyDown, true)
       document.addEventListener('keyup', onKeyUp, true)
+      document.addEventListener('visibilitychange', onVisibilityChange)
+      document.addEventListener('focusout', onFocusOutMod, true)
       window.addEventListener('blur', onWindowBlur)
       return () => {
         document.removeEventListener('keydown', onKeyDown, true)
         document.removeEventListener('keyup', onKeyUp, true)
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+        document.removeEventListener('focusout', onFocusOutMod, true)
         window.removeEventListener('blur', onWindowBlur)
       }
     }, [])
+
+    useEffect(() => {
+      if (!showGhost || !env?.focused) setPartialModHeld(false)
+    }, [showGhost, env?.focused])
 
     const sendOnTab = configState.config.sendOnTab === true
     const willSend = !isContinuation && sendOnTab && fullPreview && configState.capabilities.sendClaim === true &&
@@ -1135,6 +1166,37 @@ export function createOverlayComponent(react, runtime, t) {
                   ? `Tab ${continuationMatchList.indexOf(assist.candidateIndex) + 1}/${continuationMatchList.length}`
                   : 'Tab',
               ),
+              continuationMatchList.length > 1
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      'data-nmp-continuation-next': '',
+                      tabIndex: -1,
+                      title: tk('ghost.anotherLocalHint'),
+                      'aria-label': tk('ghost.anotherLocalHint'),
+                      onMouseDown: (event) => event.preventDefault(),
+                      onClick: () => { runtime.predictNow() },
+                      style: {
+                        display: 'inline-block',
+                        marginLeft: '4px',
+                        padding: '0 4px',
+                        borderRadius: '4px',
+                        border: '1px solid var(--dsw-alias-border-l2)',
+                        background: 'var(--dsw-alias-bg-layer-1)',
+                        color: 'var(--dsw-alias-label-tertiary)',
+                        font: 'inherit',
+                        fontSize: '10px',
+                        lineHeight: '15px',
+                        verticalAlign: 'middle',
+                        textIndent: 0,
+                        pointerEvents: 'auto',
+                        cursor: 'pointer',
+                      },
+                    },
+                    '↻',
+                  )
+                : null,
             )
           : null)
       : visible && geometry !== null

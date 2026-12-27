@@ -120,7 +120,6 @@ test('Wave 9A P1-3 & P1-5 & 100x Quality: chronological tool state, stack-trace 
 
 test('Wave 9A P1-1 & 100x Quality: cancelled keep-alive never phantom-records offer and multi-candidate near-paraphrases are deduplicated', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'nmp-w9a-'))
-  t.after(async () => { await rm(dir, { recursive: true, force: true }) })
   const results = createResultsLog({ homeDir: dir })
   const sessionEvents = [
     { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '跑测试' }] } },
@@ -175,7 +174,11 @@ test('Wave 9A P1-1 & 100x Quality: cancelled keep-alive never phantom-records of
     modelProvider,
     results,
   })
-  t.after(async () => { service.dispose(); await results.flush() })
+  t.after(async () => {
+    service.dispose()
+    await results.flush()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
 
   const anchor = { sessionId: 's-w9a', branchEpoch: 'v1', turnId: 't1a2', completedEventSeq: 3, contextRevision: '1:2' }
   // 1. Start auto, detach (keep-alive runs to completion), NEVER return -> 0 phantom offers!

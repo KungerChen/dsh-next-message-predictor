@@ -146,14 +146,17 @@ export function measureEditor(anchor, card, input) {
   const style = window.getComputedStyle(input)
   const fontSizePx = Number.parseFloat(style.fontSize)
   const lineHeightPx = Number.parseFloat(style.lineHeight) || (Number.isFinite(fontSizePx) ? fontSizePx * 1.5 : 20)
-  // B09g: 用编辑器实际内边距定位幽灵文字，不再写死 +4/+14 与 -22。
+  // B09g: 用编辑器实际内边距与边框定位幽灵文字，与 nmpMeasureCaretPosition 保持同一坐标系。
   const paddingTop = Number.parseFloat(style.paddingTop) || 0
   const paddingLeft = Number.parseFloat(style.paddingLeft) || 0
   const paddingRight = Number.parseFloat(style.paddingRight) || 0
+  const borderTop = Number.parseFloat(style.borderTopWidth) || 0
+  const borderLeft = Number.parseFloat(style.borderLeftWidth) || 0
+  const borderRight = Number.parseFloat(style.borderRightWidth) || 0
   return {
-    top: Math.round(inputRect.top - hostRect.top + paddingTop),
-    left: Math.round(inputRect.left - hostRect.left + paddingLeft),
-    width: Math.max(48, Math.round(inputRect.width - paddingLeft - paddingRight)),
+    top: Math.round(inputRect.top - hostRect.top + borderTop + paddingTop),
+    left: Math.round(inputRect.left - hostRect.left + borderLeft + paddingLeft),
+    width: Math.max(48, Math.round(inputRect.width - borderLeft - borderRight - paddingLeft - paddingRight)),
     fontFamily: style.fontFamily,
     fontSize: style.fontSize,
     fontWeight: style.fontWeight,
@@ -248,21 +251,29 @@ export function lastCompletedTurnFromTimeline(timeline, order, nodeStore) {
   const endEvent = turnLoc.end
   if (endEvent === null || typeof endEvent !== 'object' || typeof endEvent.seq !== 'number') return null
   const endReason = endEvent.data?.reason?.kind
-  if (endReason !== undefined && endReason !== 'completed') return null
+  if (endReason !== 'completed') return null
   const completedEventSeq = endEvent.seq
-  // Reject if a newer user/steering node already appeared after this turn/end.
+  // Reject if a newer user/steering/turn-trigger node already appeared after this turn/end.
+  // Scan up to the last 32 order entries without breaking early on fractional synthetic anchorSeq offsets.
   if (Array.isArray(order) && nodeStore !== null && typeof nodeStore?.get === 'function') {
-    for (let i = order.length - 1; i >= 0; i -= 1) {
+    const start = Math.max(0, order.length - 32)
+    for (let i = order.length - 1; i >= start; i -= 1) {
       const node = nodeStore.get(order[i])
       if (node === null || typeof node !== 'object') continue
-      if (typeof node.anchorSeq === 'number' && node.anchorSeq <= completedEventSeq) break
-      if (node.kind === 'user' || node.kind === 'steering' || (node.kind === 'message' && node.data?.role === 'user')) {
+      if (typeof node.anchorSeq === 'number' && node.anchorSeq <= completedEventSeq) continue
+      if (
+        node.kind === 'turn-trigger' ||
+        node.kind === 'user' ||
+        node.kind === 'steering' ||
+        (node.kind === 'message' && node.data?.role === 'user')
+      ) {
         return null
       }
     }
   }
   const tail = typeof turnLoc.data?.get === 'function' ? turnLoc.data.get('turn-tail') : undefined
-  if (tail !== null && typeof tail === 'object' && tail.closing !== null && typeof tail.closing === 'object') {
+  if (tail !== null && typeof tail === 'object') {
+    if (tail.closing === null || typeof tail.closing !== 'object') return null
     const closing = tail.closing
     if (closing.status === 'interrupted') return null
     const text = assistantText(closing)
@@ -279,7 +290,8 @@ export function lastCompletedTurnFromTimeline(timeline, order, nodeStore) {
   for (let i = steps.length - 1; i >= 0; i -= 1) {
     const stepData = typeof steps[i]?.data?.get === 'function' ? steps[i].data.get('assistant-step') : undefined
     if (stepData === null || typeof stepData !== 'object') continue
-    if (stepData.status === 'interrupted' || stepData.finalNode === undefined || stepData.finalNode === null) continue
+    if (stepData.status === 'interrupted') return null
+    if (stepData.finalNode === undefined || stepData.finalNode === null) continue
     const text = assistantText(stepData)
     const assistantSeq = typeof stepData.finalNode.seq === 'number' ? stepData.finalNode.seq : 0
     if (text === '' || assistantSeq <= 0) continue
@@ -291,6 +303,45 @@ export function lastCompletedTurnFromTimeline(timeline, order, nodeStore) {
     }
   }
   return null
+}
+
+/**
+ * Single primitive-string `useChat` selector compatible with both DSH 0.2/0.3 (`legacy`)
+ * and DSH 0.4+ (`ChatSnapshot` with mutable `nodes` / in-place `turn-tail` updates).
+ * Returns an Object.is-stable string so streaming token frames trigger zero React re-renders
+ * while in-place `turn-tail` / `assistant-step` updates are always observed immediately.
+ */
+export function selectChatTurnKey(state) {
+  const legacyNodes = state?.legacy?.nodes
+  if (Array.isArray(legacyNodes) && legacyNodes.length > 0) {
+    const c = lastCompletedTurn(legacyNodes, state?.legacy?.turnEnds)
+    return c === null
+      ? `L:${legacyNodes.length}:0:0:0`
+      : `L:${legacyNodes.length}:${c.turn}:${c.assistantSeq}:${c.completedEventSeq}`
+  }
+  const orderLen = Array.isArray(state?.order) ? state.order.length : 0
+  const c = lastCompletedTurnFromTimeline(state?.timeline, state?.order, state?.nodes)
+  return c === null
+    ? `T:${orderLen}:0:0:0`
+    : `T:${orderLen}:${c.turn}:${c.assistantSeq}:${c.completedEventSeq}`
+}
+
+/** Parse the primitive key returned by `selectChatTurnKey`. */
+export function parseChatTurnKey(key) {
+  if (typeof key !== 'string') return { mode: 'T', nodeCount: 0, candidate: null }
+  const parts = key.split(':')
+  const mode = parts[0] === 'L' ? 'L' : 'T'
+  const nodeCount = Number(parts[1]) || 0
+  const turn = Number(parts[2]) || 0
+  const assistantSeq = Number(parts[3]) || 0
+  const completedEventSeq = Number(parts[4]) || 0
+  return {
+    mode,
+    nodeCount,
+    candidate: turn > 0 && assistantSeq > 0 && completedEventSeq > 0
+      ? { turn, assistantSeq, completedEventSeq }
+      : null,
+  }
 }
 
 /** Whether the client can edit the composer right now (DOM + session facts). */

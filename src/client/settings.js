@@ -404,7 +404,8 @@ export function createSettingsComponent(react, runtime, t) {
      */
     const save = async (patch, successKey, options) => {
       setBusy(true)
-      setMessage(null)
+      // Hide banner locally while saving without wiping any valid sessionStorage Undo patch in case the save fails.
+      setMessageState(null)
       const result = await runtime.saveConfig(patch)
       // A note about a shortcut that was just changed must name the new one.
       const label = typeof patch.predictShortcut === 'string' ? formatShortcut(patch.predictShortcut) : keyLabel
@@ -670,6 +671,7 @@ export function createSettingsComponent(react, runtime, t) {
           setDrafts({})
           setFieldErrors({})
           setPinnedDraft(null)
+          setPinnedText('')
           setPinnedError('')
         }
       })
@@ -764,8 +766,8 @@ export function createSettingsComponent(react, runtime, t) {
               if (fieldErrors[field]) setFieldErrors((previous) => ({ ...previous, [field]: '' }))
             },
             onBlur: (event) => {
-              // Do not hijack clicks on Restore Defaults, Preset cards, or Undo with an auto-save RPC!
-              if (event?.relatedTarget?.closest?.('[data-nmp-setting="restoreAdvanced"], [data-nmp-preset], [data-nmp-setting="undo"]')) return
+              // Do not hijack clicks on Restore Defaults, Preset cards, Undo, Help, Test Route, Pinned Discard, or Refresh with an auto-save RPC!
+              if (event?.relatedTarget?.closest?.('[data-nmp-setting="restoreAdvanced"], [data-nmp-preset], [data-nmp-setting="undo"], [data-nmp-help], [data-nmp-setting="testRoute"], [data-nmp-setting="pinnedDiscard"], [data-nmp-setting="refreshResults"]')) return
               saveNumber(field)
             },
             onKeyDown: onEnter(() => saveNumber(field)),
@@ -1323,7 +1325,7 @@ export function createSettingsComponent(react, runtime, t) {
               ),
             ),
           ),
-      (pinnedDirty || pinnedText.trim() !== '')
+      (pinnedDirty || (pinnedText.trim() !== '' && pinnedList.length < PINNED_PHRASES_MAX))
         ? h(
             'div',
             { style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap' } },
