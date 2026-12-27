@@ -138,6 +138,8 @@ function boundedMap(limit = MAX_TRACKED) {
     get: (key) => map.get(key),
     has: (key) => map.has(key),
     delete: (key) => map.delete(key),
+    clear: () => map.clear(),
+    entries: () => map.entries(),
     deletePrefix(prefix) {
       for (const key of map.keys()) {
         if (typeof key === 'string' && key.startsWith(prefix)) map.delete(key)
@@ -243,7 +245,43 @@ export function createPredictorService(options) {
    * 把它们告诉模型，避免换来换去还是同一句。
    */
   const offeredTexts = boundedMap(200)
+  let configWriteQueue = Promise.resolve()
+  let idleSweepTimer
   let disposed = false
+
+  function sweepExpiredCaches() {
+    const ts = now()
+    pruneRequestMemory()
+    for (const [key, entry] of resultCache) {
+      if (entry.expiresAt <= ts || (typeof entry.suggestionId === 'string' && !offerStillValid(entry.suggestionId))) {
+        resultCache.delete(key)
+      }
+    }
+    for (const [turnKey, raw] of offeredTexts.entries()) {
+      if (!Array.isArray(raw)) {
+        offeredTexts.delete(turnKey)
+        continue
+      }
+      const kept = raw.filter((e) => e && typeof e.expiresAt === 'number' && e.expiresAt > ts && (!e.suggestionId || offerStillValid(e.suggestionId)))
+      if (kept.length === 0) offeredTexts.delete(turnKey)
+      else if (kept.length !== raw.length) offeredTexts.set(turnKey, kept)
+    }
+    for (const [id] of offerMetaById.entries()) {
+      if (!offerStillValid(id)) offerMetaById.delete(id)
+    }
+  }
+
+  function ensureIdleSweep() {
+    if (disposed || idleSweepTimer !== undefined) return
+    if (resultCache.size === 0 && offeredTexts.size === 0 && requestMemory.size === 0 && offerMetaById.size === 0) return
+    idleSweepTimer = setTimeout(() => {
+      idleSweepTimer = undefined
+      if (disposed) return
+      sweepExpiredCaches()
+      ensureIdleSweep()
+    }, 60 * 1000)
+    idleSweepTimer?.unref?.()
+  }
 
   diagnostics.record('service-ready', {
     enabled: effective.config.enabled,
@@ -287,6 +325,7 @@ export function createPredictorService(options) {
       const oldest = requestMemory.keys().next().value
       if (oldest !== undefined) requestMemory.delete(oldest)
     }
+    ensureIdleSweep()
   }
 
   function pruneRequestMemory() {
@@ -302,6 +341,7 @@ export function createPredictorService(options) {
       const oldest = resultCache.keys().next().value
       if (oldest !== undefined) resultCache.delete(oldest)
     }
+    ensureIdleSweep()
   }
 
   function offerStillValid(suggestionId) {
@@ -1558,7 +1598,7 @@ export function createPredictorService(options) {
         return handleRouteTest(body, signal)
       case OPERATION_STATUS:
         await ledger?.ensureLoaded?.()
-        return operationResult(operation, statusValue())
+        return operationResult(operation, statusValue({ fresh: body?.fresh === true }))
       case OPERATION_CONFIG_GET:
         return operationResult(operation, { ...currentConfigStatus(), restarted: false })
       case OPERATION_CONFIG_SET:
@@ -1897,11 +1937,23 @@ export function createPredictorService(options) {
     }
   }
 
-  async function handleConfigSet(body) {
+  function handleConfigSet(body) {
+    const pending = configWriteQueue.then(() => runConfigSet(body))
+    configWriteQueue = pending.catch(() => {})
+    return pending
+  }
+
+  async function runConfigSet(body) {
+    if (disposed) return operationError(OPERATION_CONFIG_SET, 'disposed', 'plugin is not active')
     const sanitized = sanitizeConfigPatch(body.patch)
     if (!sanitized.ok) {
       diagnostics.count('requestsRejected')
       return operationError(OPERATION_CONFIG_SET, 'invalid-config', sanitized.error, 400)
+    }
+    if (body.expectedConfigRevision !== undefined) {
+      if (!isSessionRevision(body.expectedConfigRevision) || body.expectedConfigRevision !== revision) {
+        return operationError(OPERATION_CONFIG_SET, 'config-changed', 'configuration changed before this save', 409)
+      }
     }
     diagnostics.record('config-write', { fields: Object.keys(sanitized.patch).join(',') })
     if (adapter.configEditorAvailable !== true) {
@@ -1914,25 +1966,39 @@ export function createPredictorService(options) {
     }
     const candidate = normalizeConfig(persisted.config)
     const nextRevision = configRevision(candidate.config)
-    if (nextRevision !== revision) {
-      lastRoute = null
-      registry.cancelWhere(() => true)
-    }
-    effective = candidate
-    revision = nextRevision
-    configErrors = [...candidate.errors]
-    // 宿主若没有重启本插件（配置写入通常会重启），预算上限与时区也要跟着新配置走。
-    if (typeof options.onConfigChange === 'function') {
-      try {
-        options.onConfigChange(effective.config)
-      } catch {
-        /* 观察者失败不影响配置写入 */
+    // DSH normally restarts (disposes) this plugin fiber INSIDE configEditor.edit().
+    // Skip mutating the disposed instance, but still return the successful saved config to the caller!
+    if (!disposed) {
+      if (nextRevision !== revision) {
+        lastRoute = null
+        registry.cancelWhere(() => true)
+        resultCache.clear()
+        offeredTexts.clear()
+        requestMemory.clear()
+        offerMetaById.clear()
+        suggestionDispatches.clear()
+      }
+      effective = candidate
+      revision = nextRevision
+      configErrors = [...candidate.errors]
+      // 宿主若没有重启本插件（配置写入通常会重启），预算上限与时区也要跟着新配置走。
+      if (typeof options.onConfigChange === 'function') {
+        try {
+          options.onConfigChange(effective.config)
+        } catch {
+          /* 观察者失败不影响配置写入 */
+        }
       }
     }
-    return operationResult(OPERATION_CONFIG_SET, { ...currentConfigStatus(), restarted: persisted.restarted === true })
+    return operationResult(OPERATION_CONFIG_SET, {
+      config: candidate.config,
+      configRevision: nextRevision,
+      configErrors: [...candidate.errors],
+      restarted: persisted.restarted === true,
+    })
   }
 
-  function statusValue() {
+  function statusValue(statusOptions) {
     const capabilities = typeof adapter.capabilities === 'function'
       ? adapter.capabilities()
       : { connectionFetch: adapter.connectionAvailable, configEditor: adapter.configEditorAvailable }
@@ -1955,7 +2021,7 @@ export function createPredictorService(options) {
       ...currentConfigStatus(),
       // The page compares this with its own bundle version (restart pending?).
       version: PLUGIN_VERSION,
-      localBuild: adapter.localBuild?.() ?? { runningId: null, installedId: null, state: 'unknown', canApply: false, reason: 'update-unavailable' },
+      localBuild: adapter.localBuild?.(statusOptions) ?? { runningId: null, installedId: null, state: 'unknown', canApply: false, reason: 'update-unavailable' },
       enabled: effective.config.enabled,
       mode: providerMode(effective.config),
       route,
@@ -1981,17 +2047,33 @@ export function createPredictorService(options) {
   function invalidateSession(sessionId) {
     if (typeof sessionId !== 'string' || sessionId === '') return
     registry.cancelWhere((owner) => owner?.sessionId === sessionId)
+    sessionState.invalidateSessionOffers?.(sessionId)
     const prefix = `${sessionId}\u0000`
     for (const key of resultCache.keys()) {
       if (key.startsWith(prefix)) resultCache.delete(key)
+    }
+    for (const [reqId, entry] of requestMemory) {
+      if (entry?.response?.anchor?.sessionId === sessionId) requestMemory.delete(reqId)
+    }
+    for (const [offerId, metaEntry] of offerMetaById.entries()) {
+      if (metaEntry?.request?.anchor?.sessionId === sessionId) offerMetaById.delete(offerId)
     }
     offeredTexts.deletePrefix(prefix)
   }
 
   function dispose() {
     disposed = true
+    if (idleSweepTimer !== undefined) {
+      clearTimeout(idleSweepTimer)
+      idleSweepTimer = undefined
+    }
     unsubscribeSessionState()
     registry.dispose()
+    resultCache.clear()
+    offeredTexts.clear()
+    requestMemory.clear()
+    offerMetaById.clear()
+    suggestionDispatches.clear()
     diagnostics.record('service-dispose')
   }
 

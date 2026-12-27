@@ -71,6 +71,14 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
       return tracked.size
     }
   }
+  if (typeof state.invalidateSessionOffers !== 'function') {
+    state.invalidateSessionOffers = function invalidateSessionOffers(sessionId) {
+      if (typeof sessionId !== 'string' || sessionId === '') return
+      for (const [id, entry] of tracked) {
+        if (entry.sessionId === sessionId) tracked.delete(id)
+      }
+    }
+  }
   return state
 }
 
@@ -151,6 +159,7 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
         }
         if (pauses.size >= MAX_PAUSE_SESSIONS) return { reason: 'session-pause-capacity' }
       }
+      pauses.delete(sessionId)
       pauses.set(sessionId, { paused, revision: ++sequence, resumedAt: paused ? 0 : now() })
       publish(sessionId, '')
     }
@@ -172,7 +181,20 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
     if (typeof offer.expiresAt !== 'number' || offer.expiresAt <= timestamp) return false
     const key = terminalKey(sessionId, turn)
     const previous = terminals.get(key)
-    if (previous === undefined && terminals.size >= MAX_TERMINALS) return false
+    if (previous === undefined && terminals.size >= MAX_TERMINALS) {
+      // Evict oldest inactive terminal entry without a live projected offer so long-lived hosts never deadlock at 4096 turns.
+      const liveTurnKeys = new Set()
+      for (const o of projectedOffers.values()) {
+        if (o.expiresAt > timestamp) liveTurnKeys.add(terminalKey(o.sessionId, o.turn))
+      }
+      for (const oldKey of terminals.keys()) {
+        if (!liveTurnKeys.has(oldKey)) {
+          terminals.delete(oldKey)
+          if (terminals.size < MAX_TERMINALS) break
+        }
+      }
+      if (terminals.size >= MAX_TERMINALS) return false
+    }
     // N18: Evict oldest live offer group(s) BEFORE registering the 201st group so
     // the evicted group is immediately revoked across the Host and all windows.
     while (projectedOffers.size >= offerLimit) {
@@ -282,8 +304,22 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
       event, revision: ++sequence, previousRevision: offer.turnRevision, pauseRevision: offer.pauseRevision,
       expiresAt: Math.max(previous?.expiresAt ?? 0, now() + OFFER_TTL_MS),
     })
+    if (event === 'accepted') {
+      // Turn is permanently closed: release projected offer entries for this turn immediately.
+      for (const [id, entry] of projectedOffers) {
+        if (entry.sessionId === offer.sessionId && entry.turn === offer.turn) projectedOffers.delete(id)
+      }
+    }
     publish(offer.sessionId, offer.turn)
     return { state: snapshot(offer.sessionId, offer.turn), turn: offer.turn }
+  }
+
+  /** Purge live projected offers for a session when the session advances/rewinds. */
+  function invalidateSessionOffers(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    for (const [id, entry] of projectedOffers) {
+      if (entry.sessionId === sessionId) projectedOffers.delete(id)
+    }
   }
 
   return {
@@ -292,6 +328,7 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
     changePause,
     registerOffer,
     isOfferValid,
+    invalidateSessionOffers,
     activeOfferCount: () => {
       prune(projectedOffers)
       return projectedOffers.size

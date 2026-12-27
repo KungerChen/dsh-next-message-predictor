@@ -18,8 +18,7 @@ import { NMP_LOCALE_PT } from './locales/pt.js'
 import { NMP_LOCALE_RU } from './locales/ru.js'
 import { NMP_LOCALE_ZH } from './locales/zh.js'
 
-/** Language id -> dictionary. The ids are LANGUAGE_IDS (src/shared/config.js). */
-export const NMP_DICTIONARIES = Object.freeze({
+const NMP_RAW_DICTIONARIES = Object.freeze({
   zh: NMP_LOCALE_ZH,
   en: NMP_LOCALE_EN,
   ja: NMP_LOCALE_JA,
@@ -29,6 +28,66 @@ export const NMP_DICTIONARIES = Object.freeze({
   de: NMP_LOCALE_DE,
   ru: NMP_LOCALE_RU,
   pt: NMP_LOCALE_PT,
+})
+
+const NMP_UNPACKED_CACHE = Object.create(null)
+
+/** Unescape one packed locale line written by scripts/build-client.mjs. */
+function nmpUnescapePacked(line) {
+  if (!line.includes('\\')) return line
+  return line.replace(/\\([nr\\])/g, (_, ch) => (ch === 'n' ? '\n' : ch === 'r' ? '\r' : '\\'))
+}
+
+/** Lazily hydrate one packed locale dictionary on first access (0-cost for unused languages). */
+function nmpDictionaryOf(id) {
+  const cached = NMP_UNPACKED_CACHE[id]
+  if (cached !== undefined) return cached
+  const raw = NMP_RAW_DICTIONARIES[id]
+  if (raw && typeof raw.__packed === 'string' && typeof __NMP_I18N_KEYS !== 'undefined') {
+    const lines = raw.__packed.split('\n')
+    const out = Object.create(null)
+    for (let i = 0; i < __NMP_I18N_KEYS.length; i += 1) {
+      out[__NMP_I18N_KEYS[i]] = nmpUnescapePacked(lines[i] ?? '')
+    }
+    NMP_UNPACKED_CACHE[id] = Object.freeze(out)
+    return NMP_UNPACKED_CACHE[id]
+  }
+  NMP_UNPACKED_CACHE[id] = raw
+  return raw
+}
+
+/** Extract a single key without hydrating the entire locale dictionary (used at startup for DSH host registration). */
+function nmpPeekLocaleKey(id, key) {
+  const cached = NMP_UNPACKED_CACHE[id]
+  if (cached !== undefined) return cached[key]
+  const raw = NMP_RAW_DICTIONARIES[id]
+  if (raw && typeof raw.__packed === 'string' && typeof __NMP_I18N_KEYS !== 'undefined') {
+    const idx = __NMP_I18N_KEYS.indexOf(key)
+    if (idx < 0) return undefined
+    const packed = raw.__packed
+    let pos = 0
+    for (let line = 0; line < idx; line += 1) {
+      const nl = packed.indexOf('\n', pos)
+      if (nl < 0) return undefined
+      pos = nl + 1
+    }
+    const end = packed.indexOf('\n', pos)
+    return nmpUnescapePacked(end < 0 ? packed.slice(pos) : packed.slice(pos, end))
+  }
+  return raw?.[key]
+}
+
+/** Language id -> dictionary. The ids are LANGUAGE_IDS (src/shared/config.js). */
+export const NMP_DICTIONARIES = Object.freeze({
+  get zh() { return nmpDictionaryOf('zh') },
+  get en() { return nmpDictionaryOf('en') },
+  get ja() { return nmpDictionaryOf('ja') },
+  get ko() { return nmpDictionaryOf('ko') },
+  get es() { return nmpDictionaryOf('es') },
+  get fr() { return nmpDictionaryOf('fr') },
+  get de() { return nmpDictionaryOf('de') },
+  get ru() { return nmpDictionaryOf('ru') },
+  get pt() { return nmpDictionaryOf('pt') },
 })
 
 /** Each language under its own name, as the language list shows it. */
@@ -86,10 +145,10 @@ export function nmpResolveLanguage(setting, hints) {
 
 /** One text in one language; falls back to English, then to the key itself. */
 export function nmpTranslate(language, key) {
-  const dictionary = NMP_DICTIONARIES[nmpIsLanguage(language) ? language : NMP_FALLBACK_LANGUAGE]
+  const dictionary = nmpDictionaryOf(nmpIsLanguage(language) ? language : NMP_FALLBACK_LANGUAGE)
   const text = dictionary[key]
   if (typeof text === 'string') return text
-  const fallback = NMP_DICTIONARIES[NMP_FALLBACK_LANGUAGE][key]
+  const fallback = nmpDictionaryOf(NMP_FALLBACK_LANGUAGE)[key]
   return typeof fallback === 'string' ? fallback : key
 }
 
@@ -114,10 +173,15 @@ export function nmpCreateTranslator(getLanguage) {
   return t
 }
 
-/** The dictionaries handed to DSH's locale service, each with the probe key. */
+/** The minimal dictionaries handed to DSH's locale service (nav label + probe key only, zero full-locale hydration at startup). */
 export function nmpHostDictionaries() {
   const out = {}
-  for (const id of NMP_HOST_LANGUAGES) out[id] = { ...NMP_DICTIONARIES[id], [NMP_LANGUAGE_PROBE_KEY]: id }
+  for (const id of NMP_HOST_LANGUAGES) {
+    out[id] = {
+      'settings.nav': nmpPeekLocaleKey(id, 'settings.nav') ?? '',
+      [NMP_LANGUAGE_PROBE_KEY]: id,
+    }
+  }
   return out
 }
 

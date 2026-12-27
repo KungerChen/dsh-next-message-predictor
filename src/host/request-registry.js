@@ -54,9 +54,10 @@ export function createRequestRegistry(options = {}) {
     return entry
   }
 
-  /** Whether the trigger still has production credit for this turn. */
+  /** Whether the trigger still has production credit for this turn (read-only; never mutates/evicts turnLedger). */
   function hasCredit(turnKey, trigger, manualLimit) {
-    const entry = ledgerFor(turnKey)
+    const entry = turnLedger.get(turnKey)
+    if (entry === undefined) return true
     const limit = Number.isInteger(manualLimit) && manualLimit > 0 ? manualLimit : MAX_MANUAL_PER_TURN
     return trigger === 'auto' ? !entry.autoUsed : entry.manualCount < limit
   }
@@ -253,7 +254,7 @@ export function createRequestRegistry(options = {}) {
   function evictOldestKeepAlive(predicate) {
     for (const production of allProductions) {
       if (production.settled || production.abort.signal.aborted === true) continue
-      if (production.keepAliveOnLastWaiter === true && production.waiters.size === 0) {
+      if (production.keepAliveOnLastWaiter === true && production.foregroundWaiters === 0) {
         if (typeof predicate === 'function' && !predicate(production.owner, production)) continue
         production.keepAliveOnLastWaiter = false
         production.abort.abort()

@@ -817,7 +817,7 @@ export function createClientRuntime(options) {
   function loadStatus(timeoutMs = RPC_TIMEOUT_STATUS_MS, fresh = false) {
     if (statusRequest !== null && !fresh) return statusRequest
     const generation = ++statusGeneration
-    statusRequest = readStatus(timeoutMs, generation).finally(() => {
+    statusRequest = readStatus(timeoutMs, generation, fresh).finally(() => {
       if (generation !== statusGeneration) return
       statusRequest = null
       checkLocalUpdate()
@@ -825,9 +825,9 @@ export function createClientRuntime(options) {
     return statusRequest
   }
 
-  async function readStatus(timeoutMs, generation) {
+  async function readStatus(timeoutMs, generation, fresh = false) {
     try {
-      const body = await rpc(OPERATION_STATUS, {}, undefined, timeoutMs)
+      const body = await rpc(OPERATION_STATUS, fresh ? { fresh: true } : {}, undefined, timeoutMs)
       if (disposed || generation !== statusGeneration) return { ok: false, error: 'stale-status' }
       if (!body || body.ok !== true || body.value === null || typeof body.value !== 'object') {
         const errorCode = body && body.error && typeof body.error.code === 'string' && body.error.code !== '' ? body.error.code : ''
@@ -921,7 +921,11 @@ export function createClientRuntime(options) {
   /** Persist a partial config through the Host config editor. */
   async function saveConfig(patch) {
     try {
-      const body = await rpc(OPERATION_CONFIG_SET, { patch }, undefined, RPC_TIMEOUT_SAVE_MS)
+      const before = configStore.getSnapshot()
+      const payload = before.ready === true && Number.isInteger(before.revision) && before.revision > 0
+        ? { patch, expectedConfigRevision: before.revision }
+        : { patch }
+      const body = await rpc(OPERATION_CONFIG_SET, payload, undefined, RPC_TIMEOUT_SAVE_MS)
       if (!body || body.ok !== true) {
         const code = body && body.error && typeof body.error.code === 'string' && body.error.code !== '' ? body.error.code : ''
         const message = body && body.error && typeof body.error.message === 'string' ? body.error.message : ''

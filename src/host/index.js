@@ -210,7 +210,7 @@ export function apply(ctx, rawConfig) {
   })
 
   const route = adapter.registerRoute((body, request) => service.handle(body, request.signal), {
-    bodyLimitBytes: normalized.config.requestBodyLimitBytes,
+    bodyLimitBytes: () => liveConfig.requestBodyLimitBytes,
     // A whole pinned-phrase list must always be savable, even at the smallest body limit.
     configSetMinBytes: CONFIG_SET_MIN_BODY_BYTES,
   })

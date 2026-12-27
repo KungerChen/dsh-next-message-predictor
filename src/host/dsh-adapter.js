@@ -46,19 +46,27 @@ export function createHostAdapter(ctx) {
 
   let cachedBuild = null
   let cachedBuildAt = 0
+  const monotonicNow = () => (typeof performance === 'object' && typeof performance.now === 'function' ? performance.now() : Date.now())
   const inspectLocalBuildFresh = () => {
     const hmr = tryGetService(ctx, 'hmr')
     const available = typeof hmr?.runExclusive === 'function' && typeof hmr?.reconcileProfile === 'function'
     const result = inspectLocalBuild(tryGetService(ctx, 'profileContext')?.dir, available, undefined, PLUGIN_BUILD_ID)
-    cachedBuild = result
-    cachedBuildAt = Date.now()
+    if (result?.state !== 'unknown') {
+      cachedBuild = result
+      cachedBuildAt = monotonicNow()
+    } else {
+      cachedBuild = null
+      cachedBuildAt = 0
+    }
     return result
   }
-  const localBuild = () => {
-    if (cachedBuild !== null && Date.now() - cachedBuildAt < 3000) return cachedBuild
+  const localBuild = (options) => {
+    if (options?.fresh !== true && cachedBuild !== null && monotonicNow() - cachedBuildAt < 3000) return cachedBuild
     return inspectLocalBuildFresh()
   }
   async function applyLocalUpdate(targetBuildId, signal, isActive) {
+    cachedBuild = null
+    cachedBuildAt = 0
     return applyBuildUpdate({ hmr: tryGetService(ctx, 'hmr'), inspect: inspectLocalBuildFresh, entryId: ENTRY_ID, targetBuildId, signal, isActive })
   }
 
@@ -138,6 +146,8 @@ export function createHostAdapter(ctx) {
         : 'config-write-failed'
       return { ok: false, error: code }
     }
+    cachedBuild = null
+    cachedBuildAt = 0
     return { ok: true, config: next ?? {}, restarted: true }
   }
 
@@ -159,20 +169,22 @@ export function createHostAdapter(ctx) {
     if (connection === undefined || connection.fetch === undefined || typeof connection.fetch.register !== 'function') {
       return { ok: false, error: 'connection.fetch is unavailable' }
     }
-    const bodyLimit = normalizeLimit(options === undefined ? undefined : options.bodyLimitBytes)
+    const rawBodyLimit = options === undefined ? undefined : options.bodyLimitBytes
+    const resolveBodyLimit = () => normalizeLimit(typeof rawBodyLimit === 'function' ? rawBodyLimit() : rawBodyLimit)
     const configSetMin = Number.isFinite(options?.configSetMinBytes) ? Math.min(1024 * 1024, Math.max(0, Math.round(options.configSetMinBytes))) : 0
-    const readLimit = Math.max(bodyLimit, configSetMin)
-    const tooLarge = () => jsonResponse(413, {
+    const tooLarge = (limit) => jsonResponse(413, {
       ok: false,
-      error: { code: 'request-too-large', message: `request body exceeds ${bodyLimit} bytes` },
+      error: { code: 'request-too-large', message: `request body exceeds ${limit} bytes` },
     })
     disposeRoute = connection.fetch.register({
       path: ROUTE,
       methods: ['POST'],
       requestBody: 'streaming',
       fetch: async (request) => {
+        const bodyLimit = resolveBodyLimit()
+        const readLimit = Math.max(bodyLimit, configSetMin)
         const declaredLength = contentLengthOf(request)
-        if (declaredLength !== undefined && declaredLength > readLimit) return tooLarge()
+        if (declaredLength !== undefined && declaredLength > readLimit) return tooLarge(readLimit)
         let text
         let size = 0
         try {
@@ -180,7 +192,7 @@ export function createHostAdapter(ctx) {
           text = read.text
           size = read.size
         } catch (error) {
-          if (error !== null && typeof error === 'object' && error.code === 'too-large') return tooLarge()
+          if (error !== null && typeof error === 'object' && error.code === 'too-large') return tooLarge(readLimit)
           return jsonResponse(400, { ok: false, error: { code: 'bad-body', message: 'request body could not be read' } })
         }
         let body
@@ -190,7 +202,7 @@ export function createHostAdapter(ctx) {
           return jsonResponse(400, { ok: false, error: { code: 'bad-json', message: 'request body must be JSON' } })
         }
         // Only a config write gets the larger allowance.
-        if (size > bodyLimit && !(body !== null && typeof body === 'object' && body.operation === 'config.set')) return tooLarge()
+        if (size > bodyLimit && !(body !== null && typeof body === 'object' && body.operation === 'config.set')) return tooLarge(bodyLimit)
         try {
           const response = await handle(body, request)
           return jsonResponse(response.status, response.body)
@@ -201,7 +213,7 @@ export function createHostAdapter(ctx) {
         }
       },
     })
-    return { ok: true, dispose: disposeRoute, route: ROUTE, bodyLimitBytes: bodyLimit }
+    return { ok: true, dispose: disposeRoute, route: ROUTE, bodyLimitBytes: resolveBodyLimit() }
   }
 
   return {

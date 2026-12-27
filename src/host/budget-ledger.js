@@ -25,15 +25,19 @@
 // DSH_HOME 时没有跨进程锁（已知限制，写入是原子替换，最坏情况是账本被后写者覆盖）。
 
 import { randomUUID } from 'node:crypto'
-import { copyFile, readFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { unlinkWithRetry, writeJsonAtomic } from './atomic-json.js'
+import { copyFile, readdir } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { readFileWithRetry, unlinkWithRetry, writeJsonAtomic } from './atomic-json.js'
 
 const DISPATCH_TTL_MS = 24 * 60 * 60 * 1000
 /** 回合调用次数的保留时间：与派发标记相同。 */
 const TURN_TTL_MS = DISPATCH_TTL_MS
+/** 派发记录数量上限（与 MAX_TURNS 对称，防止高频调用撑爆 ledger.json）。 */
+const MAX_DISPATCHES = 2000
 /** 回合记录的数量上限（每日请求数上限之外的第二道边界）。 */
 const MAX_TURNS = 2000
+/** 损坏备份文件数量上限，避免重启循环无限堆满目录。 */
+const MAX_CORRUPT_BACKUPS = 5
 const BUDGET_KEEP_DAYS = 7
 /** 同一回合未展示时可重派发的最大物理尝试数（B05）。 */
 const MAX_UNSHOWN_ATTEMPTS = 2
@@ -349,13 +353,27 @@ export function createPersistentLedger(options) {
     store.pausePromise = (async () => {
       try {
         // Any existing marker, even a damaged one, requires explicit recovery.
-        await readFile(pausePath)
+        await readFileWithRetry(pausePath)
         store.modelPaused = true
       } catch (error) {
         if (error.code !== 'ENOENT') store.modelPaused = true
       }
     })()
     return store.pausePromise
+  }
+
+  async function pruneCorruptBackups() {
+    try {
+      const dir = dirname(filePath)
+      const names = await readdir(dir)
+      const backups = names.filter((n) => n.startsWith('ledger.json.corrupt-')).sort()
+      if (backups.length <= MAX_CORRUPT_BACKUPS) return
+      for (const old of backups.slice(0, backups.length - MAX_CORRUPT_BACKUPS)) {
+        await unlinkWithRetry(join(dir, old)).catch(() => {})
+      }
+    } catch {
+      /* backup pruning failure must never block recovery */
+    }
   }
 
   async function pauseModels() {
@@ -382,7 +400,7 @@ export function createPersistentLedger(options) {
     store.loadPromise = (async () => {
       let text
       try {
-        text = await readFile(filePath, 'utf8')
+        text = await readFileWithRetry(filePath, 'utf8')
         store.loadState = 'ok'
       } catch (error) {
         const code = error !== null && typeof error === 'object' && typeof error.code === 'string' ? error.code : ''
@@ -423,6 +441,7 @@ export function createPersistentLedger(options) {
           try {
             await copyFile(filePath, backup)
             backedUp = true
+            await pruneCorruptBackups()
           } catch (error) {
             const code = error !== null && typeof error === 'object' && typeof error.code === 'string' ? error.code : ''
             logger(`[next-message-predictor] ledger damage backup failed (${code !== '' ? code : 'unknown'})`)
@@ -497,6 +516,20 @@ export function createPersistentLedger(options) {
     for (const [key, entry] of Object.entries(state.dispatches)) {
       if (entry.at < cutoff) delete state.dispatches[key]
     }
+    const dispatchKeysList = Object.keys(state.dispatches)
+    if (dispatchKeysList.length > MAX_DISPATCHES) {
+      // Evict oldest settled (reserved === 0) entries first so in-flight reservations stay intact.
+      dispatchKeysList.sort((a, b) => {
+        const ra = count(state.dispatches[a]?.reserved) > 0 ? 1 : 0
+        const rb = count(state.dispatches[b]?.reserved) > 0 ? 1 : 0
+        if (ra !== rb) return ra - rb
+        return (state.dispatches[a]?.at ?? 0) - (state.dispatches[b]?.at ?? 0)
+      })
+      for (const key of dispatchKeysList.slice(0, dispatchKeysList.length - MAX_DISPATCHES)) {
+        if (count(state.dispatches[key]?.reserved) > 0) break
+        delete state.dispatches[key]
+      }
+    }
     const turnCutoff = now() - TURN_TTL_MS
     for (const [key, entry] of Object.entries(state.turns)) {
       if (entry.at < turnCutoff) delete state.turns[key]
@@ -549,7 +582,7 @@ export function createPersistentLedger(options) {
     let version = SCHEMA_VERSION
     try {
       if (input.mode === 'reload') {
-        const raw = JSON.parse(await readFile(filePath, 'utf8'))
+        const raw = JSON.parse(await readFileWithRetry(filePath, 'utf8'))
         const inspected = inspectLedgerStructure(raw)
         if (!inspected.ok) return { ok: false, reason: 'ledger-still-damaged' }
         const normalized = normalizeState(raw)
@@ -560,6 +593,7 @@ export function createPersistentLedger(options) {
         // A reset cannot silently discard even a readable, manually repaired ledger.
         try {
           await copyFile(filePath, `${filePath}.corrupt-${now()}-${Math.random().toString(36).slice(2, 8)}`)
+          await pruneCorruptBackups()
         } catch (error) {
           if (error.code !== 'ENOENT') return { ok: false, reason: 'ledger-recovery-failed' }
         }
@@ -747,13 +781,16 @@ export function createPersistentLedger(options) {
    */
   async function settle(input) {
     await ensureLoaded()
-    if (store.modelPaused === true) return false
-    await flushPendingPersist()
-    const state = store.state
-    const day = input?.day ?? today()
     const key = input?.dispatchKey
     const reservationId = typeof input?.reservationId === 'string' && input.reservationId !== '' ? input.reservationId : null
     const backupKey = reservationId !== null ? reservationId : key
+    if (store.modelPaused === true) {
+      if (backupKey !== undefined && backupKey !== null) store.reserveBackups.delete(backupKey)
+      return false
+    }
+    await flushPendingPersist()
+    const state = store.state
+    const day = input?.day ?? today()
     const backup = store.reserveBackups.get(backupKey)
     // Idempotency guard: if caller supplied a reservationId that already settled, ignore duplicate settle calls.
     if (reservationId !== null && backup === undefined) return false

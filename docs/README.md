@@ -42,6 +42,7 @@
 
 | 记录 ID | 日期 | 行为 | 原记录 | 状态 |
 | --- | --- | --- | --- | --- |
+| 20261227-wave-9-hardening | 2026-12-27 | 第 5 轮对抗审查与 Wave 9A–9C 加固：脱敏精准度与单次交付记账、KV 缓存系统提示词不变与多候选去重、DSH `0.4.0+` 单原语 `useChat` 选择器、零依赖九语言打包减重 -111 KB（652 KB）、Windows 抗锁读盘/原子构建、配置 CAS 串行化与 `results-log` 逆序早停；`npm run check` 537/537，隔离 DSH `0.4.0-rc.1` Web 20/20 + 官方 `web-session-sync-e2e` 0 退出 | [Wave 9 对抗审查与性能/0.4 升级记录](maintenance/20261227-wave-9-hardening.md#20261227-wave-9-hardening) | 已自测、隔离 Web 实机通过，待用户实机验收 |
 | 20261227-waves-1-8-hardening | 2026-12-27 | 四轮对抗审查与 Wave 1–8 加固及 100x 体验/质量升级：修复手动预测与切会话丢失、脱敏/约束/账本/并发 P0–P1 缺陷、光标跟随前缀续写与 `Ctrl+→` 分步采纳、DSH `0.4.0-rc.1` `ChatSnapshot` 双版本兼容及文档同步；`npm run check` 527/527，隔离 DSH `0.4.0-rc.1` Web 20/20 + `i18n-e2e` 14/14，CI 双平台绿灯 | [Wave 1–8 全面加固与 0.4.0 兼容记录](maintenance/20261227-waves-1-8-hardening.md#20261227-waves-1-8-hardening) | 已自测、隔离 Web 实机与 CI 通过，待用户实机验收 |
 | 20261226-v4-five-stage | 2026-12-26 | 完成 V4.0 五阶段施工与验收：宿主可行性与调用/候选遥测、确定性仅纠错修复（N02/N04/N09/N10/N12/N18/N19/N20/V3.2）、增强上下文裁剪与 `v4-short` 提示词（`nmp-v4-short`）、§05 主前缀模块与 89.3% KV 缓存实测、真实 Dev/Val/Holdout 评测（Holdout 等价命中 +7.7pp、越权 0 次）、DSH 0.3.0-rc.5 隔离 Web 与原生 Desktop E2E 及 N22 回退演练；完整 check 460/460 | [V4.0 五阶段施工记录](maintenance/20261226-v4-five-stage.md#20261226-v4-five-stage) | 已自测与隔离双端验证，待用户实机验收；Codex 同台对比外部不可观测 |
 | 20261214-dsh-030-compat | 2026-12-14 | 核对 DSH 0.3.0-rc.2 兼容性：Host 接口/Client 槽位与状态字段核对，隔离 Host 15/15、P1 13/13、P2 9/9；`engines.dsh` 放宽为 `<0.4.0`，`agents` 能力按需解析；发布 0.8.0 | [兼容性与发布](maintenance/20261214-dsh-030-compat.md#20261214-dsh-030-compat) | 已自测，已发布；桌面交互与部分环境未验证 |

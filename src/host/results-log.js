@@ -265,7 +265,10 @@ export function createResultsLog(options) {
   const homeDir = options.homeDir
   const now = typeof options.now === 'function' ? options.now : Date.now
   const getTimeZone = typeof options.getTimeZone === 'function' ? options.getTimeZone : () => 'UTC'
-  const logger = typeof options.logger === 'function' ? options.logger : () => {}
+  const rawLogger = typeof options.logger === 'function' ? options.logger : () => {}
+  const logger = (line) => {
+    try { rawLogger(line) } catch { /* logger failure must never abort recording */ }
+  }
   const maxBytes = Math.max(1024, Number(options.maxBytes) || MAX_BYTES)
   const dir = join(homeDir, 'next-message-predictor')
   const filePath = join(dir, 'events.jsonl')
@@ -293,7 +296,9 @@ export function createResultsLog(options) {
           store.rotateFailed = state.rotationFailing
           store.recordingStateError = false
         } catch (error) {
-          if (error.code !== 'ENOENT') {
+          if (error.code === 'ENOENT') {
+            store.recordingStateError = false
+          } else {
             // Unknown gap history must not be replaced with a healthy empty state.
             store.recordingStateError = true
             // Transient Windows file-lock errors can recover on a later retry; don't cache the failure forever.
@@ -346,6 +351,15 @@ export function createResultsLog(options) {
       // N18 / R44: Exact expiry at `now >= expiresAt` (T-1ms valid, T exact expired, T+1ms expired).
       const exp = typeof entry.expiresAt === 'number' ? entry.expiresAt : entry.at + PENDING_TTL_MS
       if (nowMs >= exp) pending.delete(id)
+    }
+    if (pending.size > MAX_PENDING) {
+      // Evict already-matched entries first so unmatched active offers are preserved.
+      for (const [id, entry] of pending) {
+        if (entry.matched === true) {
+          pending.delete(id)
+          if (pending.size <= MAX_PENDING) break
+        }
+      }
     }
     while (pending.size > MAX_PENDING) {
       const oldest = pending.keys().next().value
@@ -857,9 +871,8 @@ export function createResultsLog(options) {
    * @returns {Promise<{lines: object[], scannedLines: number, partial: boolean, droppedLines: number, unreadableFiles: number}>}
    */
   async function readAllLines(windowStart) {
-    const lines = []
-    let oldest = 0
-    const result = { lines, scannedLines: 0, partial: false, droppedLines: 0, unreadableFiles: 0 }
+    const reversed = []
+    const result = { lines: reversed, scannedLines: 0, partial: false, droppedLines: 0, unreadableFiles: 0 }
     let names = []
     try {
       names = await readdir(dir)
@@ -871,38 +884,42 @@ export function createResultsLog(options) {
       if (name === 'events.jsonl') candidates.push({ name, current: true })
       else if (/^events\..+\.jsonl$/u.test(name)) candidates.push({ name, current: false })
     }
-    // 当前文件最后读：行数触顶时保住的是最新的记录。
-    candidates.sort((a, b) => Number(a.current) - Number(b.current) || (a.name < b.name ? -1 : 1))
+    // Read newest-first (events.jsonl first, then newest rotated files backwards) so once
+    // MAX_SUMMARY_LINES is collected we stop JSON.parse immediately and only count remaining lines!
+    candidates.sort((a, b) => Number(b.current) - Number(a.current) || (b.name < a.name ? -1 : b.name > a.name ? 1 : 0))
     for (const candidate of candidates) {
       const path = join(dir, candidate.name)
       let text
       try {
-        // 轮换文件名里带着轮换时刻：那之后它不再有新记录，早于窗口的整份跳过。
         if (!candidate.current && Number.isFinite(windowStart)) {
           const rotatedAt = rotationTime(candidate.name)
           if (rotatedAt !== null && rotatedAt < windowStart) continue
         }
         text = await readFile(path, 'utf8')
       } catch {
-        // 读不到的文件不能当作“没有记录”：汇总结果要标注不完整。
         result.unreadableFiles += 1
         continue
       }
+      const rawLines = text.split('\n')
       let sinceYield = 0
-      for (const line of text.split('\n')) {
-        if (line === '' || line.length > 4096) continue
+      for (let i = rawLines.length - 1; i >= 0; i -= 1) {
+        const line = rawLines[i]
+        if (line === '') continue
+        if (line.length > 4096) {
+          result.droppedLines += 1
+          result.partial = true
+          continue
+        }
         result.scannedLines += 1
-        try {
-          const parsed = JSON.parse(line)
-          if (lines.length < MAX_SUMMARY_LINES) lines.push(parsed)
-          else {
-            lines[oldest] = parsed
-            oldest = (oldest + 1) % MAX_SUMMARY_LINES
-            result.droppedLines += 1
-            result.partial = true
+        if (reversed.length >= MAX_SUMMARY_LINES) {
+          result.droppedLines += 1
+          result.partial = true
+        } else {
+          try {
+            reversed.push(JSON.parse(line))
+          } catch {
+            /* 损坏行忽略 */
           }
-        } catch {
-          /* 损坏行忽略 */
         }
         sinceYield += 1
         if (sinceYield >= SUMMARY_YIELD_EVERY) {
@@ -911,8 +928,7 @@ export function createResultsLog(options) {
         }
       }
     }
-    // 超过上限时丢掉最早的，不是最新的；被丢掉的行数要如实报告。
-    if (oldest > 0) result.lines = lines.slice(oldest).concat(lines.slice(0, oldest))
+    reversed.reverse()
     return result
   }
 
