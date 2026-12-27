@@ -451,4 +451,7 @@ export const NMP_LOCALE_KO = {
   "settings.mainPrefixCheckRoute": "경로 일치(세션 모델 권장)",
   "settings.keyPartial": "단어별 입력",
   "settings.keyPrev": "이전 제안",
+  "settings.keyDeck": "후보 목록",
+  "settings.keyPick": "1–5번 선택",
+  "reason.no-matching-candidate": "현재 입력과 일치하는 다른 후보가 없습니다",
 }

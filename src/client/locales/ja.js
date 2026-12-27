@@ -451,4 +451,7 @@ export const NMP_LOCALE_JA = {
   "settings.mainPrefixCheckRoute": "ルート一致（セッション追従推奨）",
   "settings.keyPartial": "語句ごとに挿入",
   "settings.keyPrev": "前の候補",
+  "settings.keyDeck": "候補一覧",
+  "settings.keyPick": "1–5番を選択",
+  "reason.no-matching-candidate": "現在の入力に一致する他の候補はありません",
 }

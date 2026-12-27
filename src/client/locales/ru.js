@@ -451,4 +451,7 @@ export const NMP_LOCALE_RU = {
   "settings.mainPrefixCheckRoute": "Модель сеанса (рекомендуется)",
   "settings.keyPartial": "принять слово",
   "settings.keyPrev": "предыдущая подсказка",
+  "settings.keyDeck": "список вариантов",
+  "settings.keyPick": "выбрать #1–5",
+  "reason.no-matching-candidate": "больше нет вариантов, подходящих под ввод",
 }

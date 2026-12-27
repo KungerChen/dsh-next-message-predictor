@@ -451,4 +451,7 @@ export const NMP_LOCALE_FR = {
   "settings.mainPrefixCheckRoute": "Suivre le modèle de session (recommandé)",
   "settings.keyPartial": "accepter un mot",
   "settings.keyPrev": "suggestion précédente",
+  "settings.keyDeck": "liste des choix",
+  "settings.keyPick": "choisir #1–5",
+  "reason.no-matching-candidate": "aucune autre suggestion ne correspond à la saisie",
 }

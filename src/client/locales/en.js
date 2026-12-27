@@ -451,4 +451,7 @@ export const NMP_LOCALE_EN = {
   "settings.mainPrefixCheckRoute": "Follow session model (recommended)",
   "settings.keyPartial": "accept next word",
   "settings.keyPrev": "previous suggestion",
+  "settings.keyDeck": "candidate list",
+  "settings.keyPick": "pick #1–5",
+  "reason.no-matching-candidate": "no more candidates match current input",
 }

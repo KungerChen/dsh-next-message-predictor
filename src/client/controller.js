@@ -316,8 +316,54 @@ export function createClientRuntime(options) {
   let dismissedLocalPinTurn = ''
   /** Verified Host session habit phrases cached in RAM per sessionId for 0ms local type-ahead (cleared on dispose). */
   const sessionHabitsBySession = new Map()
-  /** RAM-only recency timestamps for accepted local phrases (pinned/habit) to rank active workflow phrases first (cleared on dispose). */
+  /** Privacy-preserving FNV-1a hashed MRU timestamps for accepted local phrases (zero plaintext persisted). */
+  const LOCAL_RECENCY_STORAGE_KEY = 'nmp.local-recency.v1'
+  const LOCAL_RECENCY_LIMIT = 50
+  const hashRecencyKey = (key) => {
+    let h = 0x811c9dc5
+    for (let i = 0; i < key.length; i += 1) {
+      h ^= key.charCodeAt(i)
+      h = Math.imul(h, 0x01000193)
+    }
+    return (h >>> 0).toString(36)
+  }
   const localPhraseRecency = new Map()
+  try {
+    const rawRecency = typeof globalThis.localStorage?.getItem === 'function'
+      ? globalThis.localStorage.getItem(LOCAL_RECENCY_STORAGE_KEY)
+      : null
+    if (typeof rawRecency === 'string' && rawRecency.length > 0 && rawRecency.length <= 4096) {
+      const parsed = JSON.parse(rawRecency)
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const entries = Object.entries(parsed)
+          .filter(([k, v]) => typeof k === 'string' && k.length > 0 && k.length <= 16 && Number.isFinite(v) && v > 0)
+          .sort((a, b) => a[1] - b[1])
+          .slice(-LOCAL_RECENCY_LIMIT)
+        for (const [k, v] of entries) localPhraseRecency.set(k, v)
+      }
+    }
+  } catch { /* storage unavailable */ }
+  const readLocalRecency = (phrase) => {
+    const norm = normalizePhraseKey(phrase)
+    return norm === '' ? 0 : (localPhraseRecency.get(hashRecencyKey(norm)) ?? 0)
+  }
+  const noteLocalRecency = (phrase) => {
+    const norm = normalizePhraseKey(phrase)
+    if (norm === '') return
+    const hk = hashRecencyKey(norm)
+    localPhraseRecency.delete(hk)
+    localPhraseRecency.set(hk, now())
+    while (localPhraseRecency.size > LOCAL_RECENCY_LIMIT) localPhraseRecency.delete(localPhraseRecency.keys().next().value)
+    try {
+      if (typeof globalThis.localStorage?.setItem === 'function') {
+        const obj = {}
+        for (const [k, v] of localPhraseRecency) obj[k] = v
+        globalThis.localStorage.setItem(LOCAL_RECENCY_STORAGE_KEY, JSON.stringify(obj))
+      }
+    } catch { /* ignore quota/storage errors */ }
+  }
+  /** Instant Ctrl+Z Post-Adopt Ghost Resurrection buffer (draft-only accepts, RAM-only, 10s window). */
+  let lastAcceptedOffer = null
   /** V3.2 #1 (N18/N19/R09/R28): anchors explicitly invalidated by Host BEFORE a new view arrives. */
   const invalidatedAnchors = new Set()
 
@@ -433,6 +479,7 @@ export function createClientRuntime(options) {
       contextRevision: state.contextRevision,
       configRevision: state.configRevision,
       sessionVersion: state.sessionVersion,
+      ...(state.restoredAfterUndo === true ? { restoredAfterUndo: true } : {}),
     }
   }
 
@@ -752,6 +799,7 @@ export function createClientRuntime(options) {
       configRevision: configStore.getSnapshot().revision,
       offerDraftRev: env.draftRev,
       sessionVersion: result.sessionVersion ?? null,
+      ...(result.restoredAfterUndo === true ? { restoredAfterUndo: true } : {}),
     })
     timer = setTimeout(() => {
       timer = undefined
@@ -1558,49 +1606,6 @@ export function createClientRuntime(options) {
       if (prevPeek.status === 'miss' && now() - prevPeek.at < 2500) return
     }
     if (peekAbort !== null) return
-    // Turn-0 Zero-Token Starter Prompt Launcher: when on a blank new session (empty composer) with pinned phrases,
-    // explicit manual Alt+\ opens (or cycles) a draft-only 0ms local-pin ring without calling Host or LLM.
-    if (env !== null && env.turnId === '' && semanticEmpty(env)) {
-      const pinned = Array.isArray(configStore.getSnapshot().config.pinnedPhrases)
-        ? configStore.getSnapshot().config.pinnedPhrases.filter((p) => typeof p === 'string' && p.trim() !== '')
-        : []
-      if (pinned.length > 0) {
-        const blankCheck = eligibility(env, { allowBlankTurn: true })
-        if (!blankCheck.ok) return refuse(blankCheck.reason)
-        if (status === 'offered' && currentAssist.manualLocalPin === true && currentAssist.candidates.length > 1) {
-          const nextIdx = (currentAssist.candidateIndex + 1) % currentAssist.candidates.length
-          setAssist({ ...currentAssist, text: currentAssist.candidates[nextIdx], candidateIndex: nextIdx })
-          return { ok: true, local: true }
-        }
-        const ordered = pinned
-          .map((text, idx) => ({ text, idx, recency: localPhraseRecency.get(normalizePhraseKey(text)) ?? 0 }))
-          .sort((a, b) => (b.recency - a.recency) || (a.idx - b.idx))
-          .map((e) => e.text)
-        const tkey0 = turnKeyOf(env)
-        clearTimer()
-        setAssist({
-          ...INITIAL_ASSIST,
-          status: 'offered',
-          text: ordered[0],
-          candidates: ordered,
-          sources: ordered.map(() => SOURCE_PINNED),
-          candidateIndex: 0,
-          matchedPrefix: '',
-          manualLocalPin: true,
-          suggestionId: `local-pin:${tkey0}`,
-          expiresAt: now() + OFFER_TTL_MS,
-          sessionId: env.sessionId,
-          turnId: '',
-          turnKey: tkey0,
-          completedEventSeq: 0,
-          contextRevision: env.contextRevision,
-          configRevision: configStore.getSnapshot().revision,
-          offerDraftRev: env.draftRev,
-          sessionVersion: coordinating() ? sessionStore.getSnapshot() : null,
-        })
-        return { ok: true, local: true }
-      }
-    }
     const check = eligibility(env)
     if (!check.ok) return
     const sessionVersion = coordinating() ? sessionStore.getSnapshot() : undefined
@@ -1788,7 +1793,7 @@ export function createClientRuntime(options) {
           matchedEntries.push({
             text: p,
             source,
-            recency: localPhraseRecency.get(k) ?? 0,
+            recency: readLocalRecency(p),
             poolRank: source === SOURCE_PINNED ? 0 : 1,
             origIdx: matchedEntries.length,
           })
@@ -2085,50 +2090,7 @@ export function createClientRuntime(options) {
       return
     }
     if (state.status === 'requesting' || state.status === 'waiting') {
-      // Turn-0 Zero-Token Starter Prompt Launcher: when on a blank new session (empty composer) with pinned phrases,
-    // explicit manual Alt+\ opens (or cycles) a draft-only 0ms local-pin ring without calling Host or LLM.
-    if (env !== null && env.turnId === '' && semanticEmpty(env)) {
-      const pinned = Array.isArray(configStore.getSnapshot().config.pinnedPhrases)
-        ? configStore.getSnapshot().config.pinnedPhrases.filter((p) => typeof p === 'string' && p.trim() !== '')
-        : []
-      if (pinned.length > 0) {
-        const blankCheck = eligibility(env, { allowBlankTurn: true })
-        if (!blankCheck.ok) return refuse(blankCheck.reason)
-        if (status === 'offered' && currentAssist.manualLocalPin === true && currentAssist.candidates.length > 1) {
-          const nextIdx = (currentAssist.candidateIndex + 1) % currentAssist.candidates.length
-          setAssist({ ...currentAssist, text: currentAssist.candidates[nextIdx], candidateIndex: nextIdx })
-          return { ok: true, local: true }
-        }
-        const ordered = pinned
-          .map((text, idx) => ({ text, idx, recency: localPhraseRecency.get(normalizePhraseKey(text)) ?? 0 }))
-          .sort((a, b) => (b.recency - a.recency) || (a.idx - b.idx))
-          .map((e) => e.text)
-        const tkey0 = turnKeyOf(env)
-        clearTimer()
-        setAssist({
-          ...INITIAL_ASSIST,
-          status: 'offered',
-          text: ordered[0],
-          candidates: ordered,
-          sources: ordered.map(() => SOURCE_PINNED),
-          candidateIndex: 0,
-          matchedPrefix: '',
-          manualLocalPin: true,
-          suggestionId: `local-pin:${tkey0}`,
-          expiresAt: now() + OFFER_TTL_MS,
-          sessionId: env.sessionId,
-          turnId: '',
-          turnKey: tkey0,
-          completedEventSeq: 0,
-          contextRevision: env.contextRevision,
-          configRevision: configStore.getSnapshot().revision,
-          offerDraftRev: env.draftRev,
-          sessionVersion: coordinating() ? sessionStore.getSnapshot() : null,
-        })
-        return { ok: true, local: true }
-      }
-    }
-    const check = eligibility(env)
+      const check = eligibility(env)
       const transientSessionRefresh = !check.ok && check.reason === 'session-state-unavailable' && sessionRead !== null
       if (
         !sameAnchor(previous, env) || !semanticEmpty(env) ||
@@ -2151,6 +2113,41 @@ export function createClientRuntime(options) {
         clearWork('idle')
       }
       return
+    }
+    // Instant Ctrl+Z Post-Adopt Ghost Resurrection: if user accepted a draft-only offer and undid back
+    // to an empty draft within 10s on the exact same turn (never after submit), resurrect the offer
+    // (cycling to the next candidate when available) in strict draft-only mode (0 RPC, 0 tokens).
+    if (
+      lastAcceptedOffer !== null &&
+      lastAcceptedOffer.turnKey === tkey &&
+      previous !== null &&
+      !semanticEmpty(previous) &&
+      now() - lastAcceptedOffer.at <= 10000 &&
+      lastAcceptedOffer.record.expiresAt > now() &&
+      lastAcceptedOffer.record.configRevision === configState.revision &&
+      !env.running &&
+      (!coordinated.available || currentSessionVersion(lastAcceptedOffer.record.sessionVersion))
+    ) {
+      const rec = lastAcceptedOffer.record
+      lastAcceptedOffer = null
+      acceptedTurns.delete(tkey)
+      suppressedTurns.delete(tkey)
+      const nextIdx = Array.isArray(rec.candidates) && rec.candidates.length > 1
+        ? ((rec.candidateIndex ?? 0) + 1) % rec.candidates.length
+        : (rec.candidateIndex ?? 0)
+      const nextText = Array.isArray(rec.candidates) && rec.candidates.length > 0 ? rec.candidates[nextIdx] : rec.text
+      showOffer(env, {
+        ...rec,
+        text: nextText,
+        candidateIndex: nextIdx,
+        restoredAfterUndo: true,
+        contextRevision: env.contextRevision,
+        offerDraftRev: env.draftRev,
+      })
+      return
+    }
+    if (lastAcceptedOffer !== null && (lastAcceptedOffer.turnKey !== tkey || now() - lastAcceptedOffer.at > 10000 || env.running)) {
+      lastAcceptedOffer = null
     }
     if (suppressedTurns.has(tkey) || dismissedTurns.has(tkey) || acceptedTurns.has(tkey)) {
       clearTimer()
@@ -2189,50 +2186,7 @@ export function createClientRuntime(options) {
         completionArm = null
         return
       }
-      // Turn-0 Zero-Token Starter Prompt Launcher: when on a blank new session (empty composer) with pinned phrases,
-    // explicit manual Alt+\ opens (or cycles) a draft-only 0ms local-pin ring without calling Host or LLM.
-    if (env !== null && env.turnId === '' && semanticEmpty(env)) {
-      const pinned = Array.isArray(configStore.getSnapshot().config.pinnedPhrases)
-        ? configStore.getSnapshot().config.pinnedPhrases.filter((p) => typeof p === 'string' && p.trim() !== '')
-        : []
-      if (pinned.length > 0) {
-        const blankCheck = eligibility(env, { allowBlankTurn: true })
-        if (!blankCheck.ok) return refuse(blankCheck.reason)
-        if (status === 'offered' && currentAssist.manualLocalPin === true && currentAssist.candidates.length > 1) {
-          const nextIdx = (currentAssist.candidateIndex + 1) % currentAssist.candidates.length
-          setAssist({ ...currentAssist, text: currentAssist.candidates[nextIdx], candidateIndex: nextIdx })
-          return { ok: true, local: true }
-        }
-        const ordered = pinned
-          .map((text, idx) => ({ text, idx, recency: localPhraseRecency.get(normalizePhraseKey(text)) ?? 0 }))
-          .sort((a, b) => (b.recency - a.recency) || (a.idx - b.idx))
-          .map((e) => e.text)
-        const tkey0 = turnKeyOf(env)
-        clearTimer()
-        setAssist({
-          ...INITIAL_ASSIST,
-          status: 'offered',
-          text: ordered[0],
-          candidates: ordered,
-          sources: ordered.map(() => SOURCE_PINNED),
-          candidateIndex: 0,
-          matchedPrefix: '',
-          manualLocalPin: true,
-          suggestionId: `local-pin:${tkey0}`,
-          expiresAt: now() + OFFER_TTL_MS,
-          sessionId: env.sessionId,
-          turnId: '',
-          turnKey: tkey0,
-          completedEventSeq: 0,
-          contextRevision: env.contextRevision,
-          configRevision: configStore.getSnapshot().revision,
-          offerDraftRev: env.draftRev,
-          sessionVersion: coordinating() ? sessionStore.getSnapshot() : null,
-        })
-        return { ok: true, local: true }
-      }
-    }
-    const check = eligibility(env)
+      const check = eligibility(env)
       if (check.reason === 'session-state-unavailable' && sessionRead !== null) return
       // A host send transition can briefly freeze an otherwise eligible empty
       // composer after the completed turn appears. Keep the existing bounded
@@ -2280,6 +2234,7 @@ export function createClientRuntime(options) {
       }
       return false
     }
+    if (state.suggestionId.startsWith('local-pin:')) return state.candidates.length > 1
     if (state.candidates.length > 1) return true
     if (acceptedTurns.has(state.turnKey)) return false
     return (servedManual.get(state.turnKey) ?? 0) < manualLimit()
@@ -2297,6 +2252,7 @@ export function createClientRuntime(options) {
       }
       return 'none'
     }
+    if (state.suggestionId.startsWith('local-pin:')) return state.candidates.length > 1 ? 'local' : 'none'
     const total = state.candidates.length
     const used = servedManual.get(state.turnKey) ?? 0
     const limit = manualLimit()
@@ -2356,7 +2312,7 @@ export function createClientRuntime(options) {
           return { ok: true, local: true }
         }
         const ordered = pinned
-          .map((text, idx) => ({ text, idx, recency: localPhraseRecency.get(normalizePhraseKey(text)) ?? 0 }))
+          .map((text, idx) => ({ text, idx, recency: readLocalRecency(text) }))
           .sort((a, b) => (b.recency - a.recency) || (a.idx - b.idx))
           .map((e) => e.text)
         const tkey0 = turnKeyOf(env)
@@ -2632,18 +2588,19 @@ export function createClientRuntime(options) {
   /** Finalize a successful native insertion. */
   function markAccepted(offer) {
     if ((offer?.source === SOURCE_PINNED || offer?.source === SOURCE_HABIT) && typeof offer?.text === 'string') {
-      const k = normalizePhraseKey(offer.text)
-      if (k !== '') {
-        localPhraseRecency.delete(k)
-        localPhraseRecency.set(k, now())
-        while (localPhraseRecency.size > 100) localPhraseRecency.delete(localPhraseRecency.keys().next().value)
-      }
+      noteLocalRecency(offer.text)
     }
+    const prevAssist = assistStore.getSnapshot()
     if (typeof offer?.suggestionId === 'string' && offer.suggestionId.startsWith('local-pin:')) {
       // Pure 0ms local pinned-phrase autocomplete: never close the turn or emit Host terminal RPCs.
       clearTimer()
       setAssist({ ...INITIAL_ASSIST, status: 'idle', sessionId: offer.sessionId ?? '', turnKey: offer.turnKey, turnId: offer.turnId ?? '' })
       return
+    }
+    if (offer?.sent !== true && prevAssist.status === 'offered' && prevAssist.suggestionId === offer?.suggestionId) {
+      lastAcceptedOffer = { record: offerRecord(prevAssist), turnKey: offer.turnKey, at: now() }
+    } else {
+      lastAcceptedOffer = null
     }
     programmaticInsertTurnKey = offer.turnKey
     const opp = opportunities.get(offer.turnKey)
@@ -2824,6 +2781,7 @@ export function createClientRuntime(options) {
     stopSessionTracking()
     sessionHabitsBySession.clear()
     localPhraseRecency.clear()
+    lastAcceptedOffer = null
   }
 
   /**

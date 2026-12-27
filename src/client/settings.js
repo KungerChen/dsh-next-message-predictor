@@ -248,7 +248,11 @@ function createHelpComponent(react) {
         onClick: (event) => {
           event.preventDefault()
           event.stopPropagation()
-          setPinned((v) => !v)
+          setPinned((v) => {
+            const next = !v
+            if (!next) setHovered(false)
+            return next
+          })
         },
         onKeyDown: (event) => {
           if (event.key === 'Escape' && open) {
@@ -302,7 +306,7 @@ function createHelpComponent(react) {
                 ...(props.align === 'right' ? { right: '-10px' } : { left: '-10px' }),
                 zIndex: 30,
                 width: '300px',
-                maxWidth: '70vw',
+                maxWidth: 'min(300px, calc(100vw - 32px))',
                 padding: '8px 10px',
                 borderRadius: '8px',
                 border: '1px solid var(--dsw-alias-border-l2)',
@@ -743,7 +747,7 @@ export function createSettingsComponent(react, runtime, t) {
     }
 
     const onEnter = (action) => (event) => {
-      if (event.key === 'Enter') action()
+      if (event.key === 'Enter' && event.isComposing !== true && event.nativeEvent?.isComposing !== true && event.keyCode !== 229) action()
     }
 
     const help = (name, align, label) => h(NmpHelp, { name, text: tk(`help.${name}`), align, label })
@@ -1174,7 +1178,8 @@ export function createSettingsComponent(react, runtime, t) {
           parseShortcut(config.predictShortcut)?.shift !== true
             ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(`Shift+${keyLabel}`, 'k5'), t('settings.keyPrev'))
             : null,
-          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(formatDeckShortcut(), 'k6'), kbd(formatDirectDigitShortcut(), 'k7')),
+          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(formatDeckShortcut(), 'k6'), t('settings.keyDeck')),
+          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(formatDirectDigitShortcut(), 'k7'), t('settings.keyPick')),
         ),
       ),
     )
@@ -1379,7 +1384,7 @@ export function createSettingsComponent(react, runtime, t) {
           },
           onKeyDown: (event) => {
             // Enter that confirms an input-method composition is not "add".
-            if (event.key === 'Enter' && event.isComposing !== true && event.nativeEvent?.isComposing !== true) addPinned()
+            if (event.key === 'Enter' && event.isComposing !== true && event.nativeEvent?.isComposing !== true && event.keyCode !== 229) addPinned()
           },
         }),
         h(
@@ -2046,7 +2051,7 @@ export function createSettingsComponent(react, runtime, t) {
             t('settings.fakeSuggestion'),
             h(
               'div',
-              { style: { display: 'flex', gap: '8px', flex: 'none', width: '260px' } },
+              { style: { display: 'flex', gap: '8px', flex: 'none', width: 'min(260px, 55%)' } },
               h('input', {
                 type: 'text',
                 'data-nmp-setting': 'fakeSuggestion',

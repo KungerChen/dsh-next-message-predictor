@@ -451,4 +451,7 @@ export const NMP_LOCALE_DE = {
   "settings.mainPrefixCheckRoute": "Sitzungsmodell folgen (empfohlen)",
   "settings.keyPartial": "wortweise übernehmen",
   "settings.keyPrev": "vorheriger Vorschlag",
+  "settings.keyDeck": "Vorschlagsliste",
+  "settings.keyPick": "#1–5 wählen",
+  "reason.no-matching-candidate": "keine weiteren passenden Vorschläge für diese Eingabe",
 }
