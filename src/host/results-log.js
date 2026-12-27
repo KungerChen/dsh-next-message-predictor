@@ -174,6 +174,8 @@ function newResultsStore() {
     writeCount: 0,
     summaryCache: null,
     inflightSummary: null,
+    /** O(1) incremental rolling summary state hydrated on first clean scan and updated live on append. */
+    agg: null,
     queue: Promise.resolve(),
     lastCleanup: 0,
     initialized: false,
@@ -187,6 +189,7 @@ function newResultsStore() {
     recordingStatePromise: null,
     recordingStateError: false,
     recordingStatePending: false,
+    transientErrorSince: null,
     /** 空闲过期清理：全进程对同一文件只有一份定时器。 */
     pruneTimer: undefined,
     pruneTimerToken: undefined,
@@ -201,6 +204,7 @@ function normalizeResultsStore(store) {
   if (typeof store.bytes !== 'number') store.bytes = -1
   if (typeof store.writeCount !== 'number') store.writeCount = 0
   if (store.inflightSummary === undefined) store.inflightSummary = null
+  if (store.agg === undefined) store.agg = null
   if (store.queue == null || typeof store.queue.then !== 'function') store.queue = Promise.resolve()
   if (typeof store.lastCleanup !== 'number') store.lastCleanup = 0
   if (typeof store.initialized !== 'boolean') store.initialized = false
@@ -213,6 +217,7 @@ function normalizeResultsStore(store) {
   if (store.recordingStatePromise === undefined) store.recordingStatePromise = null
   if (typeof store.recordingStateError !== 'boolean') store.recordingStateError = false
   if (typeof store.recordingStatePending !== 'boolean') store.recordingStatePending = false
+  if (store.transientErrorSince === undefined) store.transientErrorSince = null
   if (typeof store.pruneAt !== 'number') store.pruneAt = Infinity
   if (typeof store.activeReaders !== 'number') store.activeReaders = 0
   return store
@@ -297,14 +302,25 @@ export function createResultsLog(options) {
           store.gaps = state.gaps
           store.rotateFailed = state.rotationFailing
           store.recordingStateError = false
+          if (store.transientErrorSince !== null) {
+            store.gaps.push([store.transientErrorSince, now()])
+            store.transientErrorSince = null
+            await saveRecordingState()
+          }
         } catch (error) {
           if (error.code === 'ENOENT') {
             store.recordingStateError = false
+            if (store.transientErrorSince !== null) {
+              store.gaps.push([store.transientErrorSince, now()])
+              store.transientErrorSince = null
+              await saveRecordingState()
+            }
           } else {
             // Unknown gap history must not be replaced with a healthy empty state.
             store.recordingStateError = true
-            // Transient Windows file-lock errors can recover on a later retry; don't cache the failure forever.
+            // Transient Windows file-lock errors can recover on a later retry; record gap on recovery.
             if (error.code === 'EBUSY' || error.code === 'EPERM' || error.code === 'EACCES') {
+              if (store.transientErrorSince === null) store.transientErrorSince = now()
               store.recordingStatePromise = null
             }
             logger('[next-message-predictor] results state unreadable; recording paused until repaired')
@@ -494,6 +510,7 @@ export function createResultsLog(options) {
           }
         }
         await renameWithRetry(filePath, destination)
+        store.agg = null
       }
       store.bytes = 0
       if (store.rotateFailed) {
@@ -521,15 +538,18 @@ export function createResultsLog(options) {
     }
   }
 
-  /** 追加一行；串行化（同一进程的实例共用一个队列）、失败只记日志。 */
+  /** 追加一行；串行化（同一进程的实例共用一个队列）、失败只记日志；同步 O(1) 增量折叠到内存聚合器。 */
   function append(record) {
     store.queue = store.queue
       .then(async () => {
         await mkdir(dir, { recursive: true })
-        const line = `${JSON.stringify({ t: now(), ...record })}\n`
+        const ts = now()
+        const writtenObj = { t: ts, ...record }
+        const line = `${JSON.stringify(writtenObj)}\n`
         const lineBytes = Buffer.byteLength(line)
         await rotateIfNeeded(lineBytes)
         if (store.recordingStateError || store.recordingStatePending || store.bytes + lineBytes > maxBytes * 2 || store.pausedSince !== null) {
+          store.agg = null
           if (!store.recordingStateError) await noteRecordingGap()
           return
         }
@@ -537,9 +557,20 @@ export function createResultsLog(options) {
         await appendFileWithRetry(filePath, line, 'utf8')
         store.bytes = Math.max(0, store.bytes) + lineBytes
         store.writeCount += 1
+        if (store.agg !== null) {
+          if (store.agg.scannedLines + 1 >= MAX_SUMMARY_LINES || ts < store.agg.windowStart || line.length > 4096) {
+            store.agg = null
+          } else {
+            foldLineIntoAggregator(store.agg.agg, writtenObj, store.agg.timeZone)
+            store.agg.scannedLines += 1
+            store.agg.currentSize += lineBytes
+            if (store.agg.oldestT === null || ts < store.agg.oldestT) store.agg.oldestT = ts
+          }
+        }
         if (store.activeReaders === 0) await cleanupOldFiles()
       })
       .catch(async (error) => {
+        store.agg = null
         logger(`[next-message-predictor] results append failed: ${error instanceof Error ? error.message : String(error)}`)
         await noteRecordingGap()
       })
@@ -914,13 +945,13 @@ export function createResultsLog(options) {
         continue
       }
       const rawLines = text.split('\n')
-      // Inspect first non-empty line timestamp so clock-skew/out-of-order files never trigger false early-stop!
+      // Inspect first non-empty line timestamp so clock-skew/out-of-order files (or corrupt head lines) never trigger false early-stop!
       let firstLineInWindow = false
       if (Number.isFinite(windowStart)) {
         for (let f = 0; f < rawLines.length; f += 1) {
           if (rawLines[f] === '') continue
-          const tm = /"t":(\d+)/u.exec(rawLines[f].slice(0, 80))
-          if (tm !== null && Number(tm[1]) >= windowStart) firstLineInWindow = true
+          const tm = /"t"\s*:\s*(\d+)/u.exec(rawLines[f].slice(0, 120))
+          if (tm === null || Number(tm[1]) >= windowStart) firstLineInWindow = true
           break
         }
       }
@@ -931,7 +962,7 @@ export function createResultsLog(options) {
         if (line === '') continue
         if (line.length > 4096) {
           if (Number.isFinite(windowStart)) {
-            const tm = /"t":(\d+)/u.exec(line.slice(0, 80))
+            const tm = /"t"\s*:\s*(\d+)/u.exec(line.slice(0, 120))
             if (tm !== null && Number(tm[1]) < windowStart) continue
           }
           result.droppedLines += 1
@@ -969,222 +1000,180 @@ export function createResultsLog(options) {
     return result
   }
 
-  /**
-   * 7 天汇总（PLAN O01）：展示率、采纳率、采纳后未修改率、弃权原因分布、
-   * P50/P95 延迟、日 token。只依赖哈希与分数，不含正文。
-   */
-  async function summary(days = 7) {
-    await store.queue
-    // Never touch store.bytes outside store.queue (prevents stat race with concurrent append).
-    await ensureRecordingStateLoaded()
-    const windowDays = Math.max(1, Math.min(30, Number(days) || 7))
-    const timeZone = getTimeZone()
-    // 设置页每次打开和点“刷新”都会要一次汇总；几秒内重复请求直接用上一次的结果。
-    const cache = store.summaryCache
-    if (cache !== null && cache.days === windowDays && cache.timeZone === timeZone && now() - cache.at < SUMMARY_CACHE_MS && cache.writes === store.writeCount) {
-      return cache.value
+  /** Create a fresh rolling summary aggregator (shared by full computeSummary and O(1) incremental append). */
+  function createAggregator(outsideOffers = new Set()) {
+    return {
+      outsideOffers,
+      offers: new Map(),
+      calls: new Map(),
+      outcomes: { shown: 0, accepted: 0, dismissed: 0, overwritten: 0, expired: 0, closed: 0 },
+      acceptedBySource: { model: 0, habit: 0, pinned: 0 },
+      abstainReasons: new Map(),
+      legacyLatencies: [],
+      dayTokens: new Map(),
+      orphanHashes: new Set(),
+      shownWithModel: 0,
+      shownMeasured: 0,
+      shownInferred: 0,
+      selectionUnknown: 0,
+      requests: 0,
+      offerRequests: 0,
+      localFallbacks: 0,
+      abstainRequests: 0,
+      unavailable: 0,
+      stale: 0,
+      cancelled: 0,
     }
-    const writesBefore = store.writeCount
-    const inflightKey = `${windowDays}\u0000${timeZone}\u0000${writesBefore}`
-    if (store.inflightSummary !== null && store.inflightSummary.key === inflightKey) {
-      return store.inflightSummary.promise
-    }
-    store.activeReaders += 1
-    const promise = (async () => {
-      try {
-        const value = await computeSummary(windowDays)
-        if (store.writeCount === writesBefore) {
-          store.summaryCache = { days: windowDays, timeZone, at: now(), writes: writesBefore, value }
-        }
-        return value
-      } finally {
-        store.activeReaders = Math.max(0, store.activeReaders - 1)
-        if (store.inflightSummary !== null && store.inflightSummary.promise === promise) {
-          store.inflightSummary = null
-        }
-      }
-    })()
-    store.inflightSummary = { key: inflightKey, promise }
-    return promise
   }
 
-  async function computeSummary(days) {
-    const windowStart = now() - days * 24 * 60 * 60 * 1000
-    // Valid offers can cross the boundary by at most their two-hour lifetime.
-    // Look back within that bound to distinguish intentional exclusion from missing data.
-    const read = await readAllLines(windowStart - PENDING_TTL_MS)
-    const lines = read.lines
-    const outsideOffers = new Set()
-    for (const line of lines) {
-      if (line?.kind === 'request' && line.outcome === 'offer' && typeof line.g === 'string' &&
-          Number.isFinite(line.t) && line.t < windowStart) outsideOffers.add(line.g)
-    }
-    /** @type {Map<string, object>} */
-    const offers = new Map()
-    /** @type {Map<string, object>} callHash -> deduplicated real call record */
-    const calls = new Map()
-    const outcomes = { shown: 0, accepted: 0, dismissed: 0, overwritten: 0, expired: 0, closed: 0 }
-    const acceptedBySource = { model: 0, habit: 0, pinned: 0 }
-    const abstainReasons = new Map()
-    const latencies = []
-    const dayTokens = new Map()
-    let shownWithModel = 0
-    let shownMeasured = 0
-    let shownInferred = 0
-    let selectionUnknown = 0
-    const markOfferShown = (entry, evidence = 'measured', line = null) => {
-      if (entry === undefined) return
-      if (!entry.shown) {
-        entry.shown = true
-        outcomes.shown += 1
-        if (entry.modelCount > 0) shownWithModel += 1
-        if (evidence === 'inferred') {
-          entry.shownEvidence = 'inferred'
-          shownInferred += 1
-        } else {
-          entry.shownEvidence = 'measured'
-          shownMeasured += 1
-        }
-      } else if (entry.shownEvidence === 'inferred' && evidence === 'measured') {
+  function markAggOfferShown(agg, entry, evidence = 'measured', line = null) {
+    if (entry === undefined) return
+    if (!entry.shown) {
+      entry.shown = true
+      agg.outcomes.shown += 1
+      if (entry.modelCount > 0) agg.shownWithModel += 1
+      if (evidence === 'inferred') {
+        entry.shownEvidence = 'inferred'
+        agg.shownInferred += 1
+      } else {
         entry.shownEvidence = 'measured'
-        shownInferred = Math.max(0, shownInferred - 1)
-        shownMeasured += 1
+        agg.shownMeasured += 1
       }
-      if (evidence === 'measured' && line !== null && Number.isInteger(line.index)) {
-        if (entry.firstShownIndex === null) {
-          entry.firstShownIndex = line.index
-          entry.firstShownSource = typeof line.source === 'string' ? line.source : null
-        }
-        if (line.source === 'model' && (line.origIndex === 0 || (line.origIndex === undefined && line.index === 0))) {
-          entry.modelFirstShown = true
-        }
+    } else if (entry.shownEvidence === 'inferred' && evidence === 'measured') {
+      entry.shownEvidence = 'measured'
+      agg.shownInferred = Math.max(0, agg.shownInferred - 1)
+      agg.shownMeasured += 1
+    }
+    if (evidence === 'measured' && line !== null && Number.isInteger(line.index)) {
+      if (entry.firstShownIndex === null) {
+        entry.firstShownIndex = line.index
+        entry.firstShownSource = typeof line.source === 'string' ? line.source : null
+      }
+      if (line.source === 'model' && (line.origIndex === 0 || (line.origIndex === undefined && line.index === 0))) {
+        entry.modelFirstShown = true
       }
     }
-    let requests = 0
-    let offerRequests = 0
-    let localFallbacks = 0
-    let abstainRequests = 0
-    let unavailable = 0
-    let stale = 0
-    let cancelled = 0
-    for (let index = 0; index < lines.length; index += 1) {
-      // 聚合阶段同样分批让出事件循环：5 万行的格式化/统计不能在 Host 主线程一口气跑完。
-      if (index > 0 && index % SUMMARY_YIELD_EVERY === 0) await new Promise((resolve) => setImmediate(resolve))
-      const line = lines[index]
-      if (line === null || typeof line !== 'object' || typeof line.t !== 'number' || line.t < windowStart) continue
-      if (line.kind === 'call' && typeof line.c === 'string') {
-        const existing = calls.get(line.c)
-        if (existing === undefined) {
-          calls.set(line.c, {
-            t: line.t,
-            provider: typeof line.provider === 'string' ? line.provider : '',
-            model: typeof line.model === 'string' ? line.model : '',
-            in: Number.isFinite(line.in) ? line.in : null,
-            inUncached: Number.isFinite(line.inUncached) ? line.inUncached : null,
-            cr: Number.isFinite(line.cr) ? line.cr : null,
-            cw: Number.isFinite(line.cw) ? line.cw : null,
-            out: Number.isFinite(line.out) ? line.out : null,
-            reasoning: Number.isFinite(line.reasoning) ? line.reasoning : null,
-            unknownUsage: line.unknownUsage === true,
-            latencyMs: Number.isFinite(line.latencyMs) ? line.latencyMs : null,
+  }
+
+  function foldLineIntoAggregator(agg, line, timeZone) {
+    if (line === null || typeof line !== 'object' || typeof line.t !== 'number') return
+    if (line.kind === 'call' && typeof line.c === 'string') {
+      const existing = agg.calls.get(line.c)
+      if (existing === undefined) {
+        agg.calls.set(line.c, {
+          t: line.t,
+          provider: typeof line.provider === 'string' ? line.provider : '',
+          model: typeof line.model === 'string' ? line.model : '',
+          in: Number.isFinite(line.in) ? line.in : null,
+          inUncached: Number.isFinite(line.inUncached) ? line.inUncached : null,
+          cr: Number.isFinite(line.cr) ? line.cr : null,
+          cw: Number.isFinite(line.cw) ? line.cw : null,
+          out: Number.isFinite(line.out) ? line.out : null,
+          reasoning: Number.isFinite(line.reasoning) ? line.reasoning : null,
+          unknownUsage: line.unknownUsage === true,
+          latencyMs: Number.isFinite(line.latencyMs) ? line.latencyMs : null,
+        })
+      } else {
+        for (const field of ['in', 'inUncached', 'cr', 'cw', 'out', 'reasoning']) {
+          if (existing[field] === null && Number.isFinite(line[field])) existing[field] = line[field]
+        }
+        if (existing.unknownUsage && line.unknownUsage === false) existing.unknownUsage = false
+      }
+    } else if (line.kind === 'request') {
+      agg.requests += 1
+      const provider = typeof line.provider === 'string' ? line.provider : ''
+      if (
+        (typeof line.c !== 'string' || line.c === '') &&
+        typeof line.latencyMs === 'number' && line.latencyMs > 0 && (line.outcome === 'offer' || line.outcome === 'abstain') &&
+        provider !== '' && provider !== 'habit' && provider !== 'fixed-test' && line.cached !== true
+      ) {
+        agg.legacyLatencies.push(line.latencyMs)
+      }
+      const day = dayKey(line.t, timeZone)
+      const dayEntry = agg.dayTokens.get(day) ?? { requests: 0, input: 0, output: 0, reasoning: 0 }
+      dayEntry.requests += 1
+      if (typeof line.c !== 'string' || line.c === '') {
+        dayEntry.input += Number(line.in) || 0
+        dayEntry.output += Number(line.out) || 0
+        dayEntry.reasoning += Number(line.reasoning) || 0
+      }
+      agg.dayTokens.set(day, dayEntry)
+      if (line.outcome === 'offer') {
+        if (agg.outsideOffers.has(line.g)) return
+        if (typeof line.g === 'string' && agg.offers.has(line.g)) return
+        agg.offerRequests += 1
+        if (line.fb === true) agg.localFallbacks += 1
+        if (typeof line.g === 'string') {
+          agg.orphanHashes.delete(line.g)
+          const legacyHabit = provider === 'habit'
+          agg.offers.set(line.g, {
+            shown: false,
+            shownEvidence: null,
+            firstShownIndex: null,
+            firstShownSource: null,
+            modelFirstShown: false,
+            disposition: null,
+            acceptedSource: null,
+            modelCount: Number.isInteger(line.nm) ? line.nm : legacyHabit ? 0 : 1,
+            defaultSource: legacyHabit ? 'habit' : Number.isInteger(line.nm) && line.nm === 0 ? (line.nh > 0 ? 'habit' : 'pinned') : 'model',
+            exact: null,
+            prefix: null,
+            edit: null,
+            scored: false,
           })
-        } else {
-          // Idempotent merge for late partial/complete updates on the same callId: fill only missing fields.
-          for (const field of ['in', 'inUncached', 'cr', 'cw', 'out', 'reasoning']) {
-            if (existing[field] === null && Number.isFinite(line[field])) existing[field] = line[field]
+        }
+      } else if (line.outcome === 'abstain') {
+        agg.abstainRequests += 1
+        const reason = typeof line.reason === 'string' && line.reason !== '' ? line.reason : 'unknown'
+        agg.abstainReasons.set(reason, (agg.abstainReasons.get(reason) ?? 0) + 1)
+      } else if (line.outcome === 'unavailable') agg.unavailable += 1
+      else if (line.outcome === 'stale') agg.stale += 1
+      else if (line.outcome === 'cancelled') agg.cancelled += 1
+    } else if ((line.kind === 'level' || line.kind === 'outcome') && line.event === 'shown' && typeof line.g === 'string') {
+      const entry = agg.offers.get(line.g)
+      if (entry !== undefined) {
+        markAggOfferShown(agg, entry, line.ev === 'inferred' ? 'inferred' : 'measured', line)
+      } else if (!agg.outsideOffers.has(line.g)) {
+        agg.orphanHashes.add(line.g)
+      }
+    } else if (line.kind === 'outcome' && typeof line.g === 'string' && typeof line.event === 'string') {
+      const entry = agg.offers.get(line.g)
+      if (entry !== undefined) {
+        const canSupersede = entry.disposition === null || (entry.disposition === 'overwritten' && (line.event === 'accepted' || line.event === 'dismissed'))
+        if (canSupersede) {
+          if (entry.disposition === 'overwritten') agg.outcomes.overwritten = Math.max(0, agg.outcomes.overwritten - 1)
+          entry.disposition = line.event
+          if (line.event in agg.outcomes) agg.outcomes[line.event] += 1
+          if (line.event === 'accepted') {
+            if (line.choiceUnknown === true) agg.selectionUnknown += 1
+            const source = SOURCES.includes(line.source) ? line.source : entry.defaultSource
+            entry.acceptedSource = source
+            agg.acceptedBySource[source] += 1
           }
-          if (existing.unknownUsage && line.unknownUsage === false) existing.unknownUsage = false
+          if (line.event === 'accepted' || line.event === 'dismissed') markAggOfferShown(agg, entry, 'inferred')
         }
-      } else if (line.kind === 'request') {
-        requests += 1
-        // 延迟只统计真正调用了模型的请求：优先按去重后的 call 记录统计（避免双窗口共享
-        // 生产重复计入同一延迟），仅对没有 `line.c` 的旧日志从 request 行回退采集，并排除 fixed-test。
-        const provider = typeof line.provider === 'string' ? line.provider : ''
-        if (
-          (typeof line.c !== 'string' || line.c === '') &&
-          typeof line.latencyMs === 'number' && line.latencyMs > 0 && (line.outcome === 'offer' || line.outcome === 'abstain') &&
-          provider !== '' && provider !== 'habit' && provider !== 'fixed-test' && line.cached !== true
-        ) {
-          latencies.push(line.latencyMs)
-        }
-        const day = dayKey(line.t, getTimeZone())
-        const dayEntry = dayTokens.get(day) ?? { requests: 0, input: 0, output: 0, reasoning: 0 }
-        dayEntry.requests += 1
-        // Only sum tokens from legacy request lines that have no linked unique `call` record (`line.c`).
-        if (typeof line.c !== 'string' || line.c === '') {
-          dayEntry.input += Number(line.in) || 0
-          dayEntry.output += Number(line.out) || 0
-          dayEntry.reasoning += Number(line.reasoning) || 0
-        }
-        dayTokens.set(day, dayEntry)
-        if (line.outcome === 'offer') {
-          if (outsideOffers.has(line.g)) continue
-          // The same suggestion handed to a second waiter or served from the cache is one offer, not two.
-          if (typeof line.g === 'string' && offers.has(line.g)) continue
-          offerRequests += 1
-          if (line.fb === true) localFallbacks += 1
-          if (typeof line.g === 'string') {
-            const legacyHabit = provider === 'habit'
-            offers.set(line.g, {
-              shown: false,
-              shownEvidence: null,
-              firstShownIndex: null,
-              firstShownSource: null,
-              modelFirstShown: false,
-              disposition: null,
-              acceptedSource: null,
-              // Older lines carry no counts: a habit offer of 0.4.x had no model candidate.
-              modelCount: Number.isInteger(line.nm) ? line.nm : legacyHabit ? 0 : 1,
-              defaultSource: legacyHabit ? 'habit' : Number.isInteger(line.nm) && line.nm === 0 ? (line.nh > 0 ? 'habit' : 'pinned') : 'model',
-              exact: null,
-              prefix: null,
-              edit: null,
-              scored: false,
-            })
-          }
-        } else if (line.outcome === 'abstain') {
-          abstainRequests += 1
-          const reason = typeof line.reason === 'string' && line.reason !== '' ? line.reason : 'unknown'
-          abstainReasons.set(reason, (abstainReasons.get(reason) ?? 0) + 1)
-        } else if (line.outcome === 'unavailable') unavailable += 1
-        else if (line.outcome === 'stale') stale += 1
-        else if (line.outcome === 'cancelled') cancelled += 1
-      } else if ((line.kind === 'level' || line.kind === 'outcome') && line.event === 'shown' && typeof line.g === 'string') {
-        // 0.2.x 把 “shown” 写成了 outcome 行；两种写法都按“已显示”统计，旧记录因此也能正确汇总。
-        markOfferShown(offers.get(line.g), line.ev === 'inferred' ? 'inferred' : 'measured', line)
-      } else if (line.kind === 'outcome' && typeof line.g === 'string' && typeof line.event === 'string') {
-        const entry = offers.get(line.g)
-        if (entry !== undefined) {
-          const canSupersede = entry.disposition === null || (entry.disposition === 'overwritten' && (line.event === 'accepted' || line.event === 'dismissed'))
-          if (canSupersede) {
-            if (entry.disposition === 'overwritten') outcomes.overwritten = Math.max(0, outcomes.overwritten - 1)
-            entry.disposition = line.event
-            if (line.event in outcomes) outcomes[line.event] += 1
-            if (line.event === 'accepted') {
-              if (line.choiceUnknown === true) {
-                selectionUnknown += 1
-              }
-              const source = SOURCES.includes(line.source) ? line.source : entry.defaultSource
-              entry.acceptedSource = source
-              acceptedBySource[source] += 1
-            }
-            // 采纳/隐藏若无前置 shown，只按推定显示补记，不冒充实测首显。
-            if (line.event === 'accepted' || line.event === 'dismissed') markOfferShown(entry, 'inferred')
-          }
-        }
-      } else if (line.kind === 'match' && typeof line.g === 'string') {
-        const entry = offers.get(line.g)
-        if (entry !== undefined && line.nomodel !== true) {
-          entry.scored = true
-          entry.exact = line.exact === true
-          entry.prefix = Number.isFinite(line.prefix) ? line.prefix : null
-          entry.edit = Number.isFinite(line.edit) ? line.edit : null
-        }
+      } else if (!agg.outsideOffers.has(line.g)) {
+        agg.orphanHashes.add(line.g)
+      }
+    } else if (line.kind === 'match' && typeof line.g === 'string') {
+      const entry = agg.offers.get(line.g)
+      if (entry !== undefined && line.nomodel !== true) {
+        entry.scored = true
+        entry.exact = line.exact === true
+        entry.prefix = Number.isFinite(line.prefix) ? line.prefix : null
+        entry.edit = Number.isFinite(line.edit) ? line.edit : null
+      } else if (entry === undefined && !agg.outsideOffers.has(line.g)) {
+        agg.orphanHashes.add(line.g)
       }
     }
-    // Add deduplicated real-call token usage into dayTokens & callUsage (R39, R40).
+  }
+
+  function finalizeSummary(agg, days, windowStart, timeZone, readMeta) {
+    const latencies = [...agg.legacyLatencies]
+    const dayTokens = new Map()
+    for (const [d, e] of agg.dayTokens) dayTokens.set(d, { ...e })
     const callUsage = {
-      calls: calls.size,
+      calls: agg.calls.size,
       input: 0,
       nonCachedInput: 0,
       cacheRead: 0,
@@ -1194,11 +1183,11 @@ export function createResultsLog(options) {
       unknownCalls: 0,
       cacheFieldKnownCalls: 0,
     }
-    for (const call of calls.values()) {
+    for (const call of agg.calls.values()) {
       if (typeof call.latencyMs === 'number' && call.latencyMs > 0 && call.provider !== '' && call.provider !== 'habit' && call.provider !== 'fixed-test') {
         latencies.push(call.latencyMs)
       }
-      const day = dayKey(call.t, getTimeZone())
+      const day = dayKey(call.t, timeZone)
       const dayEntry = dayTokens.get(day) ?? { requests: 0, input: 0, output: 0, reasoning: 0 }
       dayEntry.input += call.in ?? 0
       dayEntry.output += call.out ?? 0
@@ -1213,65 +1202,55 @@ export function createResultsLog(options) {
       if (call.unknownUsage) callUsage.unknownCalls += 1
       if (call.cr !== null || call.cw !== null) callUsage.cacheFieldKnownCalls += 1
     }
-    // D02=A：已确认在窗口外生成的建议正常排除；无法找到生成记录的事件仍标为不完整。
-    const orphanHashes = new Set()
-    for (const line of lines) {
-      if (line === null || typeof line !== 'object' || typeof line.t !== 'number' || line.t < windowStart) continue
-      if (line.kind !== 'level' && line.kind !== 'outcome' && line.kind !== 'match') continue
-      if (typeof line.g !== 'string' || offers.has(line.g) || outsideOffers.has(line.g)) continue
-      orphanHashes.add(line.g)
-    }
-    const sortedLatencies = [...latencies].sort((a, b) => a - b)
+    const sortedLatencies = latencies.sort((a, b) => a - b)
     const percentile = (p) => {
       if (sortedLatencies.length === 0) return null
       const index = Math.min(sortedLatencies.length - 1, Math.max(0, Math.ceil((p / 100) * sortedLatencies.length) - 1))
       return sortedLatencies[index]
     }
-    // Only the model's own suggestions: a phrase of the user's that was accepted says nothing about the model.
-    const acceptedWithMatch = [...offers.values()].filter((entry) => entry.acceptedSource === 'model' && entry.scored)
+    const acceptedWithMatch = [...agg.offers.values()].filter((entry) => entry.acceptedSource === 'model' && entry.scored)
     const acceptedUnaltered = acceptedWithMatch.filter((entry) => entry.exact === true).length
     const matchedPrefixes = acceptedWithMatch.map((entry) => entry.prefix).filter((value) => typeof value === 'number')
     const recordingPaused = store.pausedSince !== null || store.recordingStateError === true || store.recordingStatePending === true
     const recordingGaps = recordingPaused || store.gaps.some(gap => gap[1] >= windowStart)
+    const orphanCount = agg.orphanHashes.size
     return {
       windowDays: days,
       generatedAt: now(),
       file: '<DSH_HOME>/next-message-predictor/events.jsonl',
-      // 不完整状态：截断、读取/轮换失败、未知关联，以及窗口内的记录缺口。
-      partial: read.partial,
-      scannedLines: read.scannedLines,
-      droppedLines: read.droppedLines,
-      unreadableFiles: read.unreadableFiles,
-      orphanEvents: orphanHashes.size,
+      partial: readMeta.partial,
+      scannedLines: readMeta.scannedLines,
+      droppedLines: readMeta.droppedLines,
+      unreadableFiles: readMeta.unreadableFiles,
+      orphanEvents: orphanCount,
       rotationFailing: store.rotateFailed === true,
       recordingPaused,
       recordingGaps,
       recordingStateError: store.recordingStateError === true || store.recordingStatePending === true,
-      incomplete: read.partial || read.unreadableFiles > 0 || orphanHashes.size > 0 || store.rotateFailed === true || recordingGaps,
-      requests,
-      offers: offerRequests,
-      localFallbacks,
-      abstains: abstainRequests,
-      unavailable,
-      stale,
-      cancelled,
-      shown: outcomes.shown,
-      shownWithModel,
-      shownMeasured,
-      shownInferred,
-      modelFirstShownCount: [...offers.values()].filter((entry) => entry.modelFirstShown === true).length,
-      selectionUnknown,
-      callCount: calls.size,
+      incomplete: readMeta.partial || readMeta.unreadableFiles > 0 || orphanCount > 0 || store.rotateFailed === true || recordingGaps,
+      requests: agg.requests,
+      offers: agg.offerRequests,
+      localFallbacks: agg.localFallbacks,
+      abstains: agg.abstainRequests,
+      unavailable: agg.unavailable,
+      stale: agg.stale,
+      cancelled: agg.cancelled,
+      shown: agg.outcomes.shown,
+      shownWithModel: agg.shownWithModel,
+      shownMeasured: agg.shownMeasured,
+      shownInferred: agg.shownInferred,
+      modelFirstShownCount: [...agg.offers.values()].filter((entry) => entry.modelFirstShown === true).length,
+      selectionUnknown: agg.selectionUnknown,
+      callCount: agg.calls.size,
       callUsage,
-      accepted: outcomes.accepted,
-      acceptedBySource,
-      dismissed: outcomes.dismissed,
-      overwritten: outcomes.overwritten,
-      expired: outcomes.expired,
-      closed: outcomes.closed,
-      showRate: offerRequests === 0 ? null : Math.round((outcomes.shown / offerRequests) * 1000) / 10,
-      // Model suggestions only: accepted model candidates over shown offers that had one.
-      acceptRate: shownWithModel === 0 ? null : Math.round((acceptedBySource.model / shownWithModel) * 1000) / 10,
+      accepted: agg.outcomes.accepted,
+      acceptedBySource: { ...agg.acceptedBySource },
+      dismissed: agg.outcomes.dismissed,
+      overwritten: agg.outcomes.overwritten,
+      expired: agg.outcomes.expired,
+      closed: agg.outcomes.closed,
+      showRate: agg.offerRequests === 0 ? null : Math.round((agg.outcomes.shown / agg.offerRequests) * 1000) / 10,
+      acceptRate: agg.shownWithModel === 0 ? null : Math.round((agg.acceptedBySource.model / agg.shownWithModel) * 1000) / 10,
       acceptedUnalteredRate: acceptedWithMatch.length === 0 ? null : Math.round((acceptedUnaltered / acceptedWithMatch.length) * 1000) / 10,
       averagePrefixChars: matchedPrefixes.length === 0
         ? null
@@ -1279,11 +1258,167 @@ export function createResultsLog(options) {
       latencyP50: percentile(50),
       latencyP95: percentile(95),
       tokenDays: [...dayTokens.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([day, entry]) => ({ day, ...entry })),
-      abstainReasons: [...abstainReasons.entries()]
+      abstainReasons: [...agg.abstainReasons.entries()]
         .sort((a, b) => b[1] - a[1])
         .slice(0, 10)
         .map(([reason, count]) => ({ reason, count })),
     }
+  }
+
+  async function probeDiskFingerprint(windowStart) {
+    let names = []
+    try {
+      names = await readdir(dir)
+    } catch {
+      return null
+    }
+    const rotated = []
+    for (const name of names) {
+      if (!/^events\..+\.jsonl$/u.test(name)) continue
+      const rotatedAt = rotationTime(name)
+      if (rotatedAt !== null && rotatedAt < windowStart - PENDING_TTL_MS) continue
+      rotated.push(name)
+    }
+    rotated.sort()
+    let currentSize = 0
+    let currentIno = null
+    try {
+      const info = await statWithRetry(filePath)
+      currentSize = info.size
+      currentIno = info.ino
+    } catch (error) {
+      if (error?.code !== 'ENOENT') return null
+    }
+    return { rotatedKey: rotated.join('\u0000'), currentSize, currentIno }
+  }
+
+  /**
+   * 7 天汇总（PLAN O01）：展示率、采纳率、采纳后未修改率、弃权原因分布、
+   * P50/P95 延迟、日 token。只依赖哈希与分数，不含正文。
+   * 支持 O(1) 增量滚动聚合（仅在外部改写、轮换或窗口漂移时才回退全量扫盘）。
+   */
+  async function summary(days = 7) {
+    await store.queue
+    // Never touch store.bytes outside store.queue (prevents stat race with concurrent append).
+    await ensureRecordingStateLoaded()
+    const windowDays = Math.max(1, Math.min(30, Number(days) || 7))
+    const timeZone = getTimeZone()
+    // 设置页每次打开和点“刷新”都会要一次汇总；几秒内重复请求在文件指纹未变时直接用缓存。
+    const cache = store.summaryCache
+    if (cache !== null && cache.days === windowDays && cache.timeZone === timeZone && now() - cache.at < SUMMARY_CACHE_MS && cache.writes === store.writeCount) {
+      let cacheFresh = true
+      if (cache.fp !== undefined) {
+        let curSize = 0
+        let curIno = null
+        try {
+          const info = await statWithRetry(filePath)
+          curSize = info.size
+          curIno = info.ino
+        } catch (error) {
+          if (error?.code !== 'ENOENT') cacheFresh = false
+        }
+        if (cacheFresh && (curSize !== cache.fp.currentSize || curIno !== cache.fp.currentIno)) {
+          cacheFresh = false
+          store.summaryCache = null
+          store.agg = null
+        }
+      }
+      if (cacheFresh) return cache.value
+    }
+    const writesBefore = store.writeCount
+    const inflightKey = `${windowDays}\u0000${timeZone}\u0000${writesBefore}`
+    if (store.inflightSummary !== null && store.inflightSummary.key === inflightKey) {
+      return store.inflightSummary.promise
+    }
+    store.activeReaders += 1
+    const promise = (async () => {
+      try {
+        const windowStartNow = now() - windowDays * 24 * 60 * 60 * 1000
+        const inc = store.agg
+        if (
+          inc !== null &&
+          inc.days === windowDays &&
+          inc.timeZone === timeZone &&
+          (inc.oldestT === null || inc.oldestT >= windowStartNow)
+        ) {
+          const fp = await probeDiskFingerprint(windowStartNow)
+          if (
+            fp !== null &&
+            fp.rotatedKey === inc.rotatedKey &&
+            fp.currentSize === inc.currentSize &&
+            fp.currentIno === inc.currentIno &&
+            store.writeCount === writesBefore
+          ) {
+            const value = finalizeSummary(inc.agg, windowDays, windowStartNow, timeZone, {
+              partial: false,
+              scannedLines: inc.scannedLines,
+              droppedLines: 0,
+              unreadableFiles: 0,
+            })
+            store.summaryCache = { days: windowDays, timeZone, at: now(), writes: writesBefore, fp: { currentSize: fp.currentSize, currentIno: fp.currentIno }, value }
+            return value
+          }
+          store.agg = null
+        }
+        const value = await computeSummary(windowDays, timeZone)
+        if (store.writeCount === writesBefore) {
+          const fp = store.agg !== null
+            ? { currentSize: store.agg.currentSize, currentIno: store.agg.currentIno }
+            : undefined
+          store.summaryCache = { days: windowDays, timeZone, at: now(), writes: writesBefore, fp, value }
+        }
+        return value
+      } finally {
+        store.activeReaders = Math.max(0, store.activeReaders - 1)
+        if (store.inflightSummary !== null && store.inflightSummary.promise === promise) {
+          store.inflightSummary = null
+        }
+      }
+    })()
+    store.inflightSummary = { key: inflightKey, promise }
+    return promise
+  }
+
+  async function computeSummary(days, timeZone = getTimeZone()) {
+    const windowStart = now() - days * 24 * 60 * 60 * 1000
+    const writesAtStart = store.writeCount
+    // Valid offers can cross the boundary by at most their two-hour lifetime.
+    // Look back within that bound to distinguish intentional exclusion from missing data.
+    const read = await readAllLines(windowStart - PENDING_TTL_MS)
+    const lines = read.lines
+    const outsideOffers = new Set()
+    for (const line of lines) {
+      if (line?.kind === 'request' && line.outcome === 'offer' && typeof line.g === 'string' &&
+          Number.isFinite(line.t) && line.t < windowStart) outsideOffers.add(line.g)
+    }
+    const agg = createAggregator(outsideOffers)
+    let oldestT = null
+    for (let index = 0; index < lines.length; index += 1) {
+      // 聚合阶段同样分批让出事件循环：5 万行的格式化/统计不能在 Host 主线程一口气跑完。
+      if (index > 0 && index % SUMMARY_YIELD_EVERY === 0) await new Promise((resolve) => setImmediate(resolve))
+      const line = lines[index]
+      if (line === null || typeof line !== 'object' || typeof line.t !== 'number' || line.t < windowStart) continue
+      if (oldestT === null || line.t < oldestT) oldestT = line.t
+      foldLineIntoAggregator(agg, line, timeZone)
+    }
+    // Hydrate O(1) incremental aggregator when scan was complete, clean, and no concurrent write raced.
+    if (!read.partial && read.unreadableFiles === 0 && read.scannedLines < MAX_SUMMARY_LINES - 500 && store.writeCount === writesAtStart) {
+      const fp = await probeDiskFingerprint(windowStart)
+      if (fp !== null && store.writeCount === writesAtStart) {
+        store.agg = {
+          days,
+          timeZone,
+          windowStart,
+          oldestT,
+          rotatedKey: fp.rotatedKey,
+          currentSize: fp.currentSize,
+          currentIno: fp.currentIno,
+          scannedLines: read.scannedLines,
+          agg,
+        }
+      }
+    }
+    return finalizeSummary(agg, days, windowStart, timeZone, read)
   }
 
   // 共享 store 里可能已有待匹配建议（插件重载）：构造时重新武装空闲清理。

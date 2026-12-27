@@ -178,6 +178,8 @@ export function apply(ctx, rawConfig) {
     // 保存设置会让宿主在同一进程里重新 apply 本插件：新旧实例共用一份账本状态，
     // 旧实例还在进行的调用照常结算，不会被新实例当作上一个进程遗留的预留。
     shareWithinProcess: true,
+    // 生产环境合并 settle + markShown 为 150ms 异步落盘检查点，消除每次模型响应后 20–60ms 磁盘 fsync 阻塞。
+    deferSettlePersist: true,
   })
 
   const service = createPredictorService({
@@ -266,6 +268,7 @@ export function apply(ctx, rawConfig) {
       for (const timer of prewarmTimers.values()) clearTimeout(timer)
       prewarmTimers.clear()
       service.dispose()
+      void ledger.flush().catch(() => {})
     },
     'next-message-predictor: service',
   )

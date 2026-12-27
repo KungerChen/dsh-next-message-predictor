@@ -286,6 +286,7 @@ function newStore() {
     persistError: '',
     /** 有已结算但还没落盘的状态（重试写盘只写盘，不重复累加用量）。 */
     persistPending: false,
+    deferTimer: undefined,
     modelPaused: false,
     pausePromise: null,
     pausePersistError: '',
@@ -303,6 +304,7 @@ function normalizeLedgerStore(store) {
   if (typeof store.persistFailed !== 'boolean') store.persistFailed = false
   if (typeof store.persistError !== 'string') store.persistError = ''
   if (typeof store.persistPending !== 'boolean') store.persistPending = false
+  if (store.deferTimer === undefined) store.deferTimer = undefined
   if (typeof store.modelPaused !== 'boolean') store.modelPaused = false
   if (store.pausePromise === undefined) store.pausePromise = null
   if (typeof store.pausePersistError !== 'string') store.pausePersistError = ''
@@ -344,9 +346,32 @@ export function createPersistentLedger(options) {
     ? options.getLimits
     : () => ({ dailyRequestLimit: 200, dailyTokenBudget: 500000 })
   const logger = typeof options.logger === 'function' ? options.logger : () => {}
+  const deferSettlePersist = options.deferSettlePersist === true
+  const settlePersistDelayMs = Number.isFinite(Number(options.settlePersistDelayMs)) && Number(options.settlePersistDelayMs) >= 0
+    ? Number(options.settlePersistDelayMs)
+    : 150
   const filePath = join(homeDir, 'next-message-predictor', 'ledger.json')
   const pausePath = join(homeDir, 'next-message-predictor', 'ledger-paused.json')
   const store = options.shareWithinProcess === true ? sharedStore(filePath) : newStore()
+
+  function cancelDeferredPersist() {
+    if (store.deferTimer !== undefined) {
+      clearTimeout(store.deferTimer)
+      store.deferTimer = undefined
+    }
+  }
+
+  function scheduleDeferredPersist() {
+    store.persistPending = true
+    if (store.deferTimer !== undefined) return
+    store.deferTimer = setTimeout(() => {
+      store.deferTimer = undefined
+      if (store.persistPending !== true || store.modelPaused === true) return
+      const p = store.mutations.then(() => persist())
+      store.mutations = p.catch(() => {})
+    }, settlePersistDelayMs)
+    store.deferTimer?.unref?.()
+  }
 
   function ensurePauseLoaded() {
     if (store.pausePromise != null) return store.pausePromise
@@ -573,6 +598,7 @@ export function createPersistentLedger(options) {
    * rename 元数据在物理掉电下都具备保证（Windows/Linux 均由 rename 提供原子替换）。
    */
   async function persist() {
+    cancelDeferredPersist()
     try {
       await writeJsonAtomic(filePath, { ...store.state, schemaVersion: SCHEMA_VERSION, updatedAt: now() })
       store.persistFailed = false
@@ -806,7 +832,7 @@ export function createPersistentLedger(options) {
       if (backupKey !== undefined && backupKey !== null) store.reserveBackups.delete(backupKey)
       return false
     }
-    await flushPendingPersist()
+    if (!deferSettlePersist) await flushPendingPersist()
     const state = store.state
     const backup = store.reserveBackups.get(backupKey)
     const day = (typeof backup?.day === 'string' && backup.day !== '' ? backup.day : null) ?? input?.day ?? today()
@@ -842,6 +868,10 @@ export function createPersistentLedger(options) {
       }
       entry.requests = Math.max(0, entry.requests - 1)
       entry.reservedTokens = Math.max(0, entry.reservedTokens - reserved)
+      if (deferSettlePersist) {
+        scheduleDeferredPersist()
+        return true
+      }
       const undone = await persist()
       if (undone === false) store.persistPending = true
       return undone
@@ -859,6 +889,12 @@ export function createPersistentLedger(options) {
     entry.reasoningTokens += charge.reasoningTokens
     entry.estimatedTokens += charge.estimatedTokens
     if (charge.estimated) entry.unknownUsage += 1
+    // When deferSettlePersist is enabled (production Host), commit in-memory immediately and coalesce
+    // settle + subsequent markShown into 1 background fsync (eliminates 20-60ms post-LLM stall!).
+    if (deferSettlePersist) {
+      scheduleDeferredPersist()
+      return true
+    }
     // 实际用量已经发生：写盘失败时保留内存结算，标记未落盘，后续串行操作重试写出；
     // 不回滚实际结算，避免丢掉刚拿到的用量。
     const saved = await persist()
@@ -910,7 +946,7 @@ export function createPersistentLedger(options) {
       ledgerError: store.loadError,
       modelPaused: store.modelPaused === true,
       pausePersistError: store.pausePersistError || '',
-      persistPending: store.persistPending === true,
+      persistPending: store.persistPending === true && store.deferTimer === undefined,
       persistError: store.persistError,
       file: '<DSH_HOME>/next-message-predictor/ledger.json',
     }
@@ -920,13 +956,32 @@ export function createPersistentLedger(options) {
   async function markShown(dispatchKey) {
     await ensureLoaded()
     if (store.modelPaused === true) return false
-    await flushPendingPersist()
     const record = store.state.dispatches[dispatchKey]
-    if (record === undefined || record.shown === true) return false
+    if (record === undefined || record.shown === true) {
+      if (!deferSettlePersist) await flushPendingPersist()
+      return false
+    }
     record.shown = true
+    if (deferSettlePersist) {
+      scheduleDeferredPersist()
+      return true
+    }
+    await flushPendingPersist()
     const ok = await persist()
     if (ok === false) store.persistPending = true
     return ok !== false
+  }
+
+  /** Force any coalesced background settlement / markShown checkpoint to disk immediately. */
+  async function flush() {
+    cancelDeferredPersist()
+    const pending = store.mutations.then(async () => {
+      if (store.persistPending === true && store.modelPaused !== true) {
+        await persist()
+      }
+    })
+    store.mutations = pending.catch(() => {})
+    await pending
   }
 
   /** 所有派发键（诊断用，不含正文）。 */
@@ -947,7 +1002,7 @@ export function createPersistentLedger(options) {
     usedTokensToday,
     snapshot,
     dispatchKeys,
-    flush: () => store.mutations,
+    flush,
     filePath,
   }
 }

@@ -176,11 +176,13 @@ export function createRequestRegistry(options = {}) {
       detached = true
       signal?.removeEventListener('abort', cancel)
       if (production.waiters.delete(cancel)) {
-        if (!passive) production.foregroundWaiters = Math.max(0, production.foregroundWaiters - 1)
-        if (viewId !== '') {
-          const left = (production.waiterViews.get(viewId) ?? 1) - 1
-          if (left <= 0) production.waiterViews.delete(viewId)
-          else production.waiterViews.set(viewId, left)
+        if (!passive) {
+          production.foregroundWaiters = Math.max(0, production.foregroundWaiters - 1)
+          if (viewId !== '') {
+            const left = (production.waiterViews.get(viewId) ?? 1) - 1
+            if (left <= 0) production.waiterViews.delete(viewId)
+            else production.waiterViews.set(viewId, left)
+          }
         }
       }
       group.waiters.delete(cancel)
@@ -205,8 +207,10 @@ export function createRequestRegistry(options = {}) {
       return true
     }
     production.waiters.add(cancel)
-    if (!passive) production.foregroundWaiters += 1
-    if (viewId !== '') production.waiterViews.set(viewId, (production.waiterViews.get(viewId) ?? 0) + 1)
+    if (!passive) {
+      production.foregroundWaiters += 1
+      if (viewId !== '') production.waiterViews.set(viewId, (production.waiterViews.get(viewId) ?? 0) + 1)
+    }
     group.waiters.add(cancel)
     if (signal?.aborted) cancel()
     else signal?.addEventListener('abort', cancel, { once: true })

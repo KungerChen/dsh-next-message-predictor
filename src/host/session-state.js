@@ -26,7 +26,7 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
   const tracked = new Map()
   const invalidatedEpochs = new Map()
   const offerEpochs = new Map()
-  const revokedIds = new Set()
+  const revokedIds = new Map()
   let anySessionInvalidated = false
   const offerLimit = Number.isInteger(maxActiveOffers) && maxActiveOffers > 0 ? maxActiveOffers : MAX_ACTIVE_OFFER_GROUPS
   const origRegister = typeof state.registerOffer === 'function' ? state.registerOffer.bind(state) : null
@@ -35,20 +35,27 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
   const origSendableOffer = typeof state.sendableOffer === 'function' ? state.sendableOffer.bind(state) : null
   const origClaimSend = typeof state.claimSend === 'function' ? state.claimSend.bind(state) : null
   const origFinishOffer = typeof state.finishOffer === 'function' ? state.finishOffer.bind(state) : null
-  const markRevoked = (suggestionId) => {
-    revokedIds.add(suggestionId)
+  const markRevoked = (suggestionId, expiresAt) => {
+    const exp = typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? Math.max(expiresAt, now() + OFFER_TTL_MS) : now() + OFFER_TTL_MS
+    revokedIds.delete(suggestionId)
+    revokedIds.set(suggestionId, exp)
     while (revokedIds.size > MAX_TERMINALS) {
       revokedIds.delete(revokedIds.keys().next().value)
     }
   }
   const isInvalidated = (suggestionId, sessionId) => {
-    if (revokedIds.has(suggestionId)) return true
+    const revokedExp = revokedIds.get(suggestionId)
+    if (revokedExp !== undefined) {
+      if (revokedExp > now()) return true
+      revokedIds.delete(suggestionId)
+    }
     const stamped = offerEpochs.get(suggestionId)
     if (stamped === undefined) {
       if (typeof sessionId === 'string' && sessionId !== '') return (invalidatedEpochs.get(sessionId) ?? 0) > 0
       if (!anySessionInvalidated) return false
-      // When origIsOfferValid exists, probe invalidated sessions directly so unrelated sessions are never collaterally killed.
+      // O(1) short-circuit: if base state already says invalid, skip scanning invalidatedEpochs.
       if (origIsOfferValid !== null) {
+        if (origIsOfferValid(suggestionId) !== true) return true
         for (const sid of invalidatedEpochs.keys()) {
           if (origIsOfferValid(suggestionId, sid) === true) return true
         }
@@ -67,6 +74,9 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
     }
     for (const [id, entry] of offerEpochs) {
       if (entry.expiresAt <= ts) offerEpochs.delete(id)
+    }
+    for (const [id, exp] of revokedIds) {
+      if (exp <= ts) revokedIds.delete(id)
     }
   }
   let legacyProbeTested = false
@@ -115,9 +125,10 @@ export function upgradeSessionState(state, { now = Date.now, maxActiveOffers = M
         while (tracked.size >= offerLimit) {
           const oldestId = tracked.keys().next().value
           if (oldestId === undefined) break
+          const oldestEntry = tracked.get(oldestId)
           tracked.delete(oldestId)
           offerEpochs.delete(oldestId)
-          markRevoked(oldestId)
+          markRevoked(oldestId, oldestEntry?.expiresAt)
         }
         while (offerEpochs.size >= MAX_TERMINALS) {
           const oldestEpochId = offerEpochs.keys().next().value

@@ -378,8 +378,11 @@ export function createPredictorService(options) {
     }
     clearPrewarm(sessionId)
     const ac = new AbortController()
-    const timeoutSig = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(4000) : undefined
-    const prewarmSignal = timeoutSig === undefined ? ac.signal : AbortSignal.any([ac.signal, timeoutSig])
+    let prewarmTimer
+    const prewarmTimeoutAc = new AbortController()
+    prewarmTimer = setTimeout(() => { prewarmTimeoutAc.abort() }, 4000)
+    prewarmTimer?.unref?.()
+    const prewarmSignal = AbortSignal.any([ac.signal, prewarmTimeoutAc.signal])
     const basePromptOptions = { candidates: 1, variant: strat.promptVariant, maxChars: strat.maxPromptChars }
     const longOutputFloor = (Number(config.maxSuggestionGraphemes) || 60) > 60
       ? Math.min(512, Math.ceil((Number(config.maxSuggestionGraphemes) || 60) * 1.6))
@@ -395,6 +398,7 @@ export function createPredictorService(options) {
       revision: rev,
       strategyKey,
       maxOutputTokens: callConfig.maxOutputTokens,
+      prepRouteKey: '',
       ac,
       contextPromise: null,
       prepPromise: null,
@@ -406,6 +410,8 @@ export function createPredictorService(options) {
     const prepPromise = new Promise((resolve) => { resolvePrep = resolve })
     record.contextPromise = contextPromise
     record.prepPromise = prepPromise
+    // Register in prewarmInflight BEFORE launching async IIFE so immediate sync completion/rejection never leaks a settled entry.
+    prewarmInflight.set(sessionId, record)
     const promise = (async () => {
       let eagerAbort = null
       const abortEager = () => {
@@ -462,14 +468,17 @@ export function createPredictorService(options) {
           abortEager()
           emitContext(null); emitPrep(null); return null
         }
+        const resolvedRoute = modelProvider.resolveRoute(config, context.modelSelection)
+        record.prepRouteKey = resolvedRoute.ok === true
+          ? `${resolvedRoute.provider}\u0000${resolvedRoute.model}\u0000${resolvedRoute.reasoningEffort ?? ''}`
+          : ''
         // Release context immediately to any waiting manual/auto request before slow route prepare finishes!
         emitContext({ context, expiresAt: now() + PREWARM_TTL_MS })
-        const resolvedRoute = modelProvider.resolveRoute(config, context.modelSelection)
         let preparedHandle = null
         let route = resolvedRoute.ok === true ? resolvedRoute : null
         let modelWindow = 0
         if (resolvedRoute.ok === true && typeof modelProvider?.prepareOnly === 'function') {
-          const resolvedKey = `${resolvedRoute.provider}\u0000${resolvedRoute.model}\u0000${resolvedRoute.reasoningEffort ?? ''}`
+          const resolvedKey = record.prepRouteKey
           let prep = null
           if (eagerPrep !== null && eagerRouteKey === resolvedKey) {
             prep = await eagerPrep
@@ -527,13 +536,13 @@ export function createPredictorService(options) {
       } catch {
         emitContext(null); emitPrep(null); return null
       } finally {
+        clearTimeout(prewarmTimer)
         abortEager()
         emitContext(null); emitPrep(null)
         if (prewarmInflight.get(sessionId) === record) prewarmInflight.delete(sessionId)
       }
     })()
     record.promise = promise
-    prewarmInflight.set(sessionId, record)
     return promise.then((entry) => entry !== null)
   }
 
@@ -905,6 +914,7 @@ export function createPredictorService(options) {
       prewarmHit = null
     }
     let prewarmPrepPromise = null
+    let prewarmPrepRouteKey = ''
     if (prewarmHit === null) {
       const inflightPrewarm = prewarmInflight.get(request.anchor.sessionId)
       if (
@@ -934,6 +944,7 @@ export function createPredictorService(options) {
           }
           if (inflightPrewarm.maxOutputTokens === callConfig.maxOutputTokens) {
             prewarmPrepPromise = inflightPrewarm.prepPromise
+            prewarmPrepRouteKey = inflightPrewarm.prepRouteKey ?? ''
           }
         }
       }
@@ -1032,25 +1043,24 @@ export function createPredictorService(options) {
       prefixReuseRatio: typeof context.prefixReuseRatio === 'number' && context.prefixReuseRatio > 0 ? context.prefixReuseRatio : undefined,
     })
     // 2) 路由锁定 + 完整预算终检（N05 / N08：预留前获取最终路由与真实模板/手动历史开销）。
-    // Re-read live session selection if in session mode so mid-window model switches never reuse a stale prewarm route/handle.
+    // Re-read live session selection unconditionally (both session AND fixed modes, so fixed-mode fallback-session also sees live model switches).
     let liveSelection = context.modelSelection
-    if (config.modelMode === 'session') {
-      try {
-        const liveSess = getSession(request.anchor.sessionId)
-        const reqCtx = typeof liveSess?.requestContext === 'function' ? liveSess.requestContext() : null
-        const p = reqCtx?.provider ?? reqCtx?.modelSelection?.provider
-        const m = reqCtx?.model ?? reqCtx?.modelSelection?.model
-        if (typeof p === 'string' && p !== '' && p !== 'deepseek-chat-export' && typeof m === 'string' && m !== '') {
-          liveSelection = { provider: p, model: m }
-        }
-      } catch { /* keep context.modelSelection */ }
-    }
+    try {
+      const liveSess = getSession(request.anchor.sessionId)
+      const reqCtx = typeof liveSess?.requestContext === 'function' ? liveSess.requestContext() : null
+      const p = reqCtx?.provider ?? reqCtx?.modelSelection?.provider
+      const m = reqCtx?.model ?? reqCtx?.modelSelection?.model
+      if (typeof p === 'string' && p !== '' && p !== 'deepseek-chat-export' && typeof m === 'string' && m !== '') {
+        liveSelection = { provider: p, model: m }
+      }
+    } catch { /* keep context.modelSelection */ }
     const resolvedRoute = modelProvider.resolveRoute(config, liveSelection)
     if (resolvedRoute.ok !== true) {
       abortEager()
       diagnostics.count('unavailable')
       return { kind: 'unavailable', reason: resolvedRoute.reason }
     }
+    const resolvedRouteKey = `${resolvedRoute.provider}\u0000${resolvedRoute.model}\u0000${resolvedRoute.reasoningEffort ?? ''}`
     // Pre-reservation route prepare (no generation / no side effects): locks final route, endpoint & contextWindow FIRST!
     let preparedHandle = null
     let route = resolvedRoute
@@ -1062,7 +1072,12 @@ export function createPredictorService(options) {
       candRoute.model === resolvedRoute.model &&
       candRoute.source === resolvedRoute.source
     if (typeof modelProvider.prepareOnly === 'function') {
-      if (prewarmPrepPromise !== null && prewarmHit !== null && prewarmHit.preparedHandle === null) {
+      if (
+        prewarmPrepPromise !== null &&
+        prewarmHit !== null &&
+        prewarmHit.preparedHandle === null &&
+        prewarmPrepRouteKey === resolvedRouteKey
+      ) {
         let onPrepAbort
         const joinedPrep = await Promise.race([
           prewarmPrepPromise,
@@ -1074,6 +1089,11 @@ export function createPredictorService(options) {
         ]).finally(() => {
           if (onPrepAbort !== undefined) combinedSignal?.removeEventListener('abort', onPrepAbort)
         })
+        if (timeoutSignal?.aborted && !signal?.aborted) {
+          abortEager()
+          diagnostics.count('unavailable')
+          return { kind: 'unavailable', reason: 'timeout' }
+        }
         if (joinedPrep !== null && joinedPrep.maxOutputTokens === callConfig.maxOutputTokens && prewarmRouteMatches(joinedPrep.route)) {
           prewarmHit = { ...prewarmHit, ...joinedPrep }
         }
@@ -1088,9 +1108,8 @@ export function createPredictorService(options) {
         route = prewarmHit.route
         modelWindow = prewarmHit.modelWindow
       } else {
-        const resolvedKey = `${resolvedRoute.provider}\u0000${resolvedRoute.model}\u0000${resolvedRoute.reasoningEffort ?? ''}`
         let prep = null
-        if (eagerPrep !== null && eagerRouteKey === resolvedKey) {
+        if (eagerPrep !== null && eagerRouteKey === resolvedRouteKey) {
           prep = await eagerPrep
         } else {
           abortEager()
@@ -1099,7 +1118,7 @@ export function createPredictorService(options) {
         if (shouldRetryFallback) {
           prep = await modelProvider.prepareOnly({
             route: resolvedRoute,
-            sessionSelection: context.modelSelection,
+            sessionSelection: liveSelection,
             config: callConfig,
             signal: combinedSignal,
             allowFallback: true,
@@ -1317,6 +1336,11 @@ export function createPredictorService(options) {
       }
       diagnostics.count('reservations')
       reservation = reserve
+    }
+    if (timeoutSignal?.aborted && !signal?.aborted) {
+      if (reservation) await ledger.settle({ ...reservation, dispatchKey, notDispatched: true }).catch(() => {})
+      diagnostics.count('unavailable')
+      return { kind: 'unavailable', reason: 'timeout' }
     }
     reason = invalidated()
     if (reason) {
@@ -1969,7 +1993,7 @@ export function createPredictorService(options) {
         const preemptableAuto = (owner, prod) => {
           if (owner?.sessionId !== sessionId || owner?.trigger !== 'auto') return false
           if (prod.keepAliveOnLastWaiter !== true || prod.foregroundWaiters === 0) return true
-          return prod.waiterViews?.size === 1 && prod.waiterViews.get(request.viewId) === prod.waiters.size
+          return prod.waiterViews?.size === 1 && prod.waiterViews.get(request.viewId) === prod.foregroundWaiters
         }
         if (registry.activeCount(preemptableAuto) > 0) {
           registry.cancelWhere(preemptableAuto)
