@@ -184,8 +184,8 @@ export function createRequestRegistry(options = {}) {
       if (production.settled || production.waiters.size > 0) return false
       if (production.keepAliveOnLastWaiter === true) {
         // Enforce the waiterless background keep-alive cap AT DETACH TIME (not dispatch time)
-        // so concurrent tasks can never saturate global slots when all waiters leave.
-        const currentKeepAlive = activeCount((_o, p) => p !== production && p.keepAliveOnLastWaiter === true && p.waiters.size === 0)
+        // counting by foregroundWaiters === 0 so a passive cacheOnly waiter never distorts keep-alive slots.
+        const currentKeepAlive = activeCount((_o, p) => p !== production && p.keepAliveOnLastWaiter === true && p.foregroundWaiters === 0)
         if (currentKeepAlive < maxKeepAlive) return false
         production.keepAliveOnLastWaiter = false
       }

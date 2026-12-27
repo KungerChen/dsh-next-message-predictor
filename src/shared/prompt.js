@@ -23,13 +23,27 @@ export const PROMPT_VERSION_V4_TAIL = 'nmp-v4-tail'
  */
 export function detectConversationLanguage(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return 'zh'
+  const stripCodeAndPaths = (raw) => String(raw ?? '')
+    .replace(/```[\s\S]*?```/gu, ' ')
+    .replace(/`[^`\n]{1,200}`/gu, ' ')
+    .replace(/https?:\/\/[^\s]+/giu, ' ')
+    .replace(/(?:^|[\s"'`(])(?:[A-Za-z0-9_.-]+\/){1,8}[A-Za-z0-9_.-]+/gu, ' ')
+    .replace(/\b[A-Z][a-z]+(?:Error|Exception)\s*:\s*[^\n]{0,120}/gu, ' ')
   const classify = (text) => {
-    const cjk = (text.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/gu) ?? []).length
-    const latin = (text.match(/[A-Za-z]{2,}/gu) ?? []).length
-    if (cjk >= 2 && latin < cjk * 2) return 'zh'
+    const prose = stripCodeAndPaths(text)
+    const cjk = (prose.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/gu) ?? []).length
+    const latin = (prose.match(/[A-Za-z]{2,}/gu) ?? []).length
+    if (cjk >= 2 && latin < cjk * 3) return 'zh'
     if (latin >= 2 && cjk === 0) return 'en'
-    if (latin >= 2 && latin >= cjk * 2) return 'en'
+    if (latin >= 2 && latin >= cjk * 3) return 'en'
     if (cjk >= 1 && latin < 2) return 'zh'
+    // Fallback to raw text when message was mostly code/paths
+    if (prose !== text) {
+      const rawCjk = (text.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/gu) ?? []).length
+      const rawLatin = (text.match(/[A-Za-z]{2,}/gu) ?? []).length
+      if (rawCjk >= 2) return 'zh'
+      if (rawLatin >= 2 && rawCjk === 0) return 'en'
+    }
     return ''
   }
   const recentUsers = []

@@ -22,9 +22,9 @@ export function countGraphemes(text) {
   return Array.from(text).length
 }
 
-const CONTROL_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/u
+const CONTROL_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B\u200C\u200E\u200F\u202A-\u202E\u2060\u2066-\u2069\u061C\uFEFF\u{E0000}-\u{E007F}]/u
 const ZERO_WIDTH_BLANK_RE = /[\u200B\u200C\u2060\s]+/gu
-const PROTOCOL_MARKER_RE = /<\|[^>]*\|>/u
+const PROTOCOL_MARKER_RE = /<\|[^>]*\|>|<\/?(?:next_user_message_prediction|system|assistant|user|developer|tool_call|tool_result|function_calls|invoke|thinking|reasoning)\b[^>]*>|<!--[\s\S]*?-->/iu
 // Match actual HTML/XML markup tags (including HTML5 `<svg/onload=...>` slash attribute separators)
 // without rejecting TypeScript generics (`Promise<string>`), boolean comparisons (`len() <i && j > 0`),
 // or CLI placeholders (`--input <input>`).
@@ -164,10 +164,12 @@ export function normalizePhraseKey(text) {
   return isQuestion && core !== '' ? `${core}?` : core
 }
 
+const TEXT_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null
+
 /** UTF-8 size of a string in bytes (Node and browsers alike). */
 export function utf8ByteLength(text) {
   if (typeof text !== 'string' || text === '') return 0
-  if (typeof TextEncoder === 'function') return new TextEncoder().encode(text).length
+  if (TEXT_ENCODER !== null) return TEXT_ENCODER.encode(text).length
   let bytes = 0
   for (const char of text) {
     const code = char.codePointAt(0) ?? 0

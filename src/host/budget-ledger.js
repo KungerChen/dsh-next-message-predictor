@@ -568,11 +568,13 @@ export function createPersistentLedger(options) {
       return { ok: false, reason: 'ledger-still-damaged' }
     }
     const previous = store.state
+    const pendingBeforeRecover = store.persistPending
     store.state = candidate
     recoverReservations(version)
     prune()
     if (!(await persist())) {
       store.state = previous
+      store.persistPending = pendingBeforeRecover
       return { ok: false, reason: 'ledger-recovery-failed' }
     }
     try { await unlinkWithRetry(pausePath) } catch {
@@ -756,7 +758,7 @@ export function createPersistentLedger(options) {
     // Idempotency guard: if caller supplied a reservationId that already settled, ignore duplicate settle calls.
     if (reservationId !== null && backup === undefined) return false
     store.reserveBackups.delete(backupKey)
-    const reserved = count(input?.reservedTokens)
+    const reserved = backup !== undefined ? count(backup.reservedTokens) : count(input?.reservedTokens)
     if (input?.notDispatched === true) {
       const currentDispatch = typeof key === 'string' ? state.dispatches[key] : undefined
       if (backup === undefined && currentDispatch?.day !== day) return false

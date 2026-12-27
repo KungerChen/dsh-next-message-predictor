@@ -67,7 +67,8 @@ export function inspectLocalBuild(profileDir, canReload, loadedRoot = LOADED_ROO
     try {
       computedId = computeBuildId(installedRoot)
       clientText = readFileSync(join(installedRoot, 'lib', 'client.js'), 'utf8')
-      clientSha = sha256File(join(installedRoot, 'lib', 'client.js'))
+      // Hash the already-loaded clientText directly (CRLF-normalized) instead of reading lib/client.js twice.
+      clientSha = createHash('sha256').update(Buffer.from(clientText.replace(/\r\n/g, '\n'), 'utf8')).digest('hex')
     } catch {
       return unknown('build-unreadable')
     }

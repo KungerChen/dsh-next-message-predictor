@@ -172,6 +172,9 @@ export function buildMainPrefixRequest(input) {
     estimatedInputTokens += estimateMessageContentTokens(msg.content)
   }
 
+  if (maxPrefixTokens !== undefined && (!Number.isFinite(maxPrefixTokens) || maxPrefixTokens <= 0)) {
+    return { ok: false, reason: 'prefix-ineligible:cold-cache-over-budget', estimatedInputTokens }
+  }
   const budgetCap = Number.isFinite(maxPrefixTokens) && maxPrefixTokens > 0
     ? maxPrefixTokens
     : Number(config?.targetInputTokens) > 0 ? Number(config.targetInputTokens) : 0

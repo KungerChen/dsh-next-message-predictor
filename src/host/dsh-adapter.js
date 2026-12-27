@@ -44,13 +44,22 @@ export function createHostAdapter(ctx) {
   const getConfigEditor = () => tryGetService(ctx, 'configEditor')
   const getSessions = () => tryGetService(ctx, 'sessions')
 
-  const localBuild = () => {
+  let cachedBuild = null
+  let cachedBuildAt = 0
+  const inspectLocalBuildFresh = () => {
     const hmr = tryGetService(ctx, 'hmr')
     const available = typeof hmr?.runExclusive === 'function' && typeof hmr?.reconcileProfile === 'function'
-    return inspectLocalBuild(tryGetService(ctx, 'profileContext')?.dir, available, undefined, PLUGIN_BUILD_ID)
+    const result = inspectLocalBuild(tryGetService(ctx, 'profileContext')?.dir, available, undefined, PLUGIN_BUILD_ID)
+    cachedBuild = result
+    cachedBuildAt = Date.now()
+    return result
+  }
+  const localBuild = () => {
+    if (cachedBuild !== null && Date.now() - cachedBuildAt < 3000) return cachedBuild
+    return inspectLocalBuildFresh()
   }
   async function applyLocalUpdate(targetBuildId, signal, isActive) {
-    return applyBuildUpdate({ hmr: tryGetService(ctx, 'hmr'), inspect: localBuild, entryId: ENTRY_ID, targetBuildId, signal, isActive })
+    return applyBuildUpdate({ hmr: tryGetService(ctx, 'hmr'), inspect: inspectLocalBuildFresh, entryId: ENTRY_ID, targetBuildId, signal, isActive })
   }
 
   /**

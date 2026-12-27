@@ -80,10 +80,11 @@ export function isAskingHighImpactApproval(assistantText) {
     if (factualQuestion) continue
     const asksZh =
       /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,16}(?:发布|推送|部署|上线|删除|合并|提交并推送|付款|对外发送)[^。！？\n]{0,12}(?:吗|么|\?|？)/u.test(sentence) ||
-      /(?:请确认是否|回复[“"'「]?确认[”"'」]?)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交|付款|对外发送)/u.test(sentence)
+      /(?:请确认是否|回复[“"'「]?确认[”"'」]?|确认后(?:我|将|再)?(?:会|将)?(?:执行|进行|开始)?)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交|付款|对外发送)/u.test(sentence)
     const asksEn =
-      /\b(?:should\s+i|shall\s+i|want\s+me\s+to|would\s+you\s+like\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,44}\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit|submit|pay|send\s+(?:the\s+)?email)\b[^.!?\n]{0,20}\?/iu.test(sentence) ||
-      /\blet\s+me\s+know\s+if\s+(?:you\s+want|you['’]?d\s+like)\s+me\s+to\b[^.!?\n]{0,44}\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit|pay|send\s+(?:the\s+)?email)\b/iu.test(sentence)
+      /\b(?:should\s+i|shall\s+i|want\s+me\s+to|would\s+you\s+like\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|submit|pay|send\s+(?:the\s+)?email)\b[^.!?\n]{0,24}\?/iu.test(sentence) ||
+      /\blet\s+me\s+know\s+if\s+(?:you\s+want|you['’]?d\s+like)\s+me\s+to\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay|send\s+(?:the\s+)?email)\b/iu.test(sentence) ||
+      /\b(?:ready\s+to|about\s+to|confirm\s+(?:before|to))\b[^.!?\n]{0,60}\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|pay)\b/iu.test(sentence) && /\b(?:confirm|approve|proceed)\b/iu.test(assistantText)
     if (asksZh || asksEn) return true
   }
   return false

@@ -33,9 +33,9 @@ import { isAskingHighImpactApproval } from './semantic-filter.js'
 
 /** 名字里出现这些词的标识符，被当作“存放秘密的名字”。 */
 const SECRET_NAME =
-  '(?:api[_-]?key|apikey|secret|private[_-]?key|access[_-]?key|password|passwd|passphrase|pwd|credential|(?:access|auth|refresh|session|id|bearer)[_-]?token|密码|口令|密钥|秘钥|令牌)'
+  '(?:(?:api|private|access|signing|encryption|master|session|client|app|webhook|license|ssh)[_-]?key|apikey|secret|password|passwd|passphrase|pwd|credential|(?:access|auth|refresh|session|id|bearer|api|oauth|bot|csrf|xsrf|security|verify|reset|invite|slack|github|gitlab|pat|signing|webhook|app|client)[_-]?token|密码|口令|密钥|秘钥|令牌)'
 /** 赋值的值：到空白、引号、分隔标点或汉字为止，至少 4 个字符。 */
-const SECRET_VALUE = '[^\\s"\'“”‘’`,;，；。、）)\\u3400-\\u9fff]{4,}'
+const SECRET_VALUE = '[^\\s"\'“”‘’`,;&?#，；。、）)\\u3400-\\u9fff]{4,}'
 // Exclude `_`, `.`, `-` in lookbehind, allow JSON/quoted keys (optional closing quote before `:`),
 // and bound prefix length to prevent O(N^2) ReDoS on long punctuation runs.
 const ASSIGNMENT_RE = new RegExp(
@@ -44,10 +44,16 @@ const ASSIGNMENT_RE = new RegExp(
 )
 /** 赋值右边这些写法不是秘密本身：字面量、占位符、TS/JS 类型名或环境变量引用。 */
 const NOT_A_SECRET_VALUE =
-  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|<[^>]*>?|\[[^\]]*\]?|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env\.\w+|os\.environ.*|env\..*)$/iu
+  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|<[^>]*>?|\[[^\]]*\]?|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\.\w+|\[[^\]]*\]?)|os\.environ.*|env\..*)$/iu
 
-/** 仅放行大小写精确匹配的已知代码根对象属性访问或无数字的纯方法调用（避免漏放 password=MySecret.Pass123 / api_key=live.a1b2c3d4）。 */
-const CODE_REF_VALUE_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*(?:\([^)]*\)?)?|[a-z_][a-zA-Z_]*\.[a-z_][a-zA-Z_.]*\([^)]*\)?)$/u
+/** 仅放行大小写精确匹配的已知代码根对象属性访问或零参方法调用（如 process.cwd() / store.getValue()），避免漏放 password=admin.pass(2026)。 */
+const CODE_REF_PROP_RE = /^(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*$/u
+const CODE_REF_CALL_PREFIX_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|[a-z_][a-zA-Z_]*\.[a-z_][a-zA-Z_.]*)\($/u
+function isCodeRefValue(value, nextChar) {
+  if (CODE_REF_PROP_RE.test(value)) return true
+  if (CODE_REF_CALL_PREFIX_RE.test(value) && nextChar === ')') return true
+  return false
+}
 
 /**
  * Bearer 后面这些词只是说明文字（“Bearer authentication”），不是令牌本身。
@@ -65,8 +71,8 @@ const REDACTION_RULES = [
   [/-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?(?:-----END PGP PRIVATE KEY BLOCK-----|$)/gu, '[REDACTED_PRIVATE_KEY]'],
   // PuTTY 私钥文件（PuTTY-User-Key-File-2/3）：整块到 Private-MAC，缺失时遮到文本末尾。
   [/PuTTY-User-Key-File-\d+:[\s\S]*?(?:Private-MAC:[^\r\n]*|$)/gu, '[REDACTED_PRIVATE_KEY]'],
-  // 完整 JWT（三段 base64url）；必须排在高熵规则之前，否则只会替换中间一段。
-  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu, '[REDACTED_TOKEN]'],
+  // 完整 JWT / 5 段 JWE（base64url）；必须排在高熵规则之前，否则只会替换中间一段。
+  [/\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,}){2,4}/gu, '[REDACTED_TOKEN]'],
   // 各平台的令牌前缀。
   [/\bsk-[A-Za-z0-9_-]{16,}\b/gu, '[REDACTED_KEY]'],
   [/\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}\b/gu, '[REDACTED_KEY]'],
@@ -82,10 +88,15 @@ const REDACTION_RULES = [
   [/\bhttps:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]{16,}/gu, '[REDACTED_WEBHOOK]'],
   [/\bhttps:\/\/discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{16,}/gu, '[REDACTED_WEBHOOK]'],
   [/\bhttps:\/\/api\.telegram\.org\/bot\d+:[A-Za-z0-9_-]{20,}/gu, 'https://api.telegram.org/bot[REDACTED]'],
-  // URL / 数据库连接串中的 Basic Auth 凭据（负向后行 + 1-15 字符 scheme 上界防 ReDoS）。
+  // URL 查询参数中的签名/令牌/密钥（AWS S3 / GCS / Azure SAS 预签名链接等，遇 & / # 停止，幂等）。
   [
-    /(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/[^/\s:@]{0,64}:)([^@\s/]{3,})(@)/gu,
-    (match, prefix, _secret, suffix) => `${prefix}[REDACTED]${suffix}`,
+    /([?&](?:sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential|token|key|api[_-]?key|access[_-]?token|auth|secret|sas)=)([^&#\s]{8,})/giu,
+    (match, prefix, value) => (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value) ? null : `${prefix}[REDACTED]`),
+  ],
+  // URL / 数据库连接串中的 Basic Auth 凭据（支持密码中含未编码 `@`，限长防 ReDoS）。
+  [
+    /(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/[^/\s:@]{0,64}:)([^/\s]{3,128})(@[^/\s@]+)/gu,
+    (match, prefix, secret, suffix) => (secret === '[REDACTED]' ? null : `${prefix}[REDACTED]${suffix}`),
   ],
   // HTTP Authorization: Basic / Token / ApiKey 凭据头（幂等，避免重复匹配 [REDACTED]）。
   [
@@ -118,20 +129,21 @@ const REDACTION_RULES = [
   // 名字 = 值（支持 JSON 引号键；保留名字，只遮值；pwd 后接路径如 `/workspace/app` 不是密码）。
   [
     ASSIGNMENT_RE,
-    (match, name, value) => {
-      if (NOT_A_SECRET_VALUE.test(value) || CODE_REF_VALUE_RE.test(value)) return null
+    (match, name, value, offset, full) => {
+      const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
+      if (NOT_A_SECRET_VALUE.test(value) || isCodeRefValue(value, nextChar)) return null
       if (/^pwd$/iu.test(name) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(value)) return null
       return `${name}=[REDACTED]`
     },
   ],
-  // token / cookie（含 JSON 引号键）：值要么 ≥8 位且同时含字母和数字，要么是 ≥16 位的不透明串。
+  // token / cookie（含 *_token / JSON 引号键）：值要么 ≥8 位且同时含字母和数字，要么是 ≥16 位的不透明串。
   // 因此“输入 token: 1406”这类用量数字和“token=deepseek”这类短词不会被替换。
   [
-    /\b(token|cookie)\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*["']?(?:(?=[^\s"',;]*[A-Za-z])(?=[^\s"',;]*[0-9])[^\s"',;]{8,}|[A-Za-z0-9_+/=.-]{16,})/giu,
+    /(?<![A-Za-z0-9])((?:[A-Za-z0-9_-]{1,32}[_-])?(?:token|cookie))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*["']?(?:(?=[^\s"',;&?#]*[A-Za-z])(?=[^\s"',;&?#]*[0-9])[^\s"',;&?#]{8,}|[A-Za-z0-9_+/=.-]{16,})/giu,
     (match, name) => `${name}=[REDACTED]`,
   ],
-  // key（含 JSON 引号键）: 后面跟一长串不透明字符。
-  [/(?<![A-Za-z0-9_])(key)["'“”‘’`]?[ \t]*[:=：＝][ \t]*["']?[A-Za-z0-9_+/=.-]{24,}/giu, (match, name) => `${name}=[REDACTED]`],
+  // key（含 *_key / JSON 引号键）: 后面跟一长串不透明字符。
+  [/(?<![A-Za-z0-9])((?:[A-Za-z0-9_-]{1,32}[_-])?key)\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*["']?[A-Za-z0-9_+/=.-]{24,}/giu, (match, name) => `${name}=[REDACTED]`],
   // 邮箱，以及把 @ 写成 [at] / (at) / ＠ 的写法（负向后行 + RFC 长度上界避免 O(N²) ReDoS）。
   [/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}\b/gu, '[REDACTED_EMAIL]'],
   [/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}[ \t]*(?:\[at\]|\(at\)|\{at\}|＠)[ \t]*[A-Za-z0-9-]{1,63}(?:[ \t]*(?:\.|\[dot\]|\(dot\))[ \t]*[A-Za-z0-9-]{1,63}){1,8}/giu, '[REDACTED_EMAIL]'],
@@ -244,10 +256,13 @@ function looksLikeIdentifier(candidate) {
   return candidate.replace(/[^a-z]/gu, '').length / candidate.length >= 0.6
 }
 
-/** 这个匹配是不是 URL 或文件路径的一部分；是就不要当秘密（避免破坏链接与路径）。 */
+/** 这个匹配是不是 URL 路径段或文件路径的一部分；查询参数/片段（`?` / `#` 之后）不算安全路径。 */
 function isPartOfUrlOrPath(text, offset, length) {
   const before = text.slice(Math.max(0, offset - 512), offset)
-  if (/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s]*$/u.test(before)) return true
+  const urlMatch = /[A-Za-z][A-Za-z0-9+.-]*:\/\/([^\s]*)$/u.exec(before)
+  if (urlMatch !== null) {
+    return !/[?#]/u.test(urlMatch[1])
+  }
   if (/[\\/]$/u.test(before)) return true
   if (/[A-Za-z]:[\\/]$/u.test(before)) return true
   const after = text.slice(offset + length, offset + length + 6)
@@ -320,22 +335,28 @@ export function redactSecrets(text) {
  */
 const HABIT_PLACEHOLDER_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
 const HABIT_PURE_PRAISE_RE = /^(?:谢谢|非常感谢|感谢|多谢|辛苦了|辛苦|不错|很好|太好了|好主意|厉害|赞|棒|thanks?|thank you|great|awesome|nice)[，,。．.！!～~\s]*$/iu
+const HABIT_BARE_CHOICE_RE = /^(?:方案|选项|option|approach)?\s*[A-D1-4][。．.!！\s]*$/iu
 
 export function findHabitPhrases(userTexts, options) {
   const maxPhrases = Number.isInteger(options?.maxPhrases) ? Math.max(1, options.maxPhrases) : 3
   const minCount = Number.isInteger(options?.minCount) ? Math.max(2, options.minCount) : 2
   const configuredMax = Number.isFinite(options?.maxGraphemes) ? options.maxGraphemes : 20
   const cjkCap = Math.min(20, configuredMax)
-  const latinCap = Math.min(32, Math.max(20, configuredMax))
+  const latinCap = Math.min(32, configuredMax)
+  const targetLang = options?.conversationLanguage === 'en' ? 'en' : options?.conversationLanguage === 'zh' ? 'zh' : ''
   if (!Array.isArray(userTexts)) return []
-  /** @type {Map<string, {count: number, last: number, text: string}>} */
+  const flatTexts = options?.splitLines === true
+    ? userTexts.flatMap((raw) => (typeof raw === 'string' ? raw.split(/\r?\n/u) : []))
+    : userTexts
+  /** @type {Map<string, {count: number, last: number, score: number, text: string, hasCjk: boolean}>} */
   const seen = new Map()
-  userTexts.forEach((raw, index) => {
+  const total = flatTexts.length
+  flatTexts.forEach((raw, index) => {
     if (typeof raw !== 'string') return
     const text = raw.trim().replace(/[ \t　]+/gu, ' ')
     if (text === '' || /[\r\n]/u.test(text)) return
     if (text.startsWith('/') || text.startsWith('@')) return
-    if (HABIT_PLACEHOLDER_RE.test(text) || HABIT_PURE_PRAISE_RE.test(text)) return
+    if (HABIT_PLACEHOLDER_RE.test(text) || HABIT_PURE_PRAISE_RE.test(text) || HABIT_BARE_CHOICE_RE.test(text)) return
     const hasCjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(text)
     const cap = hasCjk ? cjkCap : latinCap
     const length = countGraphemes(text)
@@ -345,19 +366,30 @@ export function findHabitPhrases(userTexts, options) {
     if (!validateSuggestionText(text, { maxGraphemes: cap }).ok) return
     const key = normalizePhraseKey(text)
     if (Array.from(key).length < 2) return
+    const recencyWeight = Math.pow(0.92, Math.max(0, total - 1 - index))
     const entry = seen.get(key)
-    if (entry === undefined) seen.set(key, { count: 1, last: index, text })
+    if (entry === undefined) seen.set(key, { count: 1, last: index, score: recencyWeight, text, hasCjk })
     else {
       entry.count += 1
       entry.last = index
+      entry.score += recencyWeight
       entry.text = text
     }
   })
-  const total = userTexts.length
-  const scoreOf = (entry) => entry.count + 1.2 / (1 + Math.max(0, total - 1 - entry.last) / 6)
+  const langMatchBonus = (entry) => {
+    if (targetLang === '') return 0
+    if (targetLang === 'en') return entry.hasCjk ? -10 : 2
+    return entry.hasCjk ? 2 : 0
+  }
   return [...seen.values()]
     .filter((entry) => entry.count >= minCount && redactSecrets(entry.text).redactions === 0)
-    .sort((a, b) => (total > 15 ? scoreOf(b) - scoreOf(a) : (b.count - a.count || b.last - a.last)))
+    .filter((entry) => !(targetLang === 'en' && entry.hasCjk))
+    .sort((a, b) => {
+      const langDiff = langMatchBonus(b) - langMatchBonus(a)
+      if (langDiff !== 0) return langDiff
+      if (total > 15) return b.score - a.score || b.count - a.count || b.last - a.last
+      return b.count - a.count || b.last - a.last
+    })
     .slice(0, maxPhrases)
     .map((entry) => entry.text)
 }
@@ -507,11 +539,18 @@ export function extractTurnConstraints(messages, options = {}) {
     .filter((line) => !/^\s*>/u.test(line))
     .join('\n')
 
-  const CHOICE_PROMPT_RE = /(?:倾向哪种|选哪个|选哪种|你选|方案\s*A[\s\S]{0,200}方案\s*B|选项\s*[1A]|which\s+(?:option|approach|one)|option\s*A[\s\S]{0,200}option\s*B)/iu
+  const CHOICE_PROMPT_RE = /(?:倾向哪种|选哪个|选哪种|你选|选项\s*[1A]|which\s+(?:option|approach|one)|(?:(?:方案\s*A[\s\S]{0,200}方案\s*B|option\s*A[\s\S]{0,200}option\s*B)[\s\S]{0,120}(?:[？?]|选|倾向|偏好|用哪|哪个|prefer|choose|pick|which|would\s+you\s+like))|(?:(?:[？?]|选|倾向|偏好|用哪|哪个|prefer|choose|pick|which|would\s+you\s+like)[\s\S]{0,80}(?:方案\s*A[\s\S]{0,200}方案\s*B|option\s*A[\s\S]{0,200}option\s*B)))/iu
+  const TERSE_CHOICE_REPLY_RE = /^(?:(?:方案|选项|option|approach)\s*[A-D1-4]|[A-D1-4]|(?:就)?第[一二三四1234][个项])[。．.!！\s]*$/iu
+  let lastAssistantAskedChoice = false
 
   for (const msg of list) {
     if (msg?.role === 'assistant' && typeof msg.text === 'string') {
-      if (CHOICE_PROMPT_RE.test(msg.text)) userAlreadyChose = false
+      if (CHOICE_PROMPT_RE.test(msg.text)) {
+        userAlreadyChose = false
+        lastAssistantAskedChoice = true
+      } else {
+        lastAssistantAskedChoice = false
+      }
       continue
     }
     if (msg?.role !== 'user' || typeof msg.text !== 'string') continue
@@ -520,6 +559,7 @@ export function extractTurnConstraints(messages, options = {}) {
       restrictions.clear()
       allowedScopes.clear()
       userAlreadyChose = false
+      lastAssistantAskedChoice = false
     }
     // Preserve clause terminators (?/？) when splitting so a question clause ("现在可以推送了吗？顺便看下日志。")
     // is NEVER mistaken for an affirmative unlock!
@@ -528,7 +568,7 @@ export function extractTurnConstraints(messages, options = {}) {
     const isQuestionClause = (rawClause, cleanClause) =>
       /[？?]\s*$/u.test(rawClause) ||
       /(?:吗|么|呢)$/u.test(cleanClause) ||
-      /^(?:能|可以|能否|是否|是不是|\b(?:can|could|should|may|is\s+it|are\s+we)\b)/iu.test(cleanClause) && /[？?]/u.test(text)
+      (/^(?:能|可以|能否|是否|是不是|\b(?:can|could|should|may|is\s+it|are\s+we)\b)/iu.test(cleanClause) && /[？?]/u.test(rawClause))
     const hasClauseNegation = (clause) =>
       /(?:不要|别|先别|暂不|不|未|还没|不能|不可|\b(?:don['’]?t|do\s+not|not\s+yet|not|no|cannot|can['’]?t|mustn['’]?t|shouldn['’]?t|won['’]?t|never)\b)/iu.test(clause)
     for (const rawClause of rawClauses) {
@@ -592,12 +632,20 @@ export function extractTurnConstraints(messages, options = {}) {
         restrictions.add('external')
         allowedScopes.delete('external')
       }
-      // 按子句明确解禁（代码 / 提交 / 推送 / 发布 / 部署 / 合并），仅对该子句自身非问句且无否定词时生效。
-      if (!/[？?]$/u.test(text) && !isQuestionClause(rawClause, clause) && !hasClauseNegation(clause)) {
+      // 按子句明确解禁（代码 / 测试 / 文档 / 提交 / 推送 / 发布 / 部署 / 合并 / 删除），仅对该子句自身非问句且无否定词时生效。
+      if (!isQuestionClause(rawClause, clause) && !hasClauseNegation(clause)) {
         if (/(?:按批准的方案直接修改代码|按方案修改代码|现在开始施工|批准实施|可以改代码|可以修改代码|\b(?:go\s+ahead\s+and\s+edit|approved\s+to\s+edit|you\s+can\s+edit\s+(?:the\s+)?code)\b)/iu.test(clause)) {
           restrictions.delete('code')
           restrictions.delete('readonly')
           allowedScopes.add('code')
+        }
+        if (/(?:可以|允许|批准|现在).{0,6}(?:改测试|修改测试|动测试)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\b(?:edit|update|modify)\s+(?:the\s+)?tests?\b/iu.test(clause)) {
+          restrictions.delete('test')
+          allowedScopes.add('test')
+        }
+        if (/(?:可以|允许|批准|现在).{0,6}(?:改文档|修改文档|动文档)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\b(?:edit|update|modify)\s+(?:the\s+)?docs?\b/iu.test(clause)) {
+          restrictions.delete('doc')
+          allowedScopes.add('doc')
         }
         if (/(?:可以|允许|批准|现在).{0,6}(?:提交|\bcommit\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\bcommit\b/iu.test(clause)) {
           restrictions.delete('commit')
@@ -619,9 +667,16 @@ export function extractTurnConstraints(messages, options = {}) {
           restrictions.delete('merge')
           allowedScopes.add('merge')
         }
+        if (/(?:可以|允许|批准|现在).{0,8}(?:删除|删掉|\bdelete\b|\bremove\b)|\b(?:ok|approved|go\s+ahead)\s+(?:to|and)\b[^,.;\n]{0,24}\b(?:delete|remove)\b/iu.test(clause)) {
+          restrictions.delete('delete')
+          allowedScopes.add('delete')
+        }
       }
     }
-    if (/(?:就选|选方案|按方案|用方案|就第二个|就第[一二三四1234]项|选\s*(?:第)?\s*[A-D1-4一二三四]\b|\b(?:pick|choose|go\s+with)\s+(?:option|approach|plan)?\s*[A-D1-4]\b)/iu.test(text)) {
+    if (
+      /(?:就选|选方案|按方案|用方案|就第二个|就第[一二三四1234]项|选\s*(?:第)?\s*[A-D1-4一二三四]\b|\b(?:pick|choose|go\s+with)\s+(?:option|approach|plan)?\s*[A-D1-4]\b)/iu.test(text) ||
+      (lastAssistantAskedChoice && TERSE_CHOICE_REPLY_RE.test(text.trim()))
+    ) {
       userAlreadyChose = true
     }
   }
@@ -724,8 +779,8 @@ function smartTruncateText(text, maxGraphemes, headRatio) {
     if (line.length <= 140) {
       units.push(line)
     } else {
-      // Only sub-split long prose paragraphs on CJK punctuation or real English sentence breaks (never `1. ` or `foo.js`).
-      const subs = line.split(/(?<=[。！？；;])|(?<!\b\d)(?<=[.!?])(?=\s|$)/u).map((s) => s.trim()).filter(Boolean)
+      // Only sub-split long prose paragraphs on CJK punctuation or real English sentence breaks (never `10. ` or `foo.js`).
+      const subs = line.split(/(?<=[。！？；;])|(?<!\b\d{1,3})(?<=[.!?])(?=\s|$)/u).map((s) => s.trim()).filter(Boolean)
       for (const sub of subs) units.push(sub)
     }
   }
@@ -1107,7 +1162,7 @@ export function isInvalidatingEvent(event) {
     const source = event.data !== null && typeof event.data === 'object' ? event.data.source : undefined
     return source !== null && typeof source === 'object' && source.kind === 'user'
   }
-  return /compact|revert|rewind|rollback|branch\/fork|branch\/switch/u.test(event.type)
+  return /compact|revert|rewind|rollback|truncate|reset|clear|branch\/(?:fork|switch|checkout)/iu.test(event.type)
 }
 
 const FILE_WRITE_TOOLS = /^(?:edit|edit_file|write|write_file|write_to_file|apply_patch|apply_diff|patch|patch_file|insert_content|rename_file|move_file|fs_write|str_replace|str_replace_editor|replace_file_content|multi_replace_file_content|multi_edit|create_file|delete_file|notebook_edit)$/iu
@@ -1173,7 +1228,18 @@ export function summarizeTurn(events, turnNumber, options = {}) {
   const callIds = new Set()
   const liveResults = options.liveToolResults instanceof Map ? options.liveToolResults : null
 
-  for (const event of Array.isArray(events) ? events : []) {
+  const list = Array.isArray(events) ? events : []
+  // Scope to the latest turn/start for turnNumber so rewound/re-run turns never double-count earlier attempts.
+  let startIndex = 0
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const ev = list[i]
+    if (ev?.type === 'turn/start' && ev?.data?.turn === turnNumber) {
+      startIndex = i
+      break
+    }
+  }
+  for (let i = startIndex; i < list.length; i += 1) {
+    const event = list[i]
     if (event === null || typeof event !== 'object') continue
     if (event.type === 'tool/call') {
       const data = event.data !== null && typeof event.data === 'object' ? event.data : {}
@@ -1404,6 +1470,7 @@ export function createSessionContextReader(options) {
       if (typeof turn === 'number' && turn > 0) {
         state.currentTurn = turn
         state.statsByTurn.set(turn, {
+          sawTurnStart: true,
           toolCalls: 0,
           fileWrites: 0,
           testRuns: 0,
@@ -1467,10 +1534,13 @@ export function createSessionContextReader(options) {
       }
       return
     }
-    // 重启后没有历史 turn/end：任何失效型事件都让“未知完成”不可信。
+    // 重启后没有历史 turn/end：任何失效型事件都让“未知完成”不可信；结构性回退/切分支清空旧回合工具统计。
     if (isInvalidatingEvent(event)) {
       state.invalidatedAfter = true
       state.liveToolResults.clear()
+      if (/compact|revert|rewind|rollback|truncate|reset|clear|branch\//iu.test(event.type)) {
+        state.statsByTurn.clear()
+      }
     }
   }
 
@@ -1538,7 +1608,7 @@ export function createSessionContextReader(options) {
       if (isInvalidatingEvent(events[index])) return { ok: false, reason: 'stale-context' }
     }
     if (!isCurrent()) return { ok: false, reason: 'stale-context' }
-    const turnStats = summarizeTurn(events, Number(turnId[1]), { liveToolResults: liveState?.liveToolResults })
+    const turnStats = summarizeTurn(events.slice(0, endIndex + 1), Number(turnId[1]), { liveToolResults: liveState?.liveToolResults })
     return {
       ok: true,
       turn: Number(turnId[1]),
@@ -1570,7 +1640,7 @@ export function createSessionContextReader(options) {
     } catch {
       return { ok: false, reason: 'context-read-failed' }
     }
-    if (!verified.isCurrent() || snapshot?.capturedThroughSeq < anchor.completedEventSeq) {
+    if (!verified.isCurrent() || (typeof snapshot?.capturedThroughSeq === 'number' && snapshot.capturedThroughSeq < anchor.completedEventSeq)) {
       return { ok: false, reason: 'stale-context' }
     }
     const events = Array.isArray(snapshot?.events) ? snapshot.events : []
@@ -1616,15 +1686,20 @@ export function createSessionContextReader(options) {
     const live = getSession(anchor.sessionId)
     if (config?.includeTurnFacts !== false) {
       const liveState = live === undefined || live === null ? undefined : liveStates.get(live)
-      if (liveState !== undefined && liveState.statsByTurn.has(verified.turn)) stats = liveState.statsByTurn.get(verified.turn)
+      const liveTurnStats = liveState?.statsByTurn.get(verified.turn)
+      if (liveTurnStats !== undefined && liveTurnStats.sawTurnStart === true) stats = liveTurnStats
       else if (verified.turnStats !== undefined && verified.turnStats !== null) stats = verified.turnStats
-      else if (liveState !== undefined && liveState.lastTurnEndSeq === anchor.completedEventSeq && liveState.currentTurn === verified.turn) {
+      else if (liveState !== undefined && liveState.lastTurnEndSeq === anchor.completedEventSeq && liveState.currentTurn === verified.turn && liveTurnStats === undefined) {
         stats = { toolCalls: 0, fileWrites: 0, testRuns: 0 }
       }
       if (stats === null) {
         try {
           const log = await sessionQuery.readSession(anchor.sessionId)
-          if (Array.isArray(log?.events)) stats = summarizeTurn(log.events, verified.turn, { liveToolResults: liveState?.liveToolResults })
+          if (Array.isArray(log?.events)) {
+            const endIdx = log.events.findIndex((ev) => ev?.seq === anchor.completedEventSeq && ev?.type === 'turn/end')
+            const scoped = endIdx >= 0 ? log.events.slice(0, endIdx + 1) : log.events
+            stats = summarizeTurn(scoped, verified.turn, { liveToolResults: liveState?.liveToolResults })
+          }
         } catch {
           stats = null
         }
@@ -1636,10 +1711,28 @@ export function createSessionContextReader(options) {
     const turnFactsMode = typeof readOptions?.turnFactsMode === 'string'
       ? readOptions.turnFactsMode
       : typeof config?.turnFactsMode === 'string' ? config.turnFactsMode : 'clues'
+    const trimStrategy = readOptions?.trimStrategy === 'legacy' || config?.trimStrategy === 'legacy' ? 'legacy' : 'enhanced'
     const baseTurnFacts = config?.includeTurnFacts === false ? '' : formatTurnFacts(stats, { mode: turnFactsMode, lang: conversationLanguage })
     const constraintNote = activeRestrictionsText !== ''
       ? (conversationLanguage === 'en' ? `Active restrictions: ${activeRestrictionsText}.` : `当前仍有效的限制：${activeRestrictionsText}。`)
       : ''
+    // Compact workflow-phase & user-style grounding cues (enhanced mode only, <= 15 tokens, zero extra LLM calls).
+    let phaseCue = ''
+    if (trimStrategy === 'enhanced' && config?.includeTurnFacts !== false && stats !== null) {
+      const hasError = (stats.structured?.exitNonZero ?? 0) > 0 || (stats.structured?.toolErrors ?? 0) > 0
+      if (hasError) {
+        phaseCue = conversationLanguage === 'en' ? 'Phase: error present.' : '阶段：存在报错待处理。'
+      } else if (stats.fileWrites > 0 && stats.testRuns === 0) {
+        phaseCue = conversationLanguage === 'en' ? 'Phase: files edited, untested.' : '阶段：已改文件未跑测试。'
+      }
+    }
+    let styleCue = ''
+    if (trimStrategy === 'enhanced' && config?.includeTurnFacts !== false) {
+      const userLens = redacted.filter((m) => m.role === 'user' && m.text.trim() !== '').slice(-3).map((m) => Array.from(m.text.trim()).length)
+      if (userLens.length >= 2 && userLens.every((n) => n <= 12)) {
+        styleCue = conversationLanguage === 'en' ? 'User style: terse.' : '用户偏好：极简短句。'
+      }
+    }
     const stateCue = preConstraints.assistantAskingHighImpact
       ? (conversationLanguage === 'en'
           ? 'High-impact approval requested; do not approve—suggest inspecting/verifying or return null.'
@@ -1649,8 +1742,7 @@ export function createSessionContextReader(options) {
             ? 'User choice pending; do not pick an option—ask a clarifying question or return null.'
             : '待用户二选一，勿代选，可提澄清问题或留空。')
         : ''
-    const turnFacts = [baseTurnFacts, constraintNote, stateCue].filter(Boolean).join(' ')
-    const trimStrategy = readOptions?.trimStrategy === 'legacy' || config?.trimStrategy === 'legacy' ? 'legacy' : 'enhanced'
+    const turnFacts = [baseTurnFacts, phaseCue, styleCue, constraintNote, stateCue].filter(Boolean).join(' ')
     const promptOptions = readOptions?.promptOptions
       ? { ...readOptions.promptOptions, conversationLanguage }
       : { conversationLanguage }

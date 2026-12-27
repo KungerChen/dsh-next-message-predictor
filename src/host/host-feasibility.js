@@ -175,6 +175,11 @@ export function inspectPrefixContentSafety(messages) {
     const msg = messages[i]
     if (msg === null || typeof msg !== 'object') return { ok: false, reason: 'invalid-message' }
     if (msg.replay !== undefined && msg.replay !== null) return { ok: false, reason: 'opaque-replay-metadata' }
+    if (msg.reasoning !== undefined && msg.reasoning !== null && msg.reasoning !== '' ||
+      msg.reasoningContent !== undefined && msg.reasoningContent !== null && msg.reasoningContent !== '' ||
+      msg.thinking !== undefined && msg.thinking !== null && msg.thinking !== '') {
+      return { ok: false, reason: 'unsupported-block:reasoning' }
+    }
     if (typeof msg.content !== 'string' && !Array.isArray(msg.content)) {
       return { ok: false, reason: 'invalid-content' }
     }

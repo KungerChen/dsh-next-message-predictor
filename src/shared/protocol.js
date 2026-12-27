@@ -185,7 +185,7 @@ export function validateResponseForClient(raw, expected) {
   if (raw.anchor.branchEpoch !== expected.anchor.branchEpoch) return { ok: false, error: 'branch mismatch' }
   if (raw.anchor.completedEventSeq !== expected.anchor.completedEventSeq) return { ok: false, error: 'completion mismatch' }
   if (raw.anchor.contextRevision !== expected.anchor.contextRevision) return { ok: false, error: 'context mismatch' }
-  if (!Number.isFinite(raw.configRevision)) return { ok: false, error: 'configRevision missing' }
+  if (!isSessionRevision(raw.configRevision)) return { ok: false, error: 'configRevision missing' }
   if (raw.sessionVersion !== undefined && !validSessionVersion(raw.sessionVersion)) {
     return { ok: false, error: 'sessionVersion invalid' }
   }
@@ -281,6 +281,6 @@ export function acceptedChoice(body) {
 
 /** True when the last assistant sequence number can identify a finished turn. */
 export function isTurnId(turnId) {
-  return typeof turnId === 'string' && turnId.length > 0 && turnId.length <= MAX_ANCHOR_STRING
+  return typeof turnId === 'string' && turnId.length > 0 && turnId.length <= MAX_ANCHOR_STRING && !/[\u0000-\u001f\u007f]/u.test(turnId)
 }
 
