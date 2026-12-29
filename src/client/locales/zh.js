@@ -512,4 +512,7 @@ export const NMP_LOCALE_ZH = {
   "settings.pinnedImportHint": "粘贴 JSON 字符串数组或每行一条短语（上限 16384 字符）。",
   "settings.pinnedImportBadJson": "JSON 格式无效，需要字符串数组。",
   "settings.pinnedImportResult": "已导入 {added} 条，跳过 {skipped} 条。",
+  "settings.insightReversed": "近 {n}% 的采纳后出现了意图反转，切到纯手动可减少误导。",
+  "settings.sourceHabit": "习惯",
+  "settings.sourcePinned": "常用",
 }

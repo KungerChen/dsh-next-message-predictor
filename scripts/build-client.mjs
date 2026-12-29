@@ -801,7 +801,7 @@ for (const relative of INPUTS) {
   chunks.push(body)
 }
 
-const SAFE_SHORTEN_RE = /^(?:NMP_(?!LOCALE_|DICTIONARIES$)|OPERATION_|SOURCE_|RESULT_|PINNED_|DEFAULT_|PRESET_|MAX_|MIN_|INITIAL_|CARD_|INPUT_|PLACEHOLDER_|COMPOSING_|GHOST_|SEND_CLAIM_|nmp(?!Bracket$|UnpackLzAll$|LzTables$|Translate$)[A-Z])/
+const SAFE_SHORTEN_RE = /^(?:(?!PLUGIN_|NMP_LOCALE_|NMP_DICTIONARIES$|__NMP_)[A-Z][A-Z0-9_]{6,}|nmp(?!Bracket$|UnpackLzAll$|LzTables$|Translate$|HostDictionaries$)[A-Z]\w+)/
 const TYPE_HELPER_GLOBALS = new Set(['window','document','navigator','globalThis','process','Intl','performance','localStorage','sessionStorage','crypto','MutationObserver','ResizeObserver','AbortController','AbortSignal','URL','TextEncoder','console','fetch','module','exports','require','react','client','requestAnimationFrame','cancelAnimationFrame'])
 
 function transformCodeOutsideStrings(src, fn) {
@@ -953,7 +953,8 @@ function applyMicroOptimizations(chunksList, rawDecls) {
   const allCode = chunksList.filter((c) => !c.startsWith('const __NMP_I18N_KEYS') && !c.startsWith('const NMP_LOCALE_')).join('\n')
   for (const name of rawDecls.keys()) {
     if (!SAFE_SHORTEN_RE.test(name)) continue
-    if (new RegExp(`(?:\\.|[{,]\\s*)${name}\\b`).test(allCode)) continue
+    if (new RegExp(`(?<!\\.)\\.${name}\\b|[{,]\\s*${name}\\s*:|\\{\\s*${name}\\s*[,}]`).test(allCode)) continue
+    if (!/^[A-Z0-9_]+$/.test(name) && new RegExp(`[{,]\\s*${name}\\s*[,}]`).test(allCode)) continue
     renameMap.set(name, nextShort())
   }
   const identRe = renameMap.size > 0

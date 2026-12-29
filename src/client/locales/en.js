@@ -512,4 +512,7 @@ export const NMP_LOCALE_EN = {
   "settings.pinnedImportHint": "Paste a JSON string array or one phrase per line (max 16384 chars).",
   "settings.pinnedImportBadJson": "Invalid JSON: expected an array of strings.",
   "settings.pinnedImportResult": "Imported {added}, skipped {skipped}.",
+  "settings.insightReversed": "{n}% of accepts reversed intent; manual-only reduces mismatches.",
+  "settings.sourceHabit": "Habit",
+  "settings.sourcePinned": "Pinned",
 }

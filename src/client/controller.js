@@ -353,8 +353,10 @@ export function createClientRuntime(options) {
   const sessionHabitsBySession = new Map()
   /** Privacy-preserving FNV-1a hashed frecency ({ c: count, t: timestamp }) for accepted local phrases (zero plaintext persisted). */
   const LOCAL_RECENCY_STORAGE_KEY = 'nmp.local-recency.v1'
+  const CFG_REV_STORAGE_KEY = 'nmp.cfg-rev.v1'
   const LOCAL_RECENCY_LIMIT = 50
   const FRECENCY_HALF_LIFE_MS = 7 * 24 * 60 * 60 * 1000
+  let lastKnownCfgRev = -1
   const hashRecencyKey = (key) => {
     let h = 0x811c9dc5
     for (let i = 0; i < key.length; i += 1) {
@@ -374,22 +376,36 @@ export function createClientRuntime(options) {
   const RECENCY_KEY_RE = /^[0-9a-z]{1,8}$/u
   const frecencyScore = (entry) => (entry ? Math.log2(entry.c + 1) * FRECENCY_HALF_LIFE_MS + entry.t : 0)
   const localPhraseRecency = new Map()
+  const mergeRecencyJson = (rawRecency) => {
+    if (typeof rawRecency !== 'string' || rawRecency.length === 0 || rawRecency.length > 8192) return
+    try {
+      const parsed = JSON.parse(rawRecency)
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!RECENCY_KEY_RE.test(k)) continue
+        const incoming = parseRecencyEntry(v)
+        if (incoming === null) continue
+        const cur = localPhraseRecency.get(k)
+        if (!cur) {
+          localPhraseRecency.set(k, incoming)
+        } else {
+          localPhraseRecency.set(k, { c: Math.min(999, Math.max(cur.c, incoming.c)), t: Math.max(cur.t, incoming.t) })
+        }
+      }
+      if (localPhraseRecency.size > LOCAL_RECENCY_LIMIT) {
+        const kept = [...localPhraseRecency.entries()]
+          .sort((a, b) => frecencyScore(a[1]) - frecencyScore(b[1]))
+          .slice(-LOCAL_RECENCY_LIMIT)
+        localPhraseRecency.clear()
+        for (const [k, e] of kept) localPhraseRecency.set(k, e)
+      }
+    } catch { /* ignore malformed storage */ }
+  }
   try {
     const rawRecency = typeof globalThis.localStorage?.getItem === 'function'
       ? globalThis.localStorage.getItem(LOCAL_RECENCY_STORAGE_KEY)
       : null
-    if (typeof rawRecency === 'string' && rawRecency.length > 0 && rawRecency.length <= 8192) {
-      const parsed = JSON.parse(rawRecency)
-      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const entries = Object.entries(parsed)
-          .filter(([k]) => RECENCY_KEY_RE.test(k))
-          .map(([k, v]) => [k, parseRecencyEntry(v)])
-          .filter(([, e]) => e !== null)
-          .sort((a, b) => frecencyScore(a[1]) - frecencyScore(b[1]))
-          .slice(-LOCAL_RECENCY_LIMIT)
-        for (const [k, e] of entries) localPhraseRecency.set(k, e)
-      }
-    }
+    mergeRecencyJson(rawRecency)
   } catch { /* storage unavailable */ }
   const readLocalRecency = (phrase) => {
     const norm = normalizePhraseKey(phrase)
@@ -401,6 +417,11 @@ export function createClientRuntime(options) {
     if (norm === '') return
     const hk = hashRecencyKey(norm)
     if (!RECENCY_KEY_RE.test(hk)) return
+    try {
+      if (typeof globalThis.localStorage?.getItem === 'function') {
+        mergeRecencyJson(globalThis.localStorage.getItem(LOCAL_RECENCY_STORAGE_KEY))
+      }
+    } catch { /* ignore storage errors */ }
     const prev = localPhraseRecency.get(hk)
     const nextEntry = { c: Math.min(999, (prev?.c ?? 0) + 1), t: now() }
     localPhraseRecency.delete(hk)
@@ -414,6 +435,21 @@ export function createClientRuntime(options) {
       }
     } catch { /* ignore quota/storage errors */ }
   }
+  const onStorage = (event) => {
+    if (disposed || !event || typeof event !== 'object') return
+    if (event.key === LOCAL_RECENCY_STORAGE_KEY && typeof event.newValue === 'string') {
+      mergeRecencyJson(event.newValue)
+    } else if (event.key === CFG_REV_STORAGE_KEY && typeof event.newValue === 'string') {
+      const incomingRev = Number(event.newValue)
+      const curRev = configStore.getSnapshot().revision
+      if (Number.isInteger(incomingRev) && incomingRev > Math.max(lastKnownCfgRev, Number.isInteger(curRev) ? curRev : -1)) {
+        lastKnownCfgRev = incomingRev
+        void loadStatus(RPC_TIMEOUT_STATUS_MS, true)
+      }
+    }
+  }
+  const storageTarget = typeof globalThis.window?.addEventListener === 'function' ? globalThis.window : null
+  if (storageTarget !== null) storageTarget.addEventListener('storage', onStorage)
   /** Instant Ctrl+Z Post-Adopt Ghost Resurrection buffer (draft-only accepts, RAM-only, 10s window). */
   let lastAcceptedOffer = null
   /** Advisory 0ms provisional instant offers piggybacked on session.state (RAM-only, bounded 20). */
@@ -1116,11 +1152,13 @@ export function createClientRuntime(options) {
       const nextMainPrefixStatus = prev.mainPrefixStatus != null
         ? { ...prev.mainPrefixStatus, enabled: nextConfig.reuseMainPrefix === true, redactOff: nextConfig.redactSecrets !== true }
         : prev.mainPrefixStatus
+      const nextRev = typeof value.configRevision === 'number' ? value.configRevision : 0
+      lastKnownCfgRev = Math.max(lastKnownCfgRev, nextRev)
       configStore.set({
         ...prev,
         ready: true,
         config: nextConfig,
-        revision: typeof value.configRevision === 'number' ? value.configRevision : 0,
+        revision: nextRev,
         configErrors: Array.isArray(value.configErrors) ? value.configErrors : [],
         hostError: '',
         route: value.route ?? prev.route,
@@ -1129,6 +1167,11 @@ export function createClientRuntime(options) {
         promptVersion: typeof value.promptVersion === 'string' ? value.promptVersion : prev.promptVersion,
         mode: typeof value.mode === 'string' ? value.mode : prev.mode,
       })
+      try {
+        if (typeof globalThis.localStorage?.setItem === 'function') {
+          globalThis.localStorage.setItem(CFG_REV_STORAGE_KEY, String(nextRev))
+        }
+      } catch { /* ignore quota/storage errors */ }
       // A check started before the write must not restore the prior configuration.
       void loadStatus(RPC_TIMEOUT_STATUS_MS, true)
       return { ok: true, value }
@@ -3387,6 +3430,9 @@ export function createClientRuntime(options) {
 
   function dispose() {
     disposed = true
+    if (storageTarget !== null && typeof storageTarget.removeEventListener === 'function') {
+      storageTarget.removeEventListener('storage', onStorage)
+    }
     clearTimeout(updateTimer)
     clearTimer()
     cancelStatusRetry()

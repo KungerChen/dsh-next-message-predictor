@@ -512,4 +512,7 @@ export const NMP_LOCALE_RU = {
   "settings.pinnedImportHint": "Вставьте JSON-массив строк или по одной фразе в строке (до 16384 симв.).",
   "settings.pinnedImportBadJson": "Некорректный JSON: ожидается массив строк.",
   "settings.pinnedImportResult": "Импортировано {added}, пропущено {skipped}.",
+  "settings.insightReversed": "В {n}% принятий намерение сменилось; ручной режим снизит расхождения.",
+  "settings.sourceHabit": "Привычка",
+  "settings.sourcePinned": "Закреп.",
 }

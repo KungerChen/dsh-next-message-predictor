@@ -2603,6 +2603,11 @@ export function createPredictorService(options) {
       const normKey = normalizePhraseKey(dismissedText)
       if (normKey !== '' && dismissedMeta.sessionId) {
         const hashedKey = affinityKey(normKey)
+        const affEntry = recentAcceptedByHash.get(hashedKey)
+        if (affEntry) {
+          if (affEntry.count <= 1) recentAcceptedByHash.delete(hashedKey)
+          else recentAcceptedByHash.set(hashedKey, { count: affEntry.count - 1, at: affEntry.at })
+        }
         const ts = now()
         const cutoffMs = ts - DISMISS_MEMORY_TTL_MS
         const prev = (recentDismissedKeysBySession.get(dismissedMeta.sessionId) ?? []).filter((e) => e && e.at > cutoffMs)

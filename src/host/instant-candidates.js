@@ -105,6 +105,14 @@ export function buildInstantCandidates(input) {
   const rawProposals = []
 
   // 1) Unresolved error / non-zero exit (respects readonly/no-code restrictions).
+  const assistantTextEarly = typeof finalAssistantText === 'string' ? finalAssistantText : ''
+  if (/(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(assistantTextEarly)) {
+    rawProposals.push(
+      codeRestricted
+        ? (lang === 'en' ? 'Inspect the conflicting files' : '查看冲突文件')
+        : (lang === 'en' ? 'Check git status and resolve conflicts' : '先看 git status 并排查冲突'),
+    )
+  }
   if (hasError) {
     if (entities.error) {
       if (codeRestricted) {
@@ -118,7 +126,6 @@ export function buildInstantCandidates(input) {
   }
 
   // 2) Files edited without verification test run (docs-only edit uses doc-check suggestion).
-  const assistantTextEarly = typeof finalAssistantText === 'string' ? finalAssistantText : ''
   const isDocsOnlyEdit = needsTest && entities.file !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(entities.file) && (!turnStats || turnStats.fileWrites <= 1) && (assistantTextEarly.trim() === '' || /(?:更新|修改|编辑|整理|写入|补全|updated|edited|modified|wrote|revised)/iu.test(assistantTextEarly))
   if (isDocsOnlyEdit) {
     rawProposals.push(lang === 'en' ? 'Check doc links and examples' : '检查一下文档链接和示例是否一致')
@@ -139,6 +146,9 @@ export function buildInstantCandidates(input) {
       if (!codeRestricted && !restrictions.has('test')) {
         rawProposals.push(lang === 'en' ? 'Add edge-case tests' : '补充边界测试用例')
       }
+    }
+    if (/(?:ready\s+for\s+(?:a\s+)?pr|pull\s+request|合并请求|准备提\s*PR)/iu.test(assistantTextEarly)) {
+      rawProposals.push(lang === 'en' ? 'Draft a concise PR summary' : '整理一份简洁的 PR 说明')
     }
   }
 

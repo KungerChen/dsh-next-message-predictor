@@ -512,4 +512,7 @@ export const NMP_LOCALE_DE = {
   "settings.pinnedImportHint": "JSON-String-Array oder eine Phrase pro Zeile einfügen (max. 16384 Zeichen).",
   "settings.pinnedImportBadJson": "Ungültiges JSON: String-Array erwartet.",
   "settings.pinnedImportResult": "{added} importiert, {skipped} übersprungen.",
+  "settings.insightReversed": "{n}% der Annahmen kehrten die Absicht um; nur manuell reduziert Fehltreffer.",
+  "settings.sourceHabit": "Gewohnheit",
+  "settings.sourcePinned": "Fixiert",
 }

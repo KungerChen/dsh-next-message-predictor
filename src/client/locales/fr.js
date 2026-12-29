@@ -512,4 +512,7 @@ export const NMP_LOCALE_FR = {
   "settings.pinnedImportHint": "Collez un tableau JSON de chaînes ou une phrase par ligne (max 16384 car.).",
   "settings.pinnedImportBadJson": "JSON invalide : tableau de chaînes attendu.",
   "settings.pinnedImportResult": "{added} importées, {skipped} ignorées.",
+  "settings.insightReversed": "{n}% des acceptations ont inversé l'intention ; le manuel réduit les écarts.",
+  "settings.sourceHabit": "Habitude",
+  "settings.sourcePinned": "Épinglée",
 }

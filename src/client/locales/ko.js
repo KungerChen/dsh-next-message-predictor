@@ -512,4 +512,7 @@ export const NMP_LOCALE_KO = {
   "settings.pinnedImportHint": "JSON 문자열 배열 또는 줄당 하나씩 붙여넣기 (최대 16384자).",
   "settings.pinnedImportBadJson": "잘못된 JSON: 문자열 배열이 필요합니다.",
   "settings.pinnedImportResult": "{added}개 추가, {skipped}개 건너뜀.",
+  "settings.insightReversed": "채택의 {n}%에서 의도가 반전되었습니다. 수동 전용 전환을 권장합니다.",
+  "settings.sourceHabit": "습관",
+  "settings.sourcePinned": "고정",
 }

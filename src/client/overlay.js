@@ -1922,6 +1922,21 @@ export function createOverlayComponent(react, runtime, t) {
                     '↻',
                   )
                 : null,
+              env.focused && !compactChips && showContinuationChips && geometry.width >= 480 && continuationSuffix.length >= 18
+                ? h('span', {
+                    'data-nmp-partial-cue': '',
+                    style: {
+                      flex: 'none',
+                      fontSize: '10px',
+                      lineHeight: '18px',
+                      color: NMP_CSS_FG3,
+                      opacity: 0.65,
+                      pointerEvents: 'none',
+                      whiteSpace: 'nowrap',
+                      marginLeft: '4px',
+                    },
+                  }, NMP_PARTIAL_SHORTCUT_LABEL)
+                : null,
             )
           : null)
       : visible && geometry !== null
@@ -1952,10 +1967,13 @@ export function createOverlayComponent(react, runtime, t) {
           },
           h('span', {
             ref: textRef,
+            'data-nmp-upgrading': assist.upgrading === true ? '' : undefined,
             style: {
               flex: 1,
               minWidth: 0,
               overflowWrap: 'anywhere',
+              opacity: assist.upgrading === true ? 0.72 : 1,
+              transition: 'opacity 140ms ease',
               // B08: 超过两行显示省略号；Tab 采纳仍使用完整文本。始终保持 pointerEvents: 'none' 避免拦截原生右键/粘贴/拖拽！
               display: '-webkit-box',
               WebkitLineClamp: 2,
@@ -2262,6 +2280,9 @@ export function createOverlayComponent(react, runtime, t) {
       ]
     }
 
+    const effectiveDeckIdx = deckRowIndices.includes(assist.candidateIndex)
+      ? assist.candidateIndex
+      : (deckRowIndices[0] ?? -1)
     const candidateDeckPopover = deckOpen && canOpenDeck && deckRect !== null
       ? h(
           'div',
@@ -2373,69 +2394,84 @@ export function createOverlayComponent(react, runtime, t) {
               },
             }, t(labelKey)),
           )) : null,
-          assist.candidates.length >= 2 ? h('input', {
-            type: 'text',
-            'data-nmp-deck-filter': '',
-            value: deckFilter,
-            placeholder: t('ghost.deckFilterPlaceholder'),
-            'aria-label': t('ghost.deckFilterPlaceholder'),
-            onMouseDown: (event) => event.stopPropagation(),
-            onClick: (event) => event.stopPropagation(),
-            onFocus: () => setDeckFilterFocused(true),
-            onBlur: () => setDeckFilterFocused(false),
-            onChange: (event) => setDeckFilter(event.target.value),
-            onKeyDown: (event) => {
-              if (isComposingEvent(event)) return
-              if (event.key === 'Escape') {
-                event.preventDefault()
-                event.stopPropagation()
-                if (deckFilter !== '') setDeckFilter('')
-                else {
-                  findInput(findCard(anchorRef.current))?.focus?.()
+          assist.candidates.length >= 2 ? h('div', {
+            style: { display: 'flex', alignItems: 'center', gap: '4px' },
+          },
+            h('input', {
+              type: 'text',
+              'data-nmp-deck-filter': '',
+              value: deckFilter,
+              placeholder: t('ghost.deckFilterPlaceholder'),
+              'aria-label': t('ghost.deckFilterPlaceholder'),
+              onMouseDown: (event) => event.stopPropagation(),
+              onClick: (event) => event.stopPropagation(),
+              onFocus: () => setDeckFilterFocused(true),
+              onBlur: () => setDeckFilterFocused(false),
+              onChange: (event) => setDeckFilter(event.target.value),
+              onKeyDown: (event) => {
+                if (isComposingEvent(event)) return
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  if (deckFilter !== '') setDeckFilter('')
+                  else {
+                    findInput(findCard(anchorRef.current))?.focus?.()
+                    setDeckOpen(false)
+                  }
+                  return
+                }
+                const rows = deckRowIndicesRef.current
+                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  if (rows.length > 0) {
+                    const pos = rows.indexOf(assist.candidateIndex)
+                    const targetIdx = event.key === 'ArrowDown'
+                      ? rows[pos >= 0 ? (pos + 1) % rows.length : 0]
+                      : rows[pos >= 0 ? (pos - 1 + rows.length) % rows.length : rows.length - 1]
+                    if (runtime.selectCandidateIndex?.(targetIdx)) syncVisibleRefFromStore()
+                  }
+                  return
+                }
+                if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  if (rows.length === 0) return
+                  const targetIdx = rows.includes(assist.candidateIndex) ? assist.candidateIndex : rows[0]
+                  if (targetIdx !== assist.candidateIndex && !runtime.selectCandidateIndex?.(targetIdx)) return
+                  const input = findInput(findCard(anchorRef.current))
+                  if (input && !editorHasFocus(input)) input.focus?.()
                   setDeckOpen(false)
+                  setDeckFilter('')
+                  const latestPainted = syncVisibleRefFromStore()
+                  adoptRef.current?.(event, latestPainted, true)
                 }
-                return
-              }
-              const rows = deckRowIndicesRef.current
-              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-                event.preventDefault()
-                event.stopPropagation()
-                if (rows.length > 0) {
-                  const pos = rows.indexOf(assist.candidateIndex)
-                  const targetIdx = event.key === 'ArrowDown'
-                    ? rows[pos >= 0 ? (pos + 1) % rows.length : 0]
-                    : rows[pos >= 0 ? (pos - 1 + rows.length) % rows.length : rows.length - 1]
-                  if (runtime.selectCandidateIndex?.(targetIdx)) syncVisibleRefFromStore()
-                }
-                return
-              }
-              if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
-                event.preventDefault()
-                event.stopPropagation()
-                if (rows.length === 0) return
-                const targetIdx = rows.includes(assist.candidateIndex) ? assist.candidateIndex : rows[0]
-                if (targetIdx !== assist.candidateIndex && !runtime.selectCandidateIndex?.(targetIdx)) return
-                const input = findInput(findCard(anchorRef.current))
-                if (input && !editorHasFocus(input)) input.focus?.()
-                setDeckOpen(false)
-                setDeckFilter('')
-                const latestPainted = syncVisibleRefFromStore()
-                adoptRef.current?.(event, latestPainted, true)
-              }
-            },
-            style: {
-              width: '100%',
-              boxSizing: 'border-box',
-              padding: '3px 6px',
-              borderRadius: '5px',
-              border: NMP_BD1,
-              background: 'transparent',
-              color: NMP_CSS_FG1,
-              font: 'inherit',
-              fontSize: '11px',
-              outline: 'none',
-            },
-          }) : null,
+              },
+              style: {
+                flex: 1,
+                minWidth: 0,
+                boxSizing: 'border-box',
+                padding: '3px 6px',
+                borderRadius: '5px',
+                border: NMP_BD1,
+                background: 'transparent',
+                color: NMP_CSS_FG1,
+                font: 'inherit',
+                fontSize: '11px',
+                outline: 'none',
+              },
+            }),
+            trimmedDeckFilter !== '' ? h('span', {
+              'data-nmp-deck-filter-count': '',
+              style: {
+                flex: 'none',
+                fontSize: '10px',
+                color: NMP_CSS_FG3,
+                fontFamily: 'var(--ds-font-family-code, monospace)',
+                paddingRight: '2px',
+              },
+            }, `${deckRowIndices.length}/${assist.candidates.length}`) : null,
+          ) : null,
           deckRowIndices.length === 0 && trimmedDeckFilter !== ''
             ? h('div', {
                 'data-nmp-deck-empty': '',
@@ -2449,7 +2485,7 @@ export function createOverlayComponent(react, runtime, t) {
             : null,
           deckRowIndices.map((idx, rowNum) => {
             const candText = assist.candidates[idx]
-            const active = idx === assist.candidateIndex
+            const active = idx === effectiveDeckIdx
             const src = sources[idx] ?? 'model'
             const srcHint = src === 'context' ? t('ghost.localContext') : src === 'habit' ? t('ghost.localHabit') : src === 'pinned' ? t('ghost.localPinned') : ''
             const remainingForRow = isContinuation ? candText.slice(draft.length) : candText

@@ -512,4 +512,7 @@ export const NMP_LOCALE_ES = {
   "settings.pinnedImportHint": "Pega un array JSON de cadenas o una frase por línea (máx. 16384 caracteres).",
   "settings.pinnedImportBadJson": "JSON no válido: se esperaba un array de cadenas.",
   "settings.pinnedImportResult": "Importadas {added}, omitidas {skipped}.",
+  "settings.insightReversed": "El {n}% de las aceptaciones revirtió la intención; solo manual reduce fallos.",
+  "settings.sourceHabit": "Hábito",
+  "settings.sourcePinned": "Fijada",
 }

@@ -1235,10 +1235,10 @@ const TC_ORDINARY_CONTINUE_RE = /(?<!(?:不需要|不用|不必|无需|don['’]
 
 const MAX_CONSTRAINT_CACHE = 512
 const CONSTRAINT_USER_CACHE = new Map()
-const RECALL_ERR_RE = /(?:FAIL(?:ED)?\s+([A-Za-z0-9_./:-]{3,56})|\b(TS\d{4}|error\[E\d+\]|(?:Type|Reference|Syntax|Range|Assertion|Value|Key|Attribute|Import|ModuleNotFound|Timeout|Permission|FileNotFound|ZeroDivision|Runtime|JSONDecode)Error|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ETIMEDOUT|EPERM|EBUSY|EPIPE|ERR_ASSERTION|ERR_MODULE_NOT_FOUND|HTTP\s+[45]\d{2}|panic:)\b)/u
+const RECALL_ERR_RE = /(?:FAIL(?:ED)?\s+([A-Za-z0-9_./:-]{3,56})|\b(TS\d{4}|error\[E\d+\]|(?:Type|Reference|Syntax|Range|Assertion|Value|Key|Attribute|Import|ModuleNotFound|Timeout|Permission|FileNotFound|ZeroDivision|Runtime|JSONDecode)Error|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ETIMEDOUT|EPERM|EBUSY|EPIPE|ERR_ASSERTION|ERR_MODULE_NOT_FOUND|ERR_TEST_FAILURE|HTTP\s+[45]\d{2}|panic:)\b|(CONFLICT\s*\(content\))|(<<<<<<<))/gu
 const RECALL_SKIP_ERR_RE = /(?:\.env|secret|cred(?:ential|s)?|pass(?:wd|word|phrase)?|pwd|api[_-]?key|token|(?:^|[\\/])auth\.(?:json|ya?ml|toml|env|ini)|oauth|jwt|cookie|private(?:[_-]key|\.(?:json|ya?ml|pem|key))|id_(?:rsa|dsa|ecdsa|ed25519)|npmrc|pypirc|netrc|htpasswd|kubeconfig|service[-_]?account|keystore|vault|tfstate|tfvars|\.(?:pem|key|p12|pfx|jks)(?:\.|$))/iu
-const RECALL_FILE_TICK_RE = /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))(?::\d+(?::\d+)?)?`/u
-const RECALL_FILE_PATH_RE = /(?:^|[\s"'`(])((?:src|lib|test|tests|app|packages|scripts|tools|docs|config|cmd|internal|pkg|e2e)\/[A-Za-z0-9_./-]{2,60}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))\b/u
+const RECALL_FILE_TICK_RE = /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))(?::\d+(?::\d+)?)?`/gu
+const RECALL_FILE_PATH_RE = /(?:^|[\s"'`(])((?:src|lib|test|tests|app|packages|scripts|tools|docs|config|cmd|internal|pkg|e2e)\/[A-Za-z0-9_./-]{2,60}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))\b/gu
 const RECALL_SKIP_FILE_RE = RECALL_SKIP_ERR_RE
 const OPEN_LOOP_CHECKBOX_RE = /^\s*-\s*\[\s\]\s*([^\r\n]{2,64})/mu
 const OPEN_LOOP_LABEL_RE = /(?:下一步|后续步骤|待处理|Next\s+step)\s*[:：]\s*([^\r\n。！？!?]{2,64})/iu
@@ -3167,31 +3167,41 @@ export function createSessionContextReader(options) {
       for (let i = recentRedacted.length - 1; i >= 0 && (recalledErrorTarget === '' || recalledFileTarget === ''); i -= 1) {
         const txt = recentRedacted[i]?.text ?? ''
         if (recalledErrorTarget === '') {
-          const errHit = RECALL_ERR_RE.exec(txt)
-          const errCand = (errHit?.[1] ?? errHit?.[2] ?? '').trim()
-          if (
-            errCand !== '' &&
-            !errCand.includes('..') &&
-            !(errCand.includes(':') && !errCand.startsWith('panic:')) &&
-            !RECALL_SKIP_ERR_RE.test(errCand) &&
-            !ABSOLUTE_PATH_RE.test(errCand) &&
-            !PLACEHOLDER_VALUE_RE.test(errCand) &&
-            redactSecrets(errCand).redactions === 0
-          ) recalledErrorTarget = errCand
+          RECALL_ERR_RE.lastIndex = 0
+          let errHit
+          while ((errHit = RECALL_ERR_RE.exec(txt)) !== null) {
+            const errCand = (errHit[1] ?? errHit[2] ?? errHit[3] ?? errHit[4] ?? '').trim()
+            const hasBadColon = errCand.includes(':') && !errCand.startsWith('panic:') && (!errCand.includes('::') || /(?:^|[^:]):(?:[^:]|$)/u.test(errCand))
+            if (
+              errCand !== '' &&
+              !errCand.includes('..') &&
+              !hasBadColon &&
+              !RECALL_SKIP_ERR_RE.test(errCand) &&
+              !ABSOLUTE_PATH_RE.test(errCand) &&
+              !PLACEHOLDER_VALUE_RE.test(errCand) &&
+              redactSecrets(errCand).redactions === 0
+            ) recalledErrorTarget = errCand
+          }
         }
         if (recalledFileTarget === '') {
-          const fileHit =
-            RECALL_FILE_TICK_RE.exec(txt) ??
-            RECALL_FILE_PATH_RE.exec(txt)
-          const fileCand = (fileHit?.[1] ?? '').trim()
-          if (
-            fileCand !== '' &&
-            !fileCand.includes('..') &&
-            !RECALL_SKIP_FILE_RE.test(fileCand) &&
-            !ABSOLUTE_PATH_RE.test(fileCand) &&
-            !PLACEHOLDER_VALUE_RE.test(fileCand) &&
-            redactSecrets(fileCand).redactions === 0
-          ) recalledFileTarget = fileCand
+          const pickLastFile = (re) => {
+            re.lastIndex = 0
+            let found = ''
+            let hit
+            while ((hit = re.exec(txt)) !== null) {
+              const cand = (hit[1] ?? '').trim()
+              if (
+                cand !== '' &&
+                !cand.includes('..') &&
+                !RECALL_SKIP_FILE_RE.test(cand) &&
+                !ABSOLUTE_PATH_RE.test(cand) &&
+                !PLACEHOLDER_VALUE_RE.test(cand) &&
+                redactSecrets(cand).redactions === 0
+              ) found = cand
+            }
+            return found
+          }
+          recalledFileTarget = pickLastFile(RECALL_FILE_TICK_RE) || pickLastFile(RECALL_FILE_PATH_RE)
         }
       }
       // 2-turn RAM carryover on liveStates for recalled file & error entities (guarded by verified.isCurrent()).

@@ -121,6 +121,22 @@ export function computeTelemetryInsights(summary, budget, config) {
       })
     }
   }
+  if (
+    out.length < 2 &&
+    cfg.manualOnly !== true &&
+    (Number(summary.accepted) || 0) >= 10 &&
+    typeof summary.intentReversedRate === 'number' &&
+    summary.intentReversedRate >= 15 &&
+    !out.some((i) => i.id === 'preferManual')
+  ) {
+    out.push({
+      id: 'intentReversed',
+      textKey: 'settings.insightReversed',
+      params: { n: String(Math.round(summary.intentReversedRate)) },
+      actionKey: 'settings.insightPreferManualAction',
+      patch: { manualOnly: true },
+    })
+  }
   return out.slice(0, 2)
 }
 
@@ -489,8 +505,13 @@ export function createSettingsComponent(react, runtime, t) {
     )
     if (props.summary && typeof props.summary === 'object') {
       const s = props.summary
+      const ss = s.sourceStats
+      const ts = s.triggerStats
+      const ratioPart = (e) => `${Math.max(0, Math.floor(Number(e?.accepted) || 0))}/${Math.max(0, Math.floor(Number(e?.shown) || 0))}`
+      const extraStats = (ss ? ` src=M:${ratioPart(ss.model)},C:${ratioPart(ss.context)},H:${ratioPart(ss.habit)},P:${ratioPart(ss.pinned)}` : '') +
+        (ts ? ` trig=auto:${ratioPart(ts.auto)},manual:${ratioPart(ts.manual)}` : '')
       diagLines.push(
-        `summary7d: requests=${Number(s.requests) || 0} shown=${Number(s.shown) || 0} accepted=${Number(s.accepted) || 0} acceptRate=${s.acceptRate ?? 'n/a'} reversed=${Number(s.intentReversedCount) || 0} p50=${s.latencyP50 ?? 'n/a'} p95=${s.latencyP95 ?? 'n/a'}`,
+        `summary7d: requests=${Number(s.requests) || 0} shown=${Number(s.shown) || 0} accepted=${Number(s.accepted) || 0} acceptRate=${s.acceptRate ?? 'n/a'} reversed=${Number(s.intentReversedCount) || 0} p50=${s.latencyP50 ?? 'n/a'} p95=${s.latencyP95 ?? 'n/a'}${extraStats}`,
       )
     }
     if (configState.provider !== '') diagLines.push(`${t('settings.diagnosticProvider')}: ${configState.provider}`)
@@ -2357,12 +2378,24 @@ export function createSettingsComponent(react, runtime, t) {
               localPct > 0 ? h('div', { style: { width: `${localPct}%`, background: 'var(--dsw-alias-accent-success, #22a06b)' } }) : null,
             ),
             summary.sourceStats
-              ? h('div', { 'data-nmp-source-stats': '', style: { fontSize: '11px', color: NMP_CSS_FG3, display: 'flex', gap: '10px', flexWrap: 'wrap' } },
-                  h('span', null, `${t('settings.sourceStats')}: M ${summary.sourceStats.model?.accepted ?? 0}/${summary.sourceStats.model?.shown ?? 0} · C ${summary.sourceStats.context?.accepted ?? 0}/${summary.sourceStats.context?.shown ?? 0} · H ${summary.sourceStats.habit?.accepted ?? 0}/${summary.sourceStats.habit?.shown ?? 0} · P ${summary.sourceStats.pinned?.accepted ?? 0}/${summary.sourceStats.pinned?.shown ?? 0}`),
-                  (Number(summary.intentReversedCount) || 0) > 0
-                    ? h('span', { style: { color: NMP_WARNING } }, `${t('settings.intentReversed')} ${summary.intentReversedCount}${typeof summary.intentReversedRate === 'number' ? ` (${summary.intentReversedRate}%)` : ''}`)
-                    : null,
-                )
+              ? (() => {
+                  const fmtRate = (label, e, tip) => {
+                    const a = Math.max(0, Math.floor(Number(e?.accepted) || 0))
+                    const sh = Math.max(0, Math.floor(Number(e?.shown) || 0))
+                    const pct = sh > 0 ? ` (${Math.round((a / sh) * 100)}%)` : ''
+                    return h('span', { title: tip }, `${label} ${a}/${sh}${pct}`)
+                  }
+                  return h('div', { 'data-nmp-source-stats': '', style: { fontSize: '11px', color: NMP_CSS_FG3, display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },
+                    h('span', null, `${t('settings.sourceStats')}:`),
+                    fmtRate(t('settings.sourceModel'), summary.sourceStats.model, t('settings.sourceModel')),
+                    fmtRate('C', summary.sourceStats.context, t('ghost.localContext')),
+                    fmtRate(t('settings.sourceHabit'), summary.sourceStats.habit, t('settings.sourceHabit')),
+                    fmtRate(t('settings.sourcePinned'), summary.sourceStats.pinned, t('settings.sourcePinned')),
+                    (Number(summary.intentReversedCount) || 0) > 0
+                      ? h('span', { style: { color: NMP_WARNING } }, `${t('settings.intentReversed')} ${summary.intentReversedCount}${typeof summary.intentReversedRate === 'number' ? ` (${summary.intentReversedRate}%)` : ''}`)
+                      : null,
+                  )
+                })()
               : null,
           )
         : null

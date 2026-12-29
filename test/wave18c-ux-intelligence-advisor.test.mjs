@@ -97,7 +97,8 @@ test('Wave 18C: context-builder expands JS/Py/POSIX/HTTP error & .yaml/.vue file
   const r1 = await reader.read({ sessionId: 's-18c-recall', turnId: 't1a3', completedEventSeq: 4, branchEpoch: 'v1' }, DEFAULT_CONFIG)
   assert.equal(r1.ok, true)
   assert.equal(r1.contextEntities.file, 'src/components/App.vue')
-  assert.equal(r1.contextEntities.error, 'TypeError')
+  // Wave 20C switches tail recall to the last valid error match in the message.
+  assert.equal(r1.contextEntities.error, 'ENOENT')
 
   // Next turn without file/error mention carries over from liveState (<= 2 turns).
   events.push(
@@ -112,7 +113,7 @@ test('Wave 18C: context-builder expands JS/Py/POSIX/HTTP error & .yaml/.vue file
   const r2 = await reader.read({ sessionId: 's-18c-recall', turnId: 't2a7', completedEventSeq: 8, branchEpoch: 'v1' }, DEFAULT_CONFIG)
   assert.equal(r2.ok, true)
   assert.equal(r2.contextEntities.file, 'src/components/App.vue')
-  assert.equal(r2.contextEntities.error, 'TypeError')
+  assert.equal(r2.contextEntities.error, 'ENOENT')
 })
 
 test('Wave 18C: previewPinnedMacro expands valid tokens, flags unknown tokens & checks maxGraphemes', () => {

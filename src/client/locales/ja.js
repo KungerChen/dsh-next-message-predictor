@@ -512,4 +512,7 @@ export const NMP_LOCALE_JA = {
   "settings.pinnedImportHint": "JSON文字列配列または1行1フレーズで貼り付け（最大16384文字）。",
   "settings.pinnedImportBadJson": "無効なJSON：文字列配列が必要です。",
   "settings.pinnedImportResult": "{added} 件追加、{skipped} 件スキップ。",
+  "settings.insightReversed": "採用の {n}% で意図が反転しました。手動のみで改善できます。",
+  "settings.sourceHabit": "習慣",
+  "settings.sourcePinned": "固定",
 }
