@@ -980,16 +980,17 @@ function applyMicroOptimizations(chunksList, rawDecls) {
       for (const m of c.matchAll(/\b([A-Z][A-Z0-9_]{5,}|nmp[A-Z]\w*)\b/g)) SAFE_SKIP_NAMES.add(m[1])
     }
   }
+  let codeOnly = ''
+  transformCodeOutsideStrings(allCode, (c) => { codeOnly += c + '""'; return c })
+  const allSkippedCode = chunksList.filter((c) => isSkippedChunk(c)).join('\n')
   for (const name of rawDecls.keys()) {
     if (!SAFE_SHORTEN_RE.test(name) || SAFE_SKIP_NAMES.has(name)) continue
-    if (new RegExp(`(?<!\\.)\\.${name}\\b|[{,]\\s*${name}\\s*:|(?<!\\$)\\{\\s*${name}\\s*[,}]`).test(allCode)) continue
+    if (new RegExp(`\\b${name}\\b`).test(allSkippedCode)) continue
+    if (new RegExp(`\\.${name}\\b|[{,]\\s*${name}\\s*:|[,{]\\s*${name}\\s*(?:[,}=]|$)`).test(codeOnly)) continue
     renameMap.set(name, nextShort())
   }
   // Conservative unique-name local shortener: shorten local const/let/var/function names (len >= 10)
   // declared strictly once outside skipped chunks, never used as property access/key/shorthand/destructure/param/accessor.
-  let codeOnly = ''
-  transformCodeOutsideStrings(allCode, (c) => { codeOnly += c + '""'; return c })
-  const allSkippedCode = chunksList.filter((c) => isSkippedChunk(c)).join('\n')
   const localDeclCounts = new Map()
   for (const m of codeOnly.matchAll(/\b(?:const|let|var|function\*?)\s+([a-z][a-zA-Z0-9_]{9,})\b/g)) {
     const nm = m[1]

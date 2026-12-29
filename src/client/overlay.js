@@ -610,6 +610,7 @@ export function createOverlayComponent(react, runtime, t) {
       let writable = readEditorWritable(initInput)
       let hasInput = initInput !== null
       const signalsStoreGetComposing = () => runtime.signalsStore.getSnapshot().composing === true
+      const syncComposing = () => runtime.noteComposing(readComposing(findInput(card)))
       const onMutation = (records) => {
         const input = findInput(card)
         const anchorEl = anchorRef.current
