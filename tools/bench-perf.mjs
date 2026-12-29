@@ -5,7 +5,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { extractTurnConstraints, redactSecrets, trimMessages } from '../src/host/context-builder.js'
+import { createSessionContextReader, extractTurnConstraints, redactSecrets, trimMessages } from '../src/host/context-builder.js'
+import { DEFAULT_CONFIG } from '../src/shared/config.js'
 import { countGraphemes } from '../src/shared/output-validation.js'
 import { classifyDisplayDecision, isAskingHighImpactApproval } from '../src/host/semantic-filter.js'
 import { createPersistentLedger } from '../src/host/budget-ledger.js'
@@ -74,6 +75,10 @@ async function main() {
     maxMessages: 12, maxCodePoints: 6000, targetInputTokens: 2000,
     turnFacts: '工具调用 3 次', conversationLanguage: 'zh', strategy: 'enhanced',
   }), { warmup: 5, rounds: 11, iters: 1 })
+  bench('trimMessages (40 turns, tight re-anchor)', () => trimMessages(messages.slice(0, 80), {
+    maxMessages: 12, maxCodePoints: 6000, targetInputTokens: 1200,
+    turnFacts: '工具调用 2 次', conversationLanguage: 'zh', strategy: 'enhanced',
+  }), { warmup: 5, rounds: 11, iters: 1 })
 
   const graphemeFast = bench('countGraphemes BMP fast-path (10k calls)', () => countGraphemes(bmpSample), { warmup: 2, rounds: 11, iters: 10_000 })
   const graphemeRef = bench('Intl.Segmenter reference (10k calls)', () => {
@@ -94,6 +99,51 @@ async function main() {
     finalAssistantText: '准备推送到远端。确认后执行？',
     conversationLanguage: 'zh',
   }), { warmup: 20, rounds: 11, iters: 100 })
+
+  // Live 100-turn contextReader.read() benchmark: cold vs surfaceCache warm hit vs 1-turn delta.
+  {
+    const session = { id: 'bench-s', seq: 10_000 }
+    const makeEv = (t, baseSeq, uText, aText) => [
+      { type: 'turn/start', seq: baseSeq, data: { turn: t } },
+      { type: 'user/message', seq: baseSeq + 1, data: { turn: t, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: uText }] } },
+      { type: 'assistant/message', seq: baseSeq + 2, data: { turn: t, message: { role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: aText }] } } },
+      { type: 'turn/end', seq: baseSeq + 3, time: Date.now() - 500, data: { turn: t, reason: { kind: 'completed' } } },
+    ]
+    let events = []
+    for (let t = 1; t <= 100; t += 1) {
+      events = events.concat(makeEv(t, (t - 1) * 4 + 1, messages[(t - 1) * 2].text, messages[(t - 1) * 2 + 1].text))
+    }
+    const reader = createSessionContextReader({
+      getSession: () => session,
+      getSessionQuery: () => ({
+        readSurface: async () => ({ events, capturedThroughSeq: events.at(-1).seq, inheritedEventCount: 0 }),
+        readSession: async () => ({ events }),
+      }),
+    })
+    for (const ev of events) reader.noteEvent(session, ev)
+    const cfg = { ...DEFAULT_CONFIG, redactSecrets: true }
+    const anchor100 = { sessionId: 'bench-s', branchEpoch: 'v1', turnId: `t100a${events.at(-2).seq}`, completedEventSeq: events.at(-1).seq, contextRevision: `100:${events.at(-2).seq}` }
+    const t0Cold = process.hrtime.bigint()
+    await reader.read(anchor100, cfg)
+    const coldMs = Number(process.hrtime.bigint() - t0Cold) / 1e6
+    const warmSamples = []
+    for (let r = 0; r < 11; r += 1) {
+      const t0 = process.hrtime.bigint()
+      await reader.read(anchor100, cfg)
+      warmSamples.push(Number(process.hrtime.bigint() - t0) / 1e6)
+    }
+    const warmMs = median(warmSamples)
+    const turn101 = makeEv(101, 401, '第 101 轮：运行测试验证改动。', '已完成第 101 轮回复。')
+    events = events.concat(turn101)
+    for (const ev of turn101) reader.noteEvent(session, ev)
+    const anchor101 = { sessionId: 'bench-s', branchEpoch: 'v1', turnId: 't101a403', completedEventSeq: 404, contextRevision: '101:403' }
+    const t0Delta = process.hrtime.bigint()
+    await reader.read(anchor101, cfg)
+    const deltaMs = Number(process.hrtime.bigint() - t0Delta) / 1e6
+    console.log(`${'contextReader.read 100-turn (cold)'.padEnd(46)} ${coldMs.toFixed(3).padStart(9)} ms`)
+    console.log(`${'contextReader.read 100-turn (warm hit)'.padEnd(46)} ${warmMs.toFixed(3).padStart(9)} ms  (${(coldMs / warmMs).toFixed(1)}x vs cold)`)
+    console.log(`${'contextReader.read 101-turn (+1 delta)'.padEnd(46)} ${deltaMs.toFixed(3).padStart(9)} ms  (${(coldMs / deltaMs).toFixed(1)}x vs cold)`)
+  }
 
   // Disk benchmark: coalesced single-fsync reserve() after deferred settle()
   const dir = await mkdtemp(join(tmpdir(), 'nmp-bench-ledger-'))
