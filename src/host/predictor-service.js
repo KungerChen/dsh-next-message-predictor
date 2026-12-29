@@ -59,7 +59,7 @@ import { NO_REASONING_EFFORTS } from './budget-ledger.js'
 import { produceFixedSuggestion, PROVIDER_KIND as FIXED_PROVIDER_KIND } from './fake-provider.js'
 import { createDiagnostics } from './diagnostics.js'
 import { createRequestRegistry } from './request-registry.js'
-import { classifyDisplayDecision, semanticViolation } from './semantic-filter.js'
+import { classifyDisplayDecision, clearSemanticFilterCache, semanticViolation } from './semantic-filter.js'
 import { createSessionState, upgradeSessionState } from './session-state.js'
 import { sanitizeReasonCode } from './usage-accounting.js'
 import { clearContextCaches, findHabitPhrases, trimMessages } from './context-builder.js'
@@ -265,14 +265,20 @@ export function createPredictorService(options) {
   /** RAM-only per-session soft dismissal memory ({ key, at }, 15 min TTL, max 5 per session, cleared on dispose). */
   const DISMISS_MEMORY_TTL_MS = 15 * 60 * 1000
   const recentDismissedKeysBySession = boundedMap(64)
-  /** Privacy-preserving RAM-only accepted phrase affinity (SHA-256 16-hex -> { count, at }, zero plaintext). */
+  /** Privacy-preserving RAM-only accepted phrase affinity (SHA-256 16-hex -> { count, at }, 24h TTL, zero plaintext). */
+  const AFFINITY_TTL_MS = 24 * 60 * 60 * 1000
   const recentAcceptedByHash = boundedMap(64)
   const affinityKey = (normKey) => createHash('sha256').update(normKey, 'utf8').digest('hex').slice(0, 16)
   const affinityBoost = (text) => {
     const key = normalizePhraseKey(text)
     if (key === '') return 0
-    const entry = recentAcceptedByHash.get(affinityKey(key))
+    const ak = affinityKey(key)
+    const entry = recentAcceptedByHash.get(ak)
     if (!entry || !Number.isFinite(entry.count) || entry.count <= 0) return 0
+    if (typeof entry.at !== 'number' || now() - entry.at > AFFINITY_TTL_MS) {
+      recentAcceptedByHash.delete(ak)
+      return 0
+    }
     return Math.min(4, entry.count * 2)
   }
   /** suggestionId -> { sessionId, texts } lightweight RAM map for recording/clearing dismissed phrase keys (cleared on dispose). */
@@ -347,6 +353,26 @@ export function createPredictorService(options) {
     for (const [sid, entry] of prewarmCache) {
       if (entry.expiresAt <= ts) prewarmCache.delete(sid)
     }
+    const dismissCutoff = ts - DISMISS_MEMORY_TTL_MS
+    const dismissDeletes = []
+    const dismissUpdates = []
+    for (const [sid, list] of recentDismissedKeysBySession.entries()) {
+      if (!Array.isArray(list)) {
+        dismissDeletes.push(sid)
+        continue
+      }
+      const kept = list.filter((e) => e && typeof e.key === 'string' && typeof e.at === 'number' && e.at > dismissCutoff)
+      if (kept.length === 0) dismissDeletes.push(sid)
+      else if (kept.length !== list.length) dismissUpdates.push([sid, kept])
+    }
+    for (const sid of dismissDeletes) recentDismissedKeysBySession.delete(sid)
+    for (const [sid, kept] of dismissUpdates) recentDismissedKeysBySession.set(sid, kept)
+    const affinityCutoff = ts - AFFINITY_TTL_MS
+    const affinityDeletes = []
+    for (const [ak, entry] of recentAcceptedByHash.entries()) {
+      if (!entry || typeof entry.at !== 'number' || entry.at <= affinityCutoff) affinityDeletes.push(ak)
+    }
+    for (const ak of affinityDeletes) recentAcceptedByHash.delete(ak)
   }
 
   function ensureIdleSweep() {
@@ -778,7 +804,7 @@ export function createPredictorService(options) {
               let score = BARE_ACK_HABIT_RE.test(String(text).trim()) ? -4 : 0
               if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
               if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
-              if (localDismissedKeys.size > 0 && localDismissedKeys.has(normalizePhraseKey(text))) score -= 4
+              if (localDismissedKeys.size > 0 && localDismissedKeys.has(affinityKey(normalizePhraseKey(text)))) score -= 4
               score += affinityBoost(text)
               return { text, idx, score }
             })
@@ -806,7 +832,7 @@ export function createPredictorService(options) {
             if (lang === 'en') score += hasCjk ? -2 : 2
             if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
             if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
-            if (localDismissedKeys.size > 0 && localDismissedKeys.has(normalizePhraseKey(text))) score -= 4
+            if (localDismissedKeys.size > 0 && localDismissedKeys.has(affinityKey(normalizePhraseKey(text)))) score -= 4
             score += affinityBoost(text)
             return { text, idx, score }
           })
@@ -828,7 +854,7 @@ export function createPredictorService(options) {
         maxCount: 3,
       })
       for (const text of instantList) {
-        if (localDismissedKeys.size > 0 && localDismissedKeys.has(normalizePhraseKey(text))) continue
+        if (localDismissedKeys.size > 0 && localDismissedKeys.has(affinityKey(normalizePhraseKey(text)))) continue
         add(text, SOURCE_CONTEXT)
       }
     }
@@ -1733,7 +1759,7 @@ export function createPredictorService(options) {
             if (needsTest && /(?:测试|回归|验证|检查|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 1.5
             if (hasError && /(?:报错|日志|原因|排查|修复|修一下|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 1.5
             if ((needsTest || hasError || anyGrounded) && BARE_GENERIC_RE.test(text.trim())) score -= 2.0
-            if (dismissedKeys.size > 0 && dismissedKeys.has(normalizePhraseKey(text))) score -= 4.0
+            if (dismissedKeys.size > 0 && dismissedKeys.has(affinityKey(normalizePhraseKey(text)))) score -= 4.0
             return { text, idx, score }
           })
           .sort((a, b) => b.score - a.score || a.idx - b.idx)
@@ -2363,10 +2389,11 @@ export function createPredictorService(options) {
       const dismissedText = resolvedIdx >= 0 ? (allTexts[resolvedIdx] ?? '') : ''
       const normKey = normalizePhraseKey(dismissedText)
       if (normKey !== '' && dismissedMeta.sessionId) {
+        const hashedKey = affinityKey(normKey)
         const ts = now()
         const cutoffMs = ts - DISMISS_MEMORY_TTL_MS
         const prev = (recentDismissedKeysBySession.get(dismissedMeta.sessionId) ?? []).filter((e) => e && e.at > cutoffMs)
-        const next = [...prev.filter((e) => e.key !== normKey), { key: normKey, at: ts }].slice(-5)
+        const next = [...prev.filter((e) => e.key !== hashedKey), { key: hashedKey, at: ts }].slice(-5)
         recentDismissedKeysBySession.set(dismissedMeta.sessionId, next)
       }
     }
@@ -2405,9 +2432,10 @@ export function createPredictorService(options) {
         recentAcceptedByHash.set(ak, { count: Math.min(99, (prevAff?.count ?? 0) + 1), at: now() })
       }
       if (normKey !== '' && acceptedMeta.sessionId) {
+        const hashedKey = affinityKey(normKey)
         const prev = recentDismissedKeysBySession.get(acceptedMeta.sessionId)
         if (Array.isArray(prev) && prev.length > 0) {
-          const kept = prev.filter((e) => e && e.key !== normKey)
+          const kept = prev.filter((e) => e && e.key !== hashedKey)
           if (kept.length === 0) recentDismissedKeysBySession.delete(acceptedMeta.sessionId)
           else recentDismissedKeysBySession.set(acceptedMeta.sessionId, kept)
         }
@@ -2435,6 +2463,10 @@ export function createPredictorService(options) {
     if (adapter.sendClaimAvailable?.() !== true) return refuse('send-unavailable')
     const offer = sessionState.sendableOffer(suggestionId, sessionId, sessionVersion, expectedConfigRevision)
     if (offer === null) return refuse('session-state-changed')
+    const claimedIndex = Number.isInteger(body.index) ? body.index : 0
+    if (offer.fallback === true || body.source === SOURCE_CONTEXT || offer.sources?.[claimedIndex] === SOURCE_CONTEXT) {
+      return refuse('send-unavailable')
+    }
     const readState = () => adapter.readSessionState(sessionId, signal ?? new AbortController().signal)
     let completion
     let live
@@ -2492,34 +2524,9 @@ export function createPredictorService(options) {
         isSessionRevision(body.expectedConfigRevision) &&
         body.expectedConfigRevision === revision &&
         !snap.paused &&
-        snap.terminal === ''
+        (snap.terminal === '' || snap.terminal === 'dismissed')
       ) {
-        let hit = undefined
-        const intentProbes = ['', ...PREDICT_INTENTS]
-        outerPiggyback: for (let attempt = 9; attempt >= 0; attempt -= 1) {
-          for (const intent of intentProbes) {
-            const probeKey = cacheKeyFor({ anchor, trigger: 'manual', attempt, ...(intent !== '' ? { intent } : {}) })
-            const found = cachedOffer(probeKey)
-            if (found !== undefined && found.kind === RESULT_OFFER && found.expiresAt > now()) {
-              hit = found
-              break outerPiggyback
-            }
-          }
-        }
-        if (hit === undefined) {
-          const autoKey = cacheKeyFor({ anchor, trigger: 'auto', attempt: 0 })
-          const autoHit = cachedOffer(autoKey)
-          if (autoHit !== undefined && autoHit.kind === RESULT_OFFER && autoHit.expiresAt > now()) {
-            hit = autoHit
-          }
-        }
-        if (hit !== undefined && sessionState.registerOffer(hit, sessionId, turn, snap, anchor, revision)) {
-          const freshSnap = sessionState.snapshot(sessionId, turn)
-          return operationResult(operation, {
-            ...freshSnap,
-            cachedOffer: { result: hit, configRevision: revision, sessionVersion: freshSnap },
-          })
-        }
+        return hydratePiggybackedOffer(operation, sessionId, anchor, turn, snap)
       }
       return operationResult(operation, snap)
     }
@@ -2530,6 +2537,76 @@ export function createPredictorService(options) {
     const result = sessionState.changePause(sessionId, turn, paused, expectedHostId, expectedPauseRevision)
     if (result.reason) return operationError(operation, result.reason, 'session pause update refused', 409)
     return operationResult(operation, result.state)
+  }
+
+  async function hydratePiggybackedOffer(operation, sessionId, anchor, turn, snap) {
+    const requestRevision = revision
+    let verification
+    try {
+      verification = await contextReader.verifyAnchor(anchor)
+    } catch {
+      return operationResult(operation, sessionState.snapshot(sessionId, turn))
+    }
+    const latestSnap = sessionState.snapshot(sessionId, turn)
+    if (
+      disposed ||
+      effective.config.enabled !== true ||
+      requestRevision !== revision ||
+      !verification?.ok ||
+      !verification.isCurrent?.() ||
+      latestSnap.paused ||
+      (latestSnap.terminal !== '' && latestSnap.terminal !== 'dismissed') ||
+      latestSnap.pauseRevision !== snap.pauseRevision ||
+      latestSnap.turnRevision !== snap.turnRevision
+    ) {
+      return operationResult(operation, latestSnap)
+    }
+    let hit = undefined
+    let hitTrigger = 'manual'
+    const intentProbes = ['', ...PREDICT_INTENTS]
+    outerPiggyback: for (let attempt = 9; attempt >= 0; attempt -= 1) {
+      for (const intent of intentProbes) {
+        const probeKey = cacheKeyFor({ anchor, trigger: 'manual', attempt, sessionVersion: latestSnap, ...(intent !== '' ? { intent } : {}) })
+        const found = cachedOffer(probeKey)
+        if (found !== undefined && found.kind === RESULT_OFFER && found.expiresAt > now()) {
+          hit = found
+          hitTrigger = 'manual'
+          break outerPiggyback
+        }
+      }
+    }
+    const resumedAt = sessionState.resumedAt(sessionId)
+    const autoAllowed = latestSnap.terminal === '' && !(resumedAt > 0 && (verification.completedAt ?? 0) <= resumedAt)
+    if (hit === undefined && autoAllowed) {
+      const autoKey = cacheKeyFor({ anchor, trigger: 'auto', attempt: 0, sessionVersion: latestSnap })
+      const autoHit = cachedOffer(autoKey)
+      if (autoHit !== undefined && autoHit.kind === RESULT_OFFER && autoHit.expiresAt > now()) {
+        hit = autoHit
+        hitTrigger = 'auto'
+      }
+    }
+    if (hit === undefined || !verification.isCurrent?.() || disposed || requestRevision !== revision) {
+      return operationResult(operation, sessionState.snapshot(sessionId, turn))
+    }
+    if (!sessionState.registerOffer(hit, sessionId, turn, latestSnap, anchor, revision)) {
+      return operationResult(operation, sessionState.snapshot(sessionId, turn))
+    }
+    if (typeof hit.suggestionId === 'string' && hit.suggestionId !== '' && !recordedOfferIds.has(hit.suggestionId)) {
+      const origin = offerMetaById.get(hit.suggestionId)
+      if (origin !== undefined) {
+        offerMetaById.delete(hit.suggestionId)
+        recordResult(hit, origin.request, origin.dispatchKey, origin.startedAt, origin.meta, { cached: false })
+      } else {
+        const syntheticReq = { requestId: `piggy-${randomId()}`, anchor, trigger: hitTrigger, sessionVersion: latestSnap }
+        recordResult(hit, syntheticReq, dispatchKeyFor(syntheticReq), now(), undefined, { cached: false })
+      }
+    }
+    diagnostics.count('cacheHits')
+    const freshSnap = sessionState.snapshot(sessionId, turn)
+    return operationResult(operation, {
+      ...freshSnap,
+      cachedOffer: { result: hit, configRevision: revision, sessionVersion: freshSnap },
+    })
   }
 
   /** O01 + B05：客户端回报展示/覆盖/过期/关闭；展示后账本标记 shown。 */
@@ -2884,6 +2961,7 @@ export function createPredictorService(options) {
     recentAcceptedByHash.clear()
     suggestionDispatches.clear()
     clearContextCaches()
+    clearSemanticFilterCache()
     diagnostics.record('service-dispose')
   }
 

@@ -419,7 +419,7 @@ export function createSettingsComponent(react, runtime, t) {
                 const text = diagLines.join('\n')
                 const write = globalThis.navigator?.clipboard?.writeText
                 if (typeof write === 'function') {
-                  void Promise.resolve(write.call(globalThis.navigator.clipboard, text)).then(() => {
+                  void Promise.resolve().then(() => write.call(globalThis.navigator.clipboard, text)).then(() => {
                     if (!aliveRef.current) return
                     setDiagCopied(true)
                     clearTimeout(diagCopiedTimerRef.current)
@@ -1637,7 +1637,7 @@ export function createSettingsComponent(react, runtime, t) {
             const text = JSON.stringify(pinnedList, null, 2)
             const write = globalThis.navigator?.clipboard?.writeText
             if (typeof write === 'function') {
-              void Promise.resolve(write.call(globalThis.navigator.clipboard, text)).then(() => {
+              void Promise.resolve().then(() => write.call(globalThis.navigator.clipboard, text)).then(() => {
                 if (!mountedRef.current) return
                 setPinnedCopied(true)
                 clearTimeout(pinnedCopiedTimerRef.current)

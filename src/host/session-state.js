@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, normalize } from 'node:path'
 import { OFFER_TTL_MS } from '../shared/config.js'
+import { offerRing } from '../shared/protocol.js'
 
 const SESSION_STORES = Symbol.for('dsh-next-message-predictor.session-stores.v1')
 const MAX_PAUSE_SESSIONS = 4096
@@ -396,6 +397,8 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
       expiresAt: offer.expiresAt,
       pauseRevision: state.pauseRevision,
       turnRevision: state.turnRevision,
+      fallback: offer.fallback === true,
+      sources: offerRing(offer).map((e) => e.source),
     })
     return true
   }

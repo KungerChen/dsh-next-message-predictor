@@ -508,7 +508,15 @@ for (const relative of INPUTS) {
     continue
   }
   const raw = (relative === 'src/shared/build-id.js' ? buildIdSource : readFileSync(absolute, 'utf8')).replace(/\r\n/g, '\n')
+  const startMatches = raw.match(/\/\* @nmp-host-only-start \*\//g) ?? []
+  const endMatches = raw.match(/\/\* @nmp-host-only-end \*\//g) ?? []
+  if (startMatches.length !== endMatches.length) {
+    throw new Error(`mismatched @nmp-host-only markers in ${relative}: ${startMatches.length} start vs ${endMatches.length} end`)
+  }
   const stripped = stripExports(stripImports(raw)).replace(/\/\* @nmp-host-only-start \*\/[\s\S]*?\/\* @nmp-host-only-end \*\//g, '')
+  if (/@nmp-host-only/.test(stripped)) {
+    throw new Error(`unstripped @nmp-host-only marker left in ${relative}`)
+  }
   const body = compactJsChunk(stripped).trim()
   if (body === '') throw new Error(`empty module after stripping: ${relative}`)
   if (/^\s*(import|export)\s/m.test(body)) throw new Error(`import/export left after stripping: ${relative}`)

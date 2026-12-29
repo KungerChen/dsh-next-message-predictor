@@ -37,6 +37,7 @@ import {
   OPERATION_STATUS,
   OPERATION_UPDATE_APPLY,
   OPERATION_LEDGER_RECOVER,
+  SOURCE_CONTEXT,
   SOURCE_HABIT,
   SOURCE_MODEL,
   SOURCE_PINNED,
@@ -164,6 +165,7 @@ const INITIAL_ASSIST = {
   offerDraftRev: -1,
   sessionVersion: null,
   expiresAt: 0,
+  fallback: false,
   reason: '',
   error: '',
   hintMs: undefined,
@@ -263,7 +265,11 @@ export function createClientRuntime(options) {
   })
   /** The composer calls this once a 'none' notice has been on screen long enough. */
   function clearNotice() {
-    if (noticeStore.getSnapshot().kind !== '') noticeStore.set(INITIAL_NOTICE)
+    const cur = noticeStore.getSnapshot()
+    if (cur.kind === 'pin-feedback') {
+      try { globalThis.sessionStorage?.removeItem?.(PIN_TOAST_STORAGE_KEY) } catch { /* ignore */ }
+    }
+    if (cur.kind !== '') noticeStore.set(INITIAL_NOTICE)
   }
 
   let disposed = false
@@ -280,6 +286,7 @@ export function createClientRuntime(options) {
   let manualFallback = null
   let sessionQuery = null
   let sessionPollTimer
+  let sessionPollDueAt = 0
   let sessionRead = null
   let sessionWrite = null
   let terminalWrite = null
@@ -351,12 +358,14 @@ export function createClientRuntime(options) {
     return (h >>> 0).toString(36)
   }
   const parseRecencyEntry = (v) => {
-    if (Number.isFinite(v) && v > 0) return { c: 1, t: v }
+    const maxT = now() + 86_400_000
+    if (Number.isFinite(v) && v > 0) return { c: 1, t: Math.min(maxT, v) }
     if (v !== null && typeof v === 'object' && !Array.isArray(v) && Number.isFinite(v.c) && v.c > 0 && Number.isFinite(v.t) && v.t > 0) {
-      return { c: Math.min(999, Math.floor(v.c)), t: v.t }
+      return { c: Math.min(999, Math.floor(v.c)), t: Math.min(maxT, v.t) }
     }
     return null
   }
+  const RECENCY_KEY_RE = /^[0-9a-z]{1,8}$/u
   const frecencyScore = (entry) => (entry ? Math.log2(entry.c + 1) * FRECENCY_HALF_LIFE_MS + entry.t : 0)
   const localPhraseRecency = new Map()
   try {
@@ -367,8 +376,9 @@ export function createClientRuntime(options) {
       const parsed = JSON.parse(rawRecency)
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const entries = Object.entries(parsed)
+          .filter(([k]) => RECENCY_KEY_RE.test(k))
           .map(([k, v]) => [k, parseRecencyEntry(v)])
-          .filter(([k, e]) => typeof k === 'string' && k.length > 0 && k.length <= 16 && e !== null)
+          .filter(([, e]) => e !== null)
           .sort((a, b) => frecencyScore(a[1]) - frecencyScore(b[1]))
           .slice(-LOCAL_RECENCY_LIMIT)
         for (const [k, e] of entries) localPhraseRecency.set(k, e)
@@ -384,6 +394,7 @@ export function createClientRuntime(options) {
     const norm = normalizePhraseKey(phrase)
     if (norm === '') return
     const hk = hashRecencyKey(norm)
+    if (!RECENCY_KEY_RE.test(hk)) return
     const prev = localPhraseRecency.get(hk)
     const nextEntry = { c: Math.min(999, (prev?.c ?? 0) + 1), t: now() }
     localPhraseRecency.delete(hk)
@@ -391,7 +402,7 @@ export function createClientRuntime(options) {
     while (localPhraseRecency.size > LOCAL_RECENCY_LIMIT) localPhraseRecency.delete(localPhraseRecency.keys().next().value)
     try {
       if (typeof globalThis.localStorage?.setItem === 'function') {
-        const obj = {}
+        const obj = Object.create(null)
         for (const [k, v] of localPhraseRecency) obj[k] = v
         globalThis.localStorage.setItem(LOCAL_RECENCY_STORAGE_KEY, JSON.stringify(obj))
       }
@@ -524,6 +535,7 @@ export function createClientRuntime(options) {
       contextRevision: state.contextRevision,
       configRevision: state.configRevision,
       sessionVersion: state.sessionVersion,
+      fallback: state.fallback === true,
       ...(state.restoredAfterUndo === true ? { restoredAfterUndo: true } : {}),
     }
   }
@@ -849,6 +861,7 @@ export function createClientRuntime(options) {
       configRevision: configStore.getSnapshot().revision,
       offerDraftRev: env.draftRev,
       sessionVersion: result.sessionVersion ?? null,
+      fallback: result.fallback === true,
       ...(result.restoredAfterUndo === true ? { restoredAfterUndo: true } : {}),
     })
     timer = setTimeout(() => {
@@ -1154,9 +1167,10 @@ export function createClientRuntime(options) {
   function pollIntervalMs() {
     if (!latestEnv?.windowVisible) return 10000
     if (!latestEnv?.windowFocused) return 5000
-    if (latestEnv.running || !semanticEmpty(latestEnv)) return 4000
+    if (latestEnv.running) return 4000
     const status = assistStore.getSnapshot().status
     if (status === 'offered' || status === 'waiting' || status === 'requesting' || completionArm !== null) return SESSION_POLL_MS
+    if (!semanticEmpty(latestEnv)) return 4000
     if (now() - lastActivityAt < 10000) return 1500
     return 3000
   }
@@ -1192,6 +1206,7 @@ export function createClientRuntime(options) {
   function cancelSessionRead() {
     clearTimeout(sessionPollTimer)
     sessionPollTimer = undefined
+    sessionPollDueAt = 0
     sessionRead?.abort()
     sessionRead = null
   }
@@ -1209,10 +1224,13 @@ export function createClientRuntime(options) {
   function scheduleSessionRead() {
     if (disposed || sessionQuery === null || sessionWrite !== null) return
     clearTimeout(sessionPollTimer)
+    const delay = pollIntervalMs()
+    sessionPollDueAt = now() + delay
     sessionPollTimer = setTimeout(() => {
       sessionPollTimer = undefined
+      sessionPollDueAt = 0
       void refreshSessionState()
-    }, pollIntervalMs())
+    }, delay)
     sessionPollTimer?.unref?.()
   }
 
@@ -1277,7 +1295,7 @@ export function createClientRuntime(options) {
     if (
       !workInvalidated &&
       !value.paused &&
-      value.terminal === '' &&
+      (value.terminal === '' || value.terminal === 'dismissed') &&
       cachedOffer?.result?.kind === 'offer' &&
       cachedOffer.configRevision === configStore.getSnapshot().revision &&
       cachedOffer.result.expiresAt > now() &&
@@ -1287,12 +1305,18 @@ export function createClientRuntime(options) {
       sameAnchor(latestEnv, query.anchor) &&
       semanticEmpty(latestEnv)
     ) {
+      const checkId = `piggy-${query.sessionId}`
+      const validated = validateResponseForClient(
+        { requestId: checkId, anchor: query.anchor, configRevision: cachedOffer.configRevision, sessionVersion: cachedOffer.sessionVersion, result: cachedOffer.result },
+        { requestId: checkId, anchor: query.anchor },
+      )
       const key = anchorIdentityKey(latestEnv)
       const tkey = turnKeyOf(latestEnv)
       const curAssist = assistStore.getSnapshot()
       const recoverable = curAssist.status === 'idle' || curAssist.status === 'closed' ||
         (curAssist.status === 'abstained' && (curAssist.reason === 'stale-view' || curAssist.reason === 'window-inactive' || curAssist.reason === 'menu-open'))
       if (
+        validated.ok &&
         recoverable &&
         !suppressedTurns.has(tkey) && !dismissedTurns.has(tkey) && !acceptedTurns.has(tkey) &&
         !invalidatedAnchors.has(key) &&
@@ -1335,13 +1359,27 @@ export function createClientRuntime(options) {
     const cfgSnap = configStore.getSnapshot()
     const recoverable = curAssist.status === 'idle' || curAssist.status === 'closed' ||
       (curAssist.status === 'abstained' && (curAssist.reason === 'stale-view' || curAssist.reason === 'window-inactive' || curAssist.reason === 'menu-open'))
-    const payload = (
+    const envForPeek = latestEnv
+    const tkeyForPeek = envForPeek !== null ? turnKeyOf(envForPeek) : ''
+    const anchorKeyForPeek = envForPeek !== null ? anchorIdentityKey(envForPeek) : ''
+    const canPiggyback =
       query.anchor !== undefined &&
       cfgSnap.ready === true &&
       cfgSnap.config.enabled === true &&
       recoverable &&
-      !offersBySession.has(query.sessionId)
-    )
+      !offersBySession.has(query.sessionId) &&
+      envForPeek !== null &&
+      sameAnchor(envForPeek, query.anchor) &&
+      semanticEmpty(envForPeek) &&
+      envForPeek.windowVisible &&
+      envForPeek.windowFocused &&
+      !envForPeek.running &&
+      !envForPeek.composing &&
+      !suppressedTurns.has(tkeyForPeek) &&
+      !dismissedTurns.has(tkeyForPeek) &&
+      !acceptedTurns.has(tkeyForPeek) &&
+      !invalidatedAnchors.has(anchorKeyForPeek)
+    const payload = canPiggyback
       ? { ...query, includeCachedOffer: true, expectedConfigRevision: cfgSnap.revision }
       : query
     let body
@@ -1378,9 +1416,12 @@ export function createClientRuntime(options) {
       (!previous?.windowVisible && env.windowVisible) ||
       (!previous?.windowFocused && env.windowFocused) ||
       (previous?.running === true && !env.running) ||
-      (previous !== null && !semanticEmpty(previous) && semanticEmpty(env) && now() - lastSessionCheckAt > 1200)
+      (previous !== null && !semanticEmpty(previous) && semanticEmpty(env) && now() - lastSessionCheckAt > 1200) ||
+      (sessionRead === null && now() - lastSessionCheckAt > Math.max(SESSION_FRESH_MS, pollIntervalMs() * 2 + SESSION_RPC_TIMEOUT_MS))
     ) {
       void refreshSessionState()
+    } else if (sessionRead === null && sessionPollDueAt > 0 && now() + pollIntervalMs() + 200 < sessionPollDueAt) {
+      scheduleSessionRead()
     }
   }
 
@@ -2754,7 +2795,7 @@ export function createClientRuntime(options) {
   async function claimSend(painted, signal) {
     const { revision, config, capabilities } = configStore.getSnapshot()
     const sessionVersion = painted.sessionVersion
-    if (isLocalOnlyOffer(painted)) return 'send-unavailable'
+    if (isLocalOnlyOffer(painted) || painted.fallback === true || painted.sources?.[painted.candidateIndex] === SOURCE_CONTEXT) return 'send-unavailable'
     if (!canRunBuild() || config.sendOnTab !== true || !validSessionVersion(sessionVersion) ||
       !currentSessionVersion(sessionVersion)) return 'session-state-changed'
     if (capabilities.sendClaim !== true) return 'send-unavailable'
@@ -2916,11 +2957,18 @@ export function createClientRuntime(options) {
   }
 
   /** Pin one candidate directly from the Deck popover with zero-text cross-reload toast. */
+  let pinInFlight = false
   async function pinSuggestion(rawText) {
     const sessionId = latestEnv?.sessionId ?? ''
+    if (pinInFlight) return { ok: false, reason: 'busy' }
+    const cfgState = configStore.getSnapshot()
+    if (!cfgState.ready || cfgState.hostError !== '') {
+      setNotice({ kind: 'pin-feedback', reason: 'invalid', sessionId, at: now() })
+      return { ok: false, reason: 'host-unavailable' }
+    }
     const text = typeof rawText === 'string' ? rawText.trim() : ''
-    const current = Array.isArray(configStore.getSnapshot().config.pinnedPhrases)
-      ? [...configStore.getSnapshot().config.pinnedPhrases]
+    const current = Array.isArray(cfgState.config.pinnedPhrases)
+      ? [...cfgState.config.pinnedPhrases]
       : []
     if (current.length >= PINNED_PHRASES_MAX) {
       setNotice({ kind: 'pin-feedback', reason: 'pinned-full', max: PINNED_PHRASES_MAX, sessionId, at: now() })
@@ -2928,12 +2976,18 @@ export function createClientRuntime(options) {
     }
     const problem = pinnedPhraseProblem(text, current)
     if (problem !== '') {
-      const reason = problem === 'duplicate' ? 'already-pinned' : 'invalid'
+      const reason = problem === 'duplicate' ? 'already-pinned' : problem === 'too-long' ? 'too-long' : 'invalid'
       setNotice({ kind: 'pin-feedback', reason, sessionId, at: now() })
       return { ok: false, reason }
     }
     const nextPinned = [...current, text]
-    const res = await saveConfig({ pinnedPhrases: nextPinned })
+    pinInFlight = true
+    let res
+    try {
+      res = await saveConfig({ pinnedPhrases: nextPinned })
+    } finally {
+      pinInFlight = false
+    }
     if (!res?.ok) {
       setNotice({ kind: 'pin-feedback', reason: 'invalid', sessionId, at: now() })
       return { ok: false, reason: 'save-failed' }

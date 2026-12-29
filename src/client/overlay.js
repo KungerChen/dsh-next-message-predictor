@@ -29,7 +29,7 @@ import {
   readEditorWritable,
   selectChatTurnKey,
 } from './dom.js'
-import { DEFAULT_PREDICT_SHORTCUT, eventMatchesShortcut, formatDeckShortcut, formatPartialShortcut, formatShortcut, isAltGraphEvent, nmpPrefixMatches, parseShortcut } from '../shared/config.js'
+import { DEFAULT_PREDICT_SHORTCUT, eventMatchesShortcut, formatDeckShortcut, formatPartialShortcut, formatShortcut, isAltGraphEvent, nmpPrefixMatches, parseShortcut, pinnedPhraseProblem } from '../shared/config.js'
 import { nmpLookupCode } from './labels.js'
 import { SEND_CLAIM_TIMEOUT_MS } from '../shared/protocol.js'
 import { nmpPrepareComposerUndo } from './editor-history.js'
@@ -524,12 +524,6 @@ export function createOverlayComponent(react, runtime, t) {
     deckOpenRef.current = deckOpen
     const fullPreviewRef = useRef(false)
     fullPreviewRef.current = fullPreview
-    useEffect(() => {
-      if (!deckOpen) {
-        setDeckFilter('')
-        setDeckFilterFocused(false)
-      }
-    }, [deckOpen])
 
     if (typeof useChat !== 'function' || typeof useSession !== 'function' || typeof useInput !== 'function') {
       if (!warnedMissingProps) {
@@ -562,6 +556,12 @@ export function createOverlayComponent(react, runtime, t) {
         ? useSessionStatus((map) => (map === undefined || map === null ? undefined : map.get(sessionId)?.pendingInteraction))
         : undefined
     const assist = useStore(react, runtime.assistStore)
+    useEffect(() => {
+      if (!deckOpen || assist.candidates.length < 2) {
+        setDeckFilter('')
+        setDeckFilterFocused(false)
+      }
+    }, [deckOpen, assist.candidates.length])
     const configState = useStore(react, runtime.configStore)
     const sessionState = useStore(react, runtime.sessionStore)
     const signals = useStore(react, runtime.signalsStore)
@@ -850,6 +850,8 @@ export function createOverlayComponent(react, runtime, t) {
       assist.status !== 'requesting' &&
       assist.status !== 'conflict' &&
       notice.kind !== 'predicting' &&
+      notice.kind !== 'pin-feedback' &&
+      notice.kind !== 'send-feedback' &&
       noticeText === ''
 
     // Consolidate geometry need so state transitions (wantButton -> predicting -> offered -> send-feedback)
@@ -1047,11 +1049,12 @@ export function createOverlayComponent(react, runtime, t) {
       const paintedContinuation = isContinuation || (typeof painted.matchedPrefix === 'string' && painted.matchedPrefix !== '')
       const paintedLocalPin = typeof painted.suggestionId === 'string' &&
         (painted.suggestionId.startsWith('local-pin:') || painted.suggestionId.startsWith('local-undo:'))
+      const paintedContextOnly = painted.fallback === true || painted.sources?.[painted.candidateIndex] === 'context'
       const paintedRestoredAfterUndo = painted.restoredAfterUndo === true
       const measuredForPainted = measuredFullPreviewKeyRef.current === `${painted.suggestionId}:${painted.candidateIndex}` &&
         textRef.current?.textContent === painted.text
-      const previewCompleteNow = !paintedContinuation && !paintedLocalPin && !paintedRestoredAfterUndo && fullPreview && measuredForPainted && nmpIsFullPreviewVisible(textRef.current)
-      const send = !draftOnly && !paintedContinuation && !paintedLocalPin && !paintedRestoredAfterUndo && config.config.sendOnTab === true && previewCompleteNow
+      const previewCompleteNow = !paintedContinuation && !paintedLocalPin && !paintedContextOnly && !paintedRestoredAfterUndo && fullPreview && measuredForPainted && nmpIsFullPreviewVisible(textRef.current)
+      const send = !draftOnly && !paintedContinuation && !paintedLocalPin && !paintedContextOnly && !paintedRestoredAfterUndo && config.config.sendOnTab === true && previewCompleteNow
       const stopKey = () => {
         event?.preventDefault()
         event?.stopPropagation()
@@ -1222,17 +1225,14 @@ export function createOverlayComponent(react, runtime, t) {
               event.preventDefault()
               event.stopPropagation()
               deckPointerPosRef.current = { x: -1, y: -1 }
-              const cur = visibleRef.current
-              if (event.key === 'ArrowDown') {
-                if (typeof cur.matchedPrefix === 'string' && cur.matchedPrefix !== '') {
-                  const res = runtime.predictNow()
-                  if (res?.local === true) syncVisibleRefFromStore()
-                } else if (cur.candidates.length > 1) {
-                  runtime.selectCandidateIndex?.((cur.candidateIndex + 1) % cur.candidates.length)
-                  syncVisibleRefFromStore()
-                }
-              } else if (runtime.stepPreviousCandidate()) {
-                syncVisibleRefFromStore()
+              const rows = deckRowIndicesRef.current
+              if (rows.length > 0) {
+                const cur = visibleRef.current
+                const pos = rows.indexOf(cur.candidateIndex)
+                const nextIdx = event.key === 'ArrowDown'
+                  ? rows[pos >= 0 ? (pos + 1) % rows.length : 0]
+                  : rows[pos >= 0 ? (pos - 1 + rows.length) % rows.length : rows.length - 1]
+                if (runtime.selectCandidateIndex?.(nextIdx)) syncVisibleRefFromStore()
               }
             }
             return
@@ -1615,9 +1615,12 @@ export function createOverlayComponent(react, runtime, t) {
     }, [deckOpen, showGhost, geometry, isContinuation, caretPos])
 
     const sendOnTab = configState.config.sendOnTab === true
+    const sources = Array.isArray(assist.sources) ? assist.sources : []
+    const currentSource = sources[assist.candidateIndex] ?? 'model'
     const isLocalPinOffer = typeof assist.suggestionId === 'string' &&
       (assist.suggestionId.startsWith('local-pin:') || assist.suggestionId.startsWith('local-undo:'))
-    const willSend = !isContinuation && !isLocalPinOffer && assist.restoredAfterUndo !== true && sendOnTab && fullPreview && configState.capabilities.sendClaim === true &&
+    const isContextOnlyOffer = assist.fallback === true || currentSource === 'context'
+    const willSend = !isContinuation && !isLocalPinOffer && !isContextOnlyOffer && assist.restoredAfterUndo !== true && sendOnTab && fullPreview && configState.capabilities.sendClaim === true &&
       typeof inputActions?.submit === 'function' && !assist.text.trimStart().startsWith('/')
     const announce = configState.config.announceSuggestions !== false
     // Nothing left to switch to and no manual predictions left on this reply.
@@ -1626,8 +1629,6 @@ export function createOverlayComponent(react, runtime, t) {
     // Which source the entry on screen comes from. The user's own phrases (habit,
     // pinned) are marked on the chip; the mark's slot is kept for the whole ring
     // so stepping through it never shifts the layout, even in a narrow composer.
-    const sources = Array.isArray(assist.sources) ? assist.sources : []
-    const currentSource = sources[assist.candidateIndex] ?? 'model'
     const ringHasLocal = sources.some((source) => source !== 'model')
     const localHint = currentSource === 'context'
       ? t('ghost.localContext')
@@ -2247,7 +2248,7 @@ export function createOverlayComponent(react, runtime, t) {
     const baseDeckIndices = isContinuation
       ? continuationMatchList
       : assist.candidates.map((_, idx) => idx)
-    const trimmedDeckFilter = deckFilter.trim().toLowerCase()
+    const trimmedDeckFilter = assist.candidates.length >= 2 ? deckFilter.trim().toLowerCase() : ''
     const deckRowIndices = trimmedDeckFilter === ''
       ? baseDeckIndices
       : baseDeckIndices.filter((idx) => (assist.candidates[idx] ?? '').toLowerCase().includes(trimmedDeckFilter))
@@ -2547,7 +2548,7 @@ export function createOverlayComponent(react, runtime, t) {
                     : renderFilteredText(candText),
               ),
               src !== 'model' ? nmpSourceMark(h, src, srcHint) : null,
-              src !== 'pinned' && !isLocalPinOffer
+              src !== 'pinned' && !isLocalPinOffer && pinnedPhraseProblem(candText, []) === ''
                 ? h('span', {
                     role: 'button',
                     'data-nmp-deck-pin': String(idx),
@@ -2556,6 +2557,8 @@ export function createOverlayComponent(react, runtime, t) {
                     onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
                     onClick: (event) => {
                       event.stopPropagation()
+                      setDeckOpen(false)
+                      setDeckFilter('')
                       void runtime.pinSuggestion?.(candText)
                     },
                     style: {
@@ -2630,7 +2633,7 @@ export function createOverlayComponent(react, runtime, t) {
           role: 'status',
           style: {
             position: 'absolute',
-            top: geometry !== null ? `${geometry.top}px` : '4px',
+            top: geometry !== null ? `${Math.max(0, geometry.top - (showGhost ? 26 : 0))}px` : '4px',
             right: '8px',
             zIndex: 3,
             padding: '2px 6px',
@@ -2646,7 +2649,9 @@ export function createOverlayComponent(react, runtime, t) {
             ? t('ghost.pinFull').split('{max}').join(String(notice.max ?? 10))
             : notice.reason === 'already-pinned'
               ? t('ghost.pinDuplicate')
-              : t('reason.invalid-config'))
+              : notice.reason === 'too-long'
+                ? t('reason.invalid-config')
+                : t('reason.invalid-config'))
         : null,
       notice.kind === 'send-feedback' && notice.sessionId === sessionId
         ? h('div', {
@@ -2654,7 +2659,7 @@ export function createOverlayComponent(react, runtime, t) {
           role: 'status',
           style: {
             position: 'absolute',
-            top: geometry !== null ? `${geometry.top}px` : '4px',
+            top: geometry !== null ? `${Math.max(0, geometry.top - (showGhost ? 26 : 0))}px` : '4px',
             right: '8px',
             zIndex: 3,
             padding: '2px 6px',

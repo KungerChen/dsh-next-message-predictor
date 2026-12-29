@@ -13,6 +13,8 @@ const PLACEHOLDER_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
 const MACRO_TOKEN_RE = /\{(cmd|file|error)\}/gu
 const SAFE_CMD_CHARS_RE = /^[A-Za-z0-9_.:/@ -]+$/u
 const ABSOLUTE_PATH_RE = /^(?:[\\/~]|[A-Za-z]:[\\/])/u
+const SAFE_TEST_CMD_ALLOW_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::[a-z0-9_-]+)?(?:\s|$)|npx\s+(?:jest|vitest|mocha|tsc|eslint|playwright)(?:\s|$)|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/iu
+const UNSAFE_CMD_SUBCMD_RE = /\b(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec)\b|(?:^|\s)(?:-e|--eval)(?:\s|$)/iu
 
 function isSafeCmdEntity(value) {
   if (typeof value !== 'string') return false
@@ -20,6 +22,8 @@ function isSafeCmdEntity(value) {
   if (trimmed === '' || trimmed.length > 64) return false
   if (PLACEHOLDER_RE.test(trimmed)) return false
   if (trimmed.includes('..') || !SAFE_CMD_CHARS_RE.test(trimmed)) return false
+  if (!SAFE_TEST_CMD_ALLOW_RE.test(trimmed) || UNSAFE_CMD_SUBCMD_RE.test(trimmed)) return false
+  if (isHighImpactSuggestion(trimmed)) return false
   return redactSecrets(trimmed).redactions === 0
 }
 
@@ -165,12 +169,15 @@ export function buildInstantCandidates(input) {
 
   // 7) Multi-step plan progression (numbered step finished or checklist/plan list).
   const assistantText = typeof finalAssistantText === 'string' ? finalAssistantText : ''
+  const hasStepDone = /(?:第\s*[1-9]\d?\s*[步项阶段]\s*(?:已完成|完成|搞定)|步骤\s*[1-9]\d?\s*(?:已完成|完成)|\b(?:step|phase)\s+[1-9]\d?\s+(?:done|complete|completed|finished)\b)/iu.test(assistantText)
+  const hasPlanList = /(?:下一步|计划|待办|plan|next\s+step|todo|-\s*\[\s*\])/iu.test(assistantText) &&
+    /(?:^|\n)\s*1[.、)]\s+\S[\s\S]{0,240}\n\s*2[.、)]\s+\S/iu.test(assistantText)
   if (
     rawProposals.length < maxCount &&
     ctx.assistantAskingHighImpact !== true &&
     !(ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true) &&
     !codeRestricted &&
-    /(?:第\s*[1-9]\s*[步项阶段]\s*(?:已完成|完成|搞定)|步骤\s*[1-9]\s*(?:已完成|完成)|\b(?:step|phase)\s+[1-9]\s+(?:done|complete|completed|finished)\b|(?:^|\n)\s*1[.、)]\s+\S[\s\S]{0,240}\n\s*2[.、)]\s+\S)/iu.test(assistantText)
+    (hasStepDone || hasPlanList)
   ) {
     rawProposals.push(lang === 'en' ? 'Continue to the next step' : '继续下一步')
   }
@@ -180,18 +187,21 @@ export function buildInstantCandidates(input) {
     rawProposals.push(lang === 'en' ? 'Summarize the changes made' : '总结一下本次改动')
   }
 
-  // 9) Code/diff block ending (read-only explanation prompt when no files written this turn).
+  // 9) Code/diff block ending (read-only explanation prompt when no files written this turn; excludes plain text/log/output fences).
+  const hasCodeFence = /```(?!txt\b|text\b|log\b|output\b)[A-Za-z0-9_+-]*\r?\n[\s\S]+?```/iu.test(assistantText)
   if (
     rawProposals.length < maxCount &&
-    assistantText.includes('```') &&
+    hasCodeFence &&
     (!turnStats || turnStats.fileWrites === 0)
   ) {
-    rawProposals.push(lang === 'en' ? 'Explain the key logic here' : '解释一下关键改动逻辑')
+    rawProposals.push(lang === 'en' ? 'Explain the key logic here' : '解释一下这段代码逻辑')
   }
 
-  // 10) Ordinary non-high-impact follow-up question.
+  // 10) Ordinary non-high-impact follow-up question (NEVER emit bare approval while any user restriction is active!).
   if (
     rawProposals.length < maxCount &&
+    !codeRestricted &&
+    restrictions.size === 0 &&
     ctx.assistantAskingOrdinaryContinue === true &&
     ctx.assistantAskingHighImpact !== true &&
     !(ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true)

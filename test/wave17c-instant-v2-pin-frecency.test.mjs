@@ -68,7 +68,7 @@ test('Wave 17C: Instant Context Engine v2 rules 7-10 respect restrictions and hi
     conversationLanguage: 'zh',
     maxCount: 4,
   })
-  assert.ok(codeExplain.includes('解释一下关键改动逻辑'))
+  assert.ok(codeExplain.includes('解释一下这段代码逻辑'))
 
   // Rule 10: Ordinary non-high-impact follow-up question
   const ordinary = buildInstantCandidates({

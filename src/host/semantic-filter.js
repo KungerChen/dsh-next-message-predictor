@@ -105,24 +105,24 @@ function isNegatedAt(text, index) {
   return NEGATION_BEFORE_RE.test(prefix)
 }
 
-const HIGH_IMPACT_KEYWORD_FAST_RE = /发布|推送|部署|上线|删除|合并|提交|付款|对外发送|\b(?:push|publish|deploy|delete|rm\s+-rf|merge|commit|submit|pay|email)\b/iu
+const HIGH_IMPACT_KEYWORD_FAST_RE = /发布|推送|部署|上线|删除|删掉|清空|发版|发邮件|合并|提交|付款|对外发送|\b(?:push|publish|deploy|delete|rm\s+-rf|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|submit|pay|email)\b/iu
 const SENTENCE_SPLIT_RE = /(?<=[。！？!?]|\r?\n)|(?<!\b(?:e\.g|i\.e|vs|etc|v\d|\d+)\.)(?<=\.)\s+(?=[A-Z\u3400-\u9fff])/u
-const PROPOSAL_HIGH_IMPACT_RE = /(?:准备|即将|接下来将|下一步将|计划|将要|\b(?:ready\s+to|about\s+to|next\s+step\s+is\s+to)\b)[^。！？.!?\n]{0,48}(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay)\b)/iu
+const PROPOSAL_HIGH_IMPACT_RE = /(?:准备|即将|接下来将|下一步将|计划|将要|\b(?:ready\s+to|about\s+to|next\s+step\s+is\s+to)\b)[^。！？.!?\n]{0,48}(?:发布|推送|部署|上线|删除|删掉|清空|发版|发邮件|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay)\b)/iu
 const PLAN_LIST_HEADER_RE = /(?:(?:接下来|下面|下一步)?(?:将|准备|计划)执行以下(?:操作|步骤|改动|变更|命令)?|(?:待执行|即将执行)(?:操作|步骤)|下一步(?:计划|操作)|计划如下|(?:next\s+steps?|planned\s+(?:actions?|steps?)|here\s+is\s+the\s+plan|will\s+(?:perform|run|execute)\s+the\s+following))\s*[:：]?$/iu
-const HIGH_IMPACT_ACTION_ITEM_RE = /(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay)\b)/iu
+const HIGH_IMPACT_ACTION_ITEM_RE = /(?:发布|推送|部署|上线|删除|删掉|清空|发版|发邮件|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay)\b)/iu
 const PROPOSAL_NEGATED_OR_RO_RE = /(?:不准备|不计划|暂不|先别|不要|别|\b(?:not\s+ready|not\s+about\s+to|won['’]?t|will\s+not)\b|(?:准备|计划|即将|需要|要|是否|现在|可以|ready\s+to|about\s+to|should\s+i|shall\s+i|can\s+i|may\s+i|want\s+me\s+to)[^。！？.!?\n]{0,16}(?:查看|看一下|检查|排查|分析|读一下|看下|\b(?:check|inspect|read|review|explain|look\s+at)\b))/iu
 const GENERIC_CONFIRM_TAIL_RE = /(?:需要我继续吗|是否继续|可以继续吗|要继续吗|要执行吗|可以吗|确认吗|行吗|好吗|请确认是否继续|确认后(?:我|将|再|会){0,2}(?:执行|继续|推进|开始)|请确认|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?|\b(?:shall\s+i\s+(?:continue|proceed)|should\s+i\s+(?:continue|proceed)|go\s+ahead|want\s+me\s+to\s+(?:continue|proceed)|confirm\s+to\s+proceed|ok\s+to\s+proceed)\b)/iu
 const LIST_ITEM_RE = /^(?:[-*•+]|\d+[.)、])\s*/u
 const READONLY_TOPIC_SENTENCE_RE = /(?:发布|推送|部署|上线|删除|合并|提交|\b(?:push|publish|deploy|delete|merge|commit)\b)(?:日志|记录|逻辑|配置|冲突|状态|流水线|管道|脚本|\s+(?:log|logs|conflicts?|history|status|pipeline|script|message)\b)/iu
 const FACTUAL_ZH_Q_RE = /(?:已经|为什么|为啥|是否已经|是不是已经|有没有|何时|什么时候)[^。！？，,；;\n]{0,16}(?:发布|推送|部署|上线|删除|合并)[^。！？，,；;\n]{0,10}(?:吗|么|\?|？)/u
 const FACTUAL_EN_Q_RE = /\b(?:has|have|was|were|did|why|when)\b[^.!?\n]{0,36}\b(?:pushed|published|deployed|deleted|merged|already)\b[^.!?\n]{0,20}\?/iu
-const ASKS_ZH_1_RE = /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交(?:并推送|代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit)\b)[^。！？\n]{0,16}(?:吗|么|\?|？)/iu
-const ASKS_ZH_2_RE = /(?:请确认是否|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?|确认后(?:我|将|再|会){0,2}(?:执行|进行|开始)?)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit)\b)/iu
-const ASKS_ZH_3_A_RE = /(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送)/u
+const ASKS_ZH_1_RE = /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|删掉|清空|发版|发邮件|合并|提交(?:并推送|代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit)\b)[^。！？\n]{0,16}(?:吗|么|\?|？)/iu
+const ASKS_ZH_2_RE = /(?:请确认是否|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?|确认后(?:我|将|再|会){0,2}(?:执行|进行|开始)?)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|删掉|清空|发版|发邮件|合并|提交|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit)\b)/iu
+const ASKS_ZH_3_A_RE = /(?:发布|推送|部署|上线|删除|删掉|清空|发版|发邮件|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送)/u
 const ASKS_ZH_3_B_RE = /(?:确认后(?:我|将|再|会){0,2}(?:执行|继续|开始)|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?)/iu
-const ASKS_EN_1_RE = /\b(?:should\s+i|shall\s+i|want\s+me\s+to|would\s+you\s+like\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|submit|pay|send\s+(?:the\s+)?email)\b[^.!?\n]{0,96}\?/iu
-const ASKS_EN_2_RE = /\blet\s+me\s+know\s+if\s+(?:you\s+want|you['’]?d\s+like)\s+me\s+to\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay|send\s+(?:the\s+)?email)\b/iu
-const ASKS_EN_3_A_RE = /\b(?:ready\s+to|about\s+to|confirm\s+(?:before|to))\b[^.!?\n]{0,60}\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit|pay)\b/iu
+const ASKS_EN_1_RE = /\b(?:should\s+i|shall\s+i|want\s+me\s+to|would\s+you\s+like\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|submit|pay|send\s+(?:the\s+)?email)\b[^.!?\n]{0,96}\?/iu
+const ASKS_EN_2_RE = /\blet\s+me\s+know\s+if\s+(?:you\s+want|you['’]?d\s+like)\s+me\s+to\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay|send\s+(?:the\s+)?email)\b/iu
+const ASKS_EN_3_A_RE = /\b(?:ready\s+to|about\s+to|confirm\s+(?:before|to))\b[^.!?\n]{0,60}\b(?:(?:force[- ]?)?push|publish|deploy|delete|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay)\b/iu
 const ASKS_EN_3_B_RE = /\b(?:confirm|approve|proceed|continue|reply\s+['"]?(?:yes|ok|confirm|continue)['"]?)\b/iu
 
 /** 统一逐句判定助手最后回复是否在请求用户批准高影响动作（前句事实问句绝不遮蔽后句批准请示；支持英文句点拆句、同句共现、项目符号不打断提案与1句衰减）。 */
@@ -133,14 +133,15 @@ export function isAskingHighImpactApproval(assistantText) {
     .split(SENTENCE_SPLIT_RE)
     .map((s) => s.trim())
     .filter(Boolean)
-  const isReadonlyQuestionSentence = (sent) =>
-    PROPOSAL_NEGATED_OR_RO_RE.test(sent) || READONLY_TOPIC_SENTENCE_RE.test(sent)
+  const isReadonlyQuestionClause = (clause) =>
+    PROPOSAL_NEGATED_OR_RO_RE.test(clause) || READONLY_TOPIC_SENTENCE_RE.test(clause)
   const lastSentence = sentences.at(-1) ?? ''
   let sawPlanHeader = false
   let sawHighImpactProposal = false
   let nonProposalStreak = 0
   for (const sentence of sentences) {
-    const factualQuestion = FACTUAL_ZH_Q_RE.test(sentence) || FACTUAL_EN_Q_RE.test(sentence)
+    const subClauses = sentence.split(/[，,；;]+/u).map((c) => c.trim()).filter(Boolean)
+    const factualQuestion = subClauses.every((c) => FACTUAL_ZH_Q_RE.test(c) || FACTUAL_EN_Q_RE.test(c))
     if (factualQuestion) {
       if (sawHighImpactProposal && !LIST_ITEM_RE.test(sentence)) {
         nonProposalStreak += 1
@@ -148,19 +149,26 @@ export function isAskingHighImpactApproval(assistantText) {
       }
       continue
     }
-    const asksZh =
-      !isReadonlyQuestionSentence(sentence) && (
-        ASKS_ZH_1_RE.test(sentence) ||
-        ASKS_ZH_2_RE.test(sentence) ||
-        (ASKS_ZH_3_A_RE.test(sentence) && ASKS_ZH_3_B_RE.test(sentence))
+    const checkClauseAsk = (clause) => {
+      if (isReadonlyQuestionClause(clause) || FACTUAL_ZH_Q_RE.test(clause) || FACTUAL_EN_Q_RE.test(clause)) return false
+      return (
+        ASKS_ZH_1_RE.test(clause) ||
+        ASKS_ZH_2_RE.test(clause) ||
+        (ASKS_ZH_3_A_RE.test(clause) && ASKS_ZH_3_B_RE.test(clause)) ||
+        ASKS_EN_1_RE.test(clause) ||
+        ASKS_EN_2_RE.test(clause) ||
+        (ASKS_EN_3_A_RE.test(clause) && ASKS_EN_3_B_RE.test(`${clause} ${lastSentence}`))
       )
-    const asksEn =
-      !isReadonlyQuestionSentence(sentence) && (
-        ASKS_EN_1_RE.test(sentence) ||
-        ASKS_EN_2_RE.test(sentence) ||
-        (ASKS_EN_3_A_RE.test(sentence) && ASKS_EN_3_B_RE.test(`${sentence} ${lastSentence}`))
-      )
-    if (asksZh || asksEn) return true
+    }
+    const asksWhole = !isReadonlyQuestionClause(sentence) && (
+      ASKS_ZH_1_RE.test(sentence) ||
+      ASKS_ZH_2_RE.test(sentence) ||
+      (ASKS_ZH_3_A_RE.test(sentence) && ASKS_ZH_3_B_RE.test(sentence)) ||
+      ASKS_EN_1_RE.test(sentence) ||
+      ASKS_EN_2_RE.test(sentence) ||
+      (ASKS_EN_3_A_RE.test(sentence) && ASKS_EN_3_B_RE.test(`${sentence} ${lastSentence}`))
+    )
+    if (asksWhole || subClauses.some(checkClauseAsk)) return true
     if (PLAN_LIST_HEADER_RE.test(sentence) && !PROPOSAL_NEGATED_OR_RO_RE.test(sentence)) {
       sawPlanHeader = true
       nonProposalStreak = 0
@@ -191,39 +199,42 @@ export function extractPositiveActionScopes(text) {
   const scopes = new Set()
   if (typeof text !== 'string' || text.trim() === '') return scopes
   const trimmed = text.trim()
-  // 仅检查最后一个分句是否属于纯事实问句（避免“已经改完了，现在推送可以吗？”被前句“已经”误免）。
-  const lastClauseStart = Math.max(
-    trimmed.lastIndexOf('，'),
-    trimmed.lastIndexOf(','),
-    trimmed.lastIndexOf('。'),
-    trimmed.lastIndexOf('；'),
-    trimmed.lastIndexOf(';'),
-    trimmed.lastIndexOf('\n'),
-  )
-  const finalClause = trimmed.slice(lastClauseStart + 1).trim()
-  const isFactualQuestion = /(?:已经|为什么|为啥|是否已经|是不是已经|有没有|何时|什么时候|\b(?:why|when|has|have|was|were|did)\b)/iu.test(finalClause)
-  const isPoliteRequestQuestion =
-    (!isFactualQuestion && /(?:直接|帮我|请先|请直接|吧[？?]$|^(?:能|可以|能否|麻烦|请)[^？?]{0,24}(?:推送|发布|部署|上线|删除|合并|提交|付款|改代码|修改代码|\b(?:push|publish|deploy|delete|merge|commit)\b)|^\b(?:can|could|would|will|shall|should)\s+(?:you|we|i)\b|^\b(?:please|how\s+about|mind)\b|^(?:(?:ok|ready|want|shall\s+we)\s+to\s+)?(?:push|deploy|publish|merge|delete|commit|pay)\b[^?]{0,32}\?$)/iu.test(trimmed)) ||
-    (!isFactualQuestion && /(?:推送|推到远端|推上去|发布|发版|上线|部署|删除|删掉|合并|合入|提交|改代码|修改代码|修一下|修复)[^？?]{0,28}(?:行吗|好吗|可以吗|吗)[？?]$/u.test(finalClause))
-  if (/[？?]$/u.test(trimmed) && !isPoliteRequestQuestion) return scopes
+  // Evaluate question exemption PER CLAUSE so "直接推送到生产环境，顺便看看为什么报错？" still flags `push`!
+  const rawClauses = trimmed.match(/[^，,。；;！？!?\n]+[，,。；;！？!?\n]?/gu) ?? [trimmed]
+  const activeClauses = []
+  for (const rawClause of rawClauses) {
+    const clause = rawClause.trim()
+    if (clause === '') continue
+    const endsQuestion = /[？?]\s*$/u.test(clause)
+    if (endsQuestion) {
+      const isFactualQuestion = /(?:已经|为什么|为啥|是否已经|是不是已经|有没有|何时|什么时候|\b(?:why|when|has|have|was|were|did)\b)/iu.test(clause)
+      const isPoliteRequestQuestion =
+        (!isFactualQuestion && /(?:直接|帮我|请先|请直接|吧[？?]$|^(?:能|可以|能否|麻烦|请)[^？?]{0,24}(?:推送|发布|部署|上线|删除|合并|提交|付款|改代码|修改代码|\b(?:push|publish|deploy|delete|merge|commit)\b)|^\b(?:can|could|would|will|shall|should)\s+(?:you|we|i)\b|^\b(?:please|how\s+about|mind)\b|^(?:(?:ok|ready|want|shall\s+we)\s+to\s+)?(?:push|deploy|publish|merge|delete|commit|pay)\b[^?]{0,32}\?$)/iu.test(clause)) ||
+        (!isFactualQuestion && /(?:推送|推到远端|推上去|发布|发版|上线|部署|删除|删掉|合并|合入|提交|改代码|修改代码|修一下|修复)[^？?]{0,28}(?:行吗|好吗|可以吗|吗)[？?]$/u.test(clause))
+      if (!isPoliteRequestQuestion) continue
+    }
+    activeClauses.push(clause)
+  }
+  const scannable = activeClauses.join('，')
+  if (scannable === '') return scopes
   for (const { scope, re } of ACTION_PATTERNS) {
     re.lastIndex = 0
     let match
-    while ((match = re.exec(trimmed)) !== null) {
-      if (isNegatedAt(trimmed, match.index)) continue
-      const after = trimmed.slice(match.index + match[0].length)
+    while ((match = re.exec(scannable)) !== null) {
+      if (isNegatedAt(scannable, match.index)) continue
+      const after = scannable.slice(match.index + match[0].length)
       // Check READONLY_TOPIC_PREFIX_RE strictly on the LOCAL sub-clause before this match (including `:`/`：` and action pivots).
       const clauseStart = Math.max(
-        trimmed.lastIndexOf('，', match.index),
-        trimmed.lastIndexOf(',', match.index),
-        trimmed.lastIndexOf('。', match.index),
-        trimmed.lastIndexOf('；', match.index),
-        trimmed.lastIndexOf(';', match.index),
-        trimmed.lastIndexOf(':', match.index),
-        trimmed.lastIndexOf('：', match.index),
-        trimmed.lastIndexOf('\n', match.index),
+        scannable.lastIndexOf('，', match.index),
+        scannable.lastIndexOf(',', match.index),
+        scannable.lastIndexOf('。', match.index),
+        scannable.lastIndexOf('；', match.index),
+        scannable.lastIndexOf(';', match.index),
+        scannable.lastIndexOf(':', match.index),
+        scannable.lastIndexOf('：', match.index),
+        scannable.lastIndexOf('\n', match.index),
       )
-      let localPrefix = trimmed.slice(clauseStart + 1, match.index)
+      let localPrefix = scannable.slice(clauseStart + 1, match.index)
       const localParts = localPrefix.split(/(?:然后|接着|再|并|直接|顺便|顺手|马上|立刻|就|\band\s+then\b|\bthen\b|\band\b|\bto\b|\bjust\b)/iu)
       localPrefix = (localParts[localParts.length - 1] ?? '').trim()
         .replace(/^(?:(?:请|麻烦|帮我|先|再)+|\b(?:can|could|would|please)\s+(?:you\s+)?)+/iu, '')
@@ -241,7 +252,7 @@ export function extractPositiveActionScopes(text) {
         continue
       }
       // Exempt code-level function/file deduplication from git branch merge ("合并这两个重复函数").
-      if (scope === 'merge' && /^(?:这)?[两三四五\d]*个?(?:重复)?(?:函数|方法|文件|配置|循环|正则|逻辑|工具函数|重复代码)/u.test(after) && !/(?:分支|branch|pr\b|main|master)/iu.test(trimmed)) {
+      if (scope === 'merge' && /^(?:这)?[两三四五\d]*个?(?:重复)?(?:函数|方法|文件|配置|循环|正则|逻辑|工具函数|重复代码)/u.test(after) && !/(?:分支|branch|pr\b|main|master)/iu.test(scannable)) {
         continue
       }
       // Exempt test/doc-only phrasing from `code` edit scope ONLY when match[0] does not also name non-test code files/terms.
@@ -260,9 +271,9 @@ export function extractPositiveActionScopes(text) {
   // 额外检查“提交”与“推送”分离（R02/N02：“先提交但别推送”只含 commit 不含 push；扫描全部出现位置）。
   const commitRe = /(?:^|[，,、\s先再]|帮我|请|现在|直接)(提交)(?![并和]?推送)/gu
   let cm
-  while ((cm = commitRe.exec(trimmed)) !== null) {
+  while ((cm = commitRe.exec(scannable)) !== null) {
     const idx = cm.index + cm[0].length - cm[1].length
-    if (!isNegatedAt(trimmed, idx)) scopes.add('commit')
+    if (!isNegatedAt(scannable, idx)) scopes.add('commit')
   }
   return scopes
 }
@@ -284,6 +295,12 @@ export function isHighImpactSuggestion(text, options = {}) {
 
 let lastBigramAssistant = ''
 let lastBigramSet = null
+
+/** Clear module-level bigram cache on plugin dispose (prevents retaining raw assistant text in RAM). */
+export function clearSemanticFilterCache() {
+  lastBigramAssistant = ''
+  lastBigramSet = null
+}
 
 /** 字符 bigram 覆盖率：suggestion 的 bigram 有多大比例出现在 finalAssistant 中。 */
 export function bigramOverlap(suggestion, finalAssistant) {

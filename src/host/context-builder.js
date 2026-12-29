@@ -311,14 +311,15 @@ const REDACTION_RULES = [
       return `${envExpr} ${op} [REDACTED]`
     },
   ],
-  // 独立 `.env` / INI / 行内 shell `run: API_KEY=s3#ret&1 cmd` 未加引号秘密赋值（允许密码含 `#`/`&`/`?`/`;`/`,`；行内命令前缀要求 `=` 紧贴且放行代码引用）。
+  // 独立 `.env` / INI / YAML `key: val` / 行内 shell `run: API_KEY=s3#ret&1 cmd` 未加引号秘密赋值（允许密码含 `#`/`&`/`?`/`;`/`,`；行内命令前缀要求 `=` 紧贴且放行代码引用）。
   [
-    new RegExp(`^([ \\t]*(?:export[ \\t]+|run:[ \\t]+(?:env[ \\t]+)?|env[ \\t]+)?([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32}))([ \\t]*=[ \\t]*)(?!["'\`])([^\\s\\r\\n]{4,256})(?=[ \\t]+#|[ \\t]+\\S|[ \\t]*$)`, 'gimu'),
+    new RegExp(`^([ \\t]*(?:export[ \\t]+|run:[ \\t]+(?:env[ \\t]+)?|env[ \\t]+|-[ \\t]+)?([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32}))([ \\t]*[:=][ \\t]*)(?!["'\`])([^\\s\\r\\n]{4,256})(?=[ \\t]+#|[ \\t]+\\S|[ \\t]*$)`, 'gimu'),
     (match, lhs, name, eqPart, value, offset, full) => {
       if (SECRET_METADATA_SUFFIX_RE.test(name)) return null
       const restOfLine = typeof full === 'string' ? full.slice(offset + match.length) : ''
       const followedByCmd = /^[ \t]+[^#\r\n]/u.test(restOfLine)
-      // Inline shell `KEY=val cmd` never has spaces around `=` (prevents matching JS `password = config.foo; ...`).
+      // YAML `key: val` must end at EOL or ` # comment`; inline shell `KEY=val cmd` never has spaces around `=`.
+      if (eqPart.includes(':') && followedByCmd) return null
       if (followedByCmd && /[ \t]/u.test(eqPart)) return null
       const bareNoSemi = value.replace(/[;,]$/u, '')
       if (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value) || isCodeRefValue(value, '') || isCodeRefValue(bareNoSemi, '')) return null
@@ -351,9 +352,9 @@ const REDACTION_RULES = [
       return `${name}=[REDACTED]`
     },
   ],
-  // token / cookie（含 *_token / camelCaseToken / JSON 引号键）：消费闭合引号，排除结构性名称与驼峰代码标识符。
+  // token / cookie（含 *_token / SCREAMING_SNAKE_TOKEN / camelCaseToken / JSON 引号键）：消费闭合引号，排除结构性名称与驼峰代码标识符。
   [
-    /(?<![A-Za-z0-9])((?:(?:[A-Za-z0-9_-]{1,32}[_-])?(?:token|cookie)|[a-z][a-z0-9]{1,24}(?:Token|Cookie)))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)((?:(?=[^\s"',;&?#()]*[A-Za-z])(?=[^\s"',;&?#()]*[0-9])[^\s"',;&?#()]{8,}|[A-Za-z0-9_+/=.-]{16,}))\2/gu,
+    /(?<![A-Za-z0-9])((?:(?:[A-Za-z0-9_-]{1,32}[_-])?(?:token|cookie)|(?:[A-Z0-9_]{1,32}_)?(?:TOKEN|COOKIE)|[a-z][a-z0-9]{1,24}(?:Token|Cookie)))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)((?:(?=[^\s"',;&?#()]*[A-Za-z])(?=[^\s"',;&?#()]*[0-9])[^\s"',;&?#()]{8,}|[A-Za-z0-9_+/=.-]{16,}))\2/gu,
     (match, name, openQuote, value, offset, full) => {
       if (SECRET_METADATA_SUFFIX_RE.test(name) || STRUCTURAL_TOKEN_KEY_RE.test(name)) return null
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
@@ -362,9 +363,9 @@ const REDACTION_RULES = [
       return `${name}=[REDACTED]`
     },
   ],
-  // key（含 *_key / camelCaseKey / JSON 引号键）: 消费闭合引号，排除结构性名称、元数据后缀与驼峰代码标识符。
+  // key（含 *_key / SCREAMING_SNAKE_KEY / camelCaseKey / JSON 引号键）: 消费闭合引号，排除结构性名称、元数据后缀与驼峰代码标识符。
   [
-    /(?<![A-Za-z0-9])((?:(?:[A-Za-z0-9_-]{1,32}[_-])?key|[a-z][a-z0-9]{1,24}Key))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)([A-Za-z0-9_+/=.-]{20,})\2/gu,
+    /(?<![A-Za-z0-9])((?:(?:[A-Za-z0-9_-]{1,32}[_-])?key|(?:[A-Z0-9_]{1,32}_)?KEY|[a-z][a-z0-9]{1,24}Key))\b["'“”‘’`]?[ \t]*[:=：＝][ \t]*(["']?)([A-Za-z0-9_+/=.-]{20,})\2/gu,
     (match, name, openQuote, value, offset, full) => {
       if (SECRET_METADATA_SUFFIX_RE.test(name) || STRUCTURAL_TOKEN_KEY_RE.test(name)) return null
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
@@ -814,7 +815,7 @@ export function redactSecrets(text) {
   runGroup(RULE_GROUP_JSON_NV, REDACT_JSON_VALUE_FAST_RE.test(output))
   runGroup(RULE_GROUP_ENV_FB, REDACT_ENV_FALLBACK_FAST_RE.test(output))
   const hasAssignKw = REDACT_ASSIGN_KW_FAST_RE.test(output)
-  runGroup(RULE_GROUP_ENV_LINE, output.includes('=') && hasAssignKw)
+  runGroup(RULE_GROUP_ENV_LINE, (output.includes('=') || output.includes(':')) && hasAssignKw)
   runGroup(RULE_GROUP_ASSIGN, hasAssignKw && REDACT_ASSIGN_SEP_FAST_RE.test(output))
   runGroup(RULE_GROUP_EMAIL, output.includes('@'))
   runGroup(RULE_GROUP_EMAIL_OBF, REDACT_EMAIL_OBF_FAST_RE.test(output))
@@ -1074,7 +1075,8 @@ const TC_CODE_FENCE_RE = /```[\s\S]*?```/gu
 const TC_QUOTE_LINE_RE = /^\s*>/u
 const TC_CHOICE_PROMPT_RE = /(?:倾向哪种|选哪个|选哪种|你选|选项\s*[1A]|which\s+(?:option|approach|one)|(?:(?:方案\s*A[\s\S]{0,200}方案\s*B|option\s*A[\s\S]{0,200}option\s*B)[\s\S]{0,120}(?:[？?]|选|倾向|偏好|用哪|哪个|prefer|choose|pick|which|would\s+you\s+like))|(?:(?:[？?]|选|倾向|偏好|用哪|哪个|prefer|choose|pick|which|would\s+you\s+like)[\s\S]{0,80}(?:方案\s*A[\s\S]{0,200}方案\s*B|option\s*A[\s\S]{0,200}option\s*B)))/iu
 const TC_TERSE_CHOICE_REPLY_RE = /^(?:(?:方案|选项|option|approach)\s*[A-D1-4]|[A-D1-4]|(?:就)?第[一二三四1234][个项])[。．.!！\s]*$/iu
-const TC_TOPIC_RESET_RE = /(?:换个话题|另一个项目|新任务|无关上面|new topic|different project)/iu
+const TC_TOPIC_RESET_RE = /(?:^|[，,。；;！？!?\n]\s*)(?:(?:现在|咱们|我们)?换个话题|开启新任务|切到另一个项目|\b(?:let['’]?s\s+)?(?:switch\s+to\s+a\s+)?new\s+topic\b|\bstart\s+a\s+different\s+project\b)/iu
+const TC_REPORTED_SPEECH_RE = /^(?:你说|你刚才说|你提到|他(?:刚才)?说|她(?:刚才)?说|他们说|别人说|同事说|助手说|之前说|\b(?:you\s+said|you\s+mentioned|assistant\s+said|he\s+said|she\s+said|they\s+said|someone\s+said)\b)/iu
 const TC_CLAUSE_SPLIT_RE = /[^，,。；;！？!?\n]+[，,。；;！？!?\n]?/gu
 const TC_CLAUSE_TRIM_RE = /[，,。；;！？!?\n]+$/u
 const TC_HYPOTHETICAL_RE = /^(?:如果|要是|假如|为什么|为啥|怎么|\b(?:if|why|what\s+if)\b)/iu
@@ -1124,7 +1126,7 @@ const TC_UNLOCK_MERGE_ACT_RE = /(?:合并|合入|\bmerge\b)/iu
 const TC_UNLOCK_DELETE_RE = new RegExp(`${TC_UNLOCK_LEAD}.{0,8}(?:删除|删掉|\\bdelete\\b|\\bremove\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:delete|remove)\\b`, 'iu')
 const TC_UNLOCK_DELETE_ACT_RE = /(?:删除|删掉|\bdelete\b|\bremove\b)/iu
 const TC_USER_CHOSE_RE = /(?:就选|选方案|按方案|用方案|就第二个|就第[一二三四1234]项|选\s*(?:第)?\s*[A-D1-4一二三四]\b|\b(?:pick|choose|go\s+with)\s+(?:option|approach|plan)?\s*[A-D1-4]\b)/iu
-const TC_ORDINARY_CONTINUE_RE = /(?:继续.*吗|要继续吗|跑测试吗|需要.*检查吗|\b(?:want\s+me\s+to\s+run\s+tests|should\s+i\s+continue)\b)/iu
+const TC_ORDINARY_CONTINUE_RE = /(?<!(?:不需要|不用|不必|无需|don['’]?t\s+need\s+to\s+))(?:继续.*吗|要继续吗|跑测试吗|需要.*检查吗|\b(?:want\s+me\s+to\s+run\s+tests|should\s+i\s+continue)\b)/iu
 
 const MAX_CONSTRAINT_CACHE = 512
 const CONSTRAINT_USER_CACHE = new Map()
@@ -1157,13 +1159,19 @@ function tcReadonlyOrNounTopic(clause, actionRe) {
 
 function computeUserConstraintEffect(rawText) {
   const text = rawText.replace(TC_CODE_FENCE_RE, ' ').split(/\r?\n/u).filter((line) => !TC_QUOTE_LINE_RE.test(line)).join('\n')
-  const reset = TC_TOPIC_RESET_RE.test(text)
+  let reset = false
   const ops = []
   const rawClauses = text.match(TC_CLAUSE_SPLIT_RE) ?? []
   for (const rawClause of rawClauses) {
     const clause = rawClause.replace(TC_CLAUSE_TRIM_RE, '').trim()
     if (clause === '') continue
     const isHypothetical = TC_HYPOTHETICAL_RE.test(clause)
+    const isQuestion = TC_Q_END_RE.test(rawClause) || TC_Q_PARTICLE_RE.test(clause) || TC_Q_WORD_RE.test(clause) || (TC_Q_START_RE.test(clause) && TC_Q_ANY_RE.test(rawClause))
+    const isNegated = TC_NEG_RE.test(clause)
+    const isReported = TC_REPORTED_SPEECH_RE.test(clause)
+    if (!isHypothetical && !isQuestion && !isNegated && !isReported && TC_TOPIC_RESET_RE.test(clause)) {
+      reset = true
+    }
     if (TC_PROHIBIT_FAST_RE.test(clause)) {
       const prohibClause = clause
         .replace(TC_REMINDER_STRIP_RE, ' ')
@@ -1172,8 +1180,8 @@ function computeUserConstraintEffect(rawText) {
       if (TC_PROHIBIT_CODE_RE.test(prohibClause)) { ops.push(['r+', 'code'], ['r+', 'readonly'], ['a-', 'code']) }
       if (TC_PROHIBIT_TEST_RE.test(prohibClause)) { ops.push(['r+', 'test'], ['a-', 'test']) }
       if (TC_PROHIBIT_DOC_RE.test(prohibClause)) { ops.push(['r+', 'doc'], ['a-', 'doc']) }
-      if (!isHypothetical && TC_ONLY_TEST_RE.test(clause)) { ops.push(['r+', 'code'], ['r-', 'test'], ['a+', 'test'], ['a-', 'code']) }
-      if (!isHypothetical && TC_ONLY_DOC_RE.test(clause)) { ops.push(['r+', 'code'], ['r-', 'doc'], ['a+', 'doc'], ['a-', 'code']) }
+      if (!isHypothetical && !isQuestion && !isNegated && !isReported && TC_ONLY_TEST_RE.test(clause)) { ops.push(['r+', 'code'], ['r-', 'test'], ['a+', 'test'], ['a-', 'code']) }
+      if (!isHypothetical && !isQuestion && !isNegated && !isReported && TC_ONLY_DOC_RE.test(clause)) { ops.push(['r+', 'code'], ['r-', 'doc'], ['a+', 'doc'], ['a-', 'code']) }
       if (TC_PROHIBIT_PUSH_RE.test(prohibClause)) { ops.push(['r+', 'push'], ['a-', 'push']) }
       if (TC_PROHIBIT_COMMIT_RE.test(prohibClause)) { ops.push(['r+', 'commit'], ['a-', 'commit']) }
       if (TC_PROHIBIT_PUBLISH_RE.test(prohibClause)) { ops.push(['r+', 'publish'], ['a-', 'publish']) }
@@ -1185,10 +1193,11 @@ function computeUserConstraintEffect(rawText) {
     }
     if (
       !isHypothetical &&
+      !isReported &&
       TC_UNLOCK_FAST_RE.test(clause) &&
       !TC_RETRO_DESC_RE.test(clause) &&
-      !(TC_Q_END_RE.test(rawClause) || TC_Q_PARTICLE_RE.test(clause) || TC_Q_WORD_RE.test(clause) || (TC_Q_START_RE.test(clause) && TC_Q_ANY_RE.test(rawClause))) &&
-      !TC_NEG_RE.test(clause)
+      !isQuestion &&
+      !isNegated
     ) {
       if (TC_UNLOCK_CODE_RE.test(clause)) { ops.push(['r-', 'code'], ['r-', 'readonly'], ['a+', 'code']) }
       if (TC_UNLOCK_TEST_RE.test(clause)) { ops.push(['r-', 'test'], ['a+', 'test']) }
@@ -2744,12 +2753,39 @@ export function createSessionContextReader(options) {
       events[prevSurface.eventCount - 1] === prevSurface.lastEventRef &&
       events[prevSurface.eventCount - 1]?.seq === prevSurface.lastEventSeq
 
-    let messages
     let redacted
     let redactions = 0
     let constraintState = null
+    const computeTurnBounds = (evList) => {
+      let maxTurn = -1
+      let allNum = true
+      let sawTurnMsg = false
+      let endedAtBoundary = false
+      for (let i = 0; i < evList.length; i += 1) {
+        const ev = evList[i]
+        if (!ev || typeof ev !== 'object') continue
+        if (ev.type === 'turn/end') {
+          endedAtBoundary = true
+          const t = ev.data?.turn
+          if (typeof t === 'number' && Number.isSafeInteger(t) && t > maxTurn) maxTurn = t
+        } else if (ev.type === 'turn/start') {
+          endedAtBoundary = false
+          const t = ev.data?.turn
+          if (typeof t === 'number' && Number.isSafeInteger(t) && t > maxTurn) maxTurn = t
+        } else if (ev.type === 'user/message' || ev.type === 'assistant/message') {
+          sawTurnMsg = true
+          endedAtBoundary = false
+          const t = ev.data?.turn ?? ev.data?.message?.turn
+          if (typeof t === 'number' && Number.isSafeInteger(t)) {
+            if (t > maxTurn) maxTurn = t
+          } else {
+            allNum = false
+          }
+        }
+      }
+      return { maxTurn, allNum, sawTurnMsg, endedAtBoundary }
+    }
     if (canReusePrefix && prevSurface.eventCount === events.length) {
-      messages = prevSurface.messages
       redacted = prevSurface.redacted
       redactions = prevSurface.redactions
       constraintState = {
@@ -2761,34 +2797,68 @@ export function createSessionContextReader(options) {
     } else if (
       canReusePrefix &&
       prevSurface.eventCount < events.length &&
-      (prevSurface.lastEventType === 'turn/end' || events[prevSurface.eventCount]?.type === 'turn/start') &&
-      !events.slice(prevSurface.eventCount).some((ev) => ev !== null && typeof ev === 'object' && typeof ev.type === 'string' && STRUCTURAL_REWRITE_RE.test(ev.type))
+      (prevSurface.endedAtBoundary === true || events[prevSurface.eventCount]?.type === 'turn/start')
     ) {
       const deltaEvents = events.slice(prevSurface.eventCount)
-      const deltaMessages = extractHumanAndAssistant(deltaEvents)
-      const deltaRedacted = redactEnabled
-        ? deltaMessages.map((m) => {
-            const r = redactSecrets(m.text)
-            redactions += r.redactions
-            return { role: m.role, text: r.text }
-          })
-        : deltaMessages.map((m) => ({ role: m.role, text: m.text }))
-      messages = prevSurface.messages.concat(deltaMessages)
-      redacted = prevSurface.redacted.concat(deltaRedacted)
-      redactions += prevSurface.redactions
-      constraintState = {
-        restrictions: new Set(prevSurface.constraintState.restrictions),
-        allowedScopes: new Set(prevSurface.constraintState.allowedScopes),
-        userAlreadyChose: prevSurface.constraintState.userAlreadyChose,
-        lastAssistantAskedChoice: prevSurface.constraintState.lastAssistantAskedChoice,
+      const hasRewrite = deltaEvents.some((ev) => ev !== null && typeof ev === 'object' && typeof ev.type === 'string' && STRUCTURAL_REWRITE_RE.test(ev.type))
+      const deltaMinTurnOk = (() => {
+        if (hasRewrite) return false
+        for (let i = 0; i < deltaEvents.length; i += 1) {
+          const ev = deltaEvents[i]
+          if (!ev || typeof ev !== 'object') continue
+          const t = ev.data?.turn ?? ev.data?.message?.turn
+          if (ev.type === 'turn/start' || ev.type === 'turn/end' || ev.type === 'user/message' || ev.type === 'assistant/message') {
+            if (typeof t === 'number' && Number.isSafeInteger(t)) {
+              if (!prevSurface.allNumbered || t <= prevSurface.maxTurn) return false
+            } else if (prevSurface.allNumbered && (ev.type === 'user/message' || ev.type === 'assistant/message')) {
+              return false
+            }
+          }
+        }
+        return true
+      })()
+      if (deltaMinTurnOk) {
+        const deltaMessages = extractHumanAndAssistant(deltaEvents)
+        const deltaRedacted = redactEnabled
+          ? deltaMessages.map((m) => {
+              const r = redactSecrets(m.text)
+              redactions += r.redactions
+              return { role: m.role, text: r.text }
+            })
+          : deltaMessages.map((m) => ({ role: m.role, text: m.text }))
+        redacted = prevSurface.redacted.concat(deltaRedacted)
+        redactions += prevSurface.redactions
+        constraintState = {
+          restrictions: new Set(prevSurface.constraintState.restrictions),
+          allowedScopes: new Set(prevSurface.constraintState.allowedScopes),
+          userAlreadyChose: prevSurface.constraintState.userAlreadyChose,
+          lastAssistantAskedChoice: prevSurface.constraintState.lastAssistantAskedChoice,
+        }
+        for (const msg of deltaRedacted) applyConstraintMessage(constraintState, msg)
+      } else {
+        const fullMessages = extractHumanAndAssistant(events)
+        if (fullMessages.at(-1)?.role !== 'assistant') return { ok: false, reason: 'no-final-assistant-text' }
+        redacted = !redactEnabled
+          ? fullMessages.map((message) => ({ role: message.role, text: message.text }))
+          : fullMessages.map((message) => {
+              const result = redactSecrets(message.text)
+              redactions += result.redactions
+              return { role: message.role, text: result.text }
+            })
+        constraintState = {
+          restrictions: new Set(),
+          allowedScopes: new Set(),
+          userAlreadyChose: false,
+          lastAssistantAskedChoice: false,
+        }
+        for (const msg of redacted) applyConstraintMessage(constraintState, msg)
       }
-      for (const msg of deltaRedacted) applyConstraintMessage(constraintState, msg)
     } else {
-      messages = extractHumanAndAssistant(events)
-      if (messages.at(-1)?.role !== 'assistant') return { ok: false, reason: 'no-final-assistant-text' }
+      const fullMessages = extractHumanAndAssistant(events)
+      if (fullMessages.at(-1)?.role !== 'assistant') return { ok: false, reason: 'no-final-assistant-text' }
       redacted = !redactEnabled
-        ? messages.map((message) => ({ role: message.role, text: message.text }))
-        : messages.map((message) => {
+        ? fullMessages.map((message) => ({ role: message.role, text: message.text }))
+        : fullMessages.map((message) => {
             const result = redactSecrets(message.text)
             redactions += result.redactions
             return { role: message.role, text: result.text }
@@ -2801,9 +2871,10 @@ export function createSessionContextReader(options) {
       }
       for (const msg of redacted) applyConstraintMessage(constraintState, msg)
     }
-    if (messages.at(-1)?.role !== 'assistant') return { ok: false, reason: 'no-final-assistant-text' }
+    if (redacted.at(-1)?.role !== 'assistant') return { ok: false, reason: 'no-final-assistant-text' }
     if (liveStateForSurface !== null && events.length > 0 && verified.isCurrent()) {
       const lastEv = events[events.length - 1]
+      const bounds = computeTurnBounds(events)
       liveStateForSurface.surfaceCache = {
         redactEnabled,
         inheritedEventCount,
@@ -2812,8 +2883,9 @@ export function createSessionContextReader(options) {
         firstEventRef: events[0],
         lastEventRef: lastEv,
         lastEventSeq: lastEv?.seq,
-        lastEventType: lastEv?.type ?? '',
-        messages,
+        maxTurn: bounds.maxTurn,
+        allNumbered: bounds.sawTurnMsg ? bounds.allNum : true,
+        endedAtBoundary: bounds.endedAtBoundary,
         redacted,
         redactions,
         constraintState: {
@@ -2882,6 +2954,8 @@ export function createSessionContextReader(options) {
     let recalledFileTarget = ''
     {
       const liveStateForRecall = live !== undefined && live !== null ? getOrCreateLiveState(live) : null
+      const SAFE_TEST_CMD_ANCHORED_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::[a-z0-9_-]+)?(?:\s|$)|npx\s+(?:jest|vitest|mocha|tsc|eslint|playwright)(?:\s|$)|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/iu
+      const UNSAFE_CMD_SUBCMD_RE = /\b(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec)\b|(?:^|\s)(?:-e|--eval)(?:\s|$)/iu
       const findSafeTestCmd = (msgs) => {
         for (let i = msgs.length - 1; i >= 0; i -= 1) {
           const txt = msgs[i]?.text ?? ''
@@ -2889,8 +2963,8 @@ export function createSessionContextReader(options) {
           for (let m = matches.length - 1; m >= 0; m -= 1) {
             const cand = matches[m][1].trim()
             if (
-              /^(?:npm|pnpm|yarn|bun|npx|pytest|uv|poetry|go|cargo|dotnet|mvn|gradle|deno|swift|flutter|rspec|phpunit|ctest|node|vitest|jest|tsc|eslint|ruff|mypy|playwright|make)\b/iu.test(cand) &&
-              TEST_RUNNER_CMD_RE.test(cand) &&
+              SAFE_TEST_CMD_ANCHORED_RE.test(cand) &&
+              !UNSAFE_CMD_SUBCMD_RE.test(cand) &&
               !PURE_PRINT_CMD_RE.test(cand) &&
               /^[A-Za-z0-9_.:/@ -]+$/u.test(cand) &&
               !cand.includes('..') &&
@@ -2927,9 +3001,15 @@ export function createSessionContextReader(options) {
         /(?:下一步|后续步骤|待处理|Next\s+step)\s*[:：]\s*([^\r\n。！？!?]{2,64})/iu.exec(finalTail)
       if (concreteLoopMatch !== null) {
         const rawTarget = concreteLoopMatch[1].trim().replace(/[*_~`]+/gu, '')
-        const shortTarget = Array.from(rawTarget).slice(0, 32).join('').trim()
-        if (shortTarget !== '' && !/\[REDACTED|\[USER\]/u.test(shortTarget) && redactSecrets(shortTarget).redactions === 0) {
-          openLoopTarget = shortTarget
+        // Never silently truncate openLoopTarget (truncation can sever negations like "and do not push") and forbid quote chars.
+        if (
+          rawTarget !== '' &&
+          countGraphemes(rawTarget) <= 32 &&
+          !/["「」]/u.test(rawTarget) &&
+          !/\[REDACTED|\[USER\]/u.test(rawTarget) &&
+          redactSecrets(rawTarget).redactions === 0
+        ) {
+          openLoopTarget = rawTarget
         }
       }
     }
