@@ -61,7 +61,7 @@ const ASSIGNMENT_RE = new RegExp(
 )
 /** 赋值右边这些写法不是秘密本身：字面量、占位符、TS/JS 类型名或环境变量引用（仅放行闭合占位符与无硬编码回退值的环境变量读取；2 参硬编码回退值由专用规则先遮蔽）。 */
 const NOT_A_SECRET_VALUE =
-  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|\[REDACTED(?:_[A-Z]+)?\]|\[(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^\]\r\n]{0,40}\]|<(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^>\r\n]{0,40}>|\$\{\{\s*secrets\.[A-Za-z_]\w*\s*\}\}|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\??\.\w+|\[[^\]]*\])|os\.environ(?:\[[A-Za-z0-9_'"-]+\]|\.get\(\s*(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*\)|\.get\(?)|os\.getenv\(\s*(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*\)|os\.getenv\(?)$/iu
+  /^(?:true|false|null|none|nil|undefined|required|optional|string|number|boolean|object|array|buffer|unknown|any|void|text|hidden|empty|yes|no|\*+|x{3,}|\[REDACTED(?:_[A-Z]+)?\]|\[(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^\]\r\n]{0,40}\]|<(?:your|placeholder|secret|token|password|key|value|empty|none|redacted|example|changeme|todo)[^>\r\n]{0,40}>|\$\{\{\s*secrets\.[A-Za-z_]\w*\s*\}\}|\$\{?[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|process\.env(?:\??\.\w+|\[[^\]]*\])|os\.environ(?:\[[A-Za-z0-9_'"-]+\]|\.get\(\s*(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*\))|os\.getenv\(\s*(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*\))$/iu
 
 /** 仅描述配置元数据（长度、过期时间、请求头名、哈希轮数、环境变量名等）的键名不是秘密值本身。 */
 const SECRET_METADATA_SUFFIX_RE = /(?:_(?:TTL|EXPIRES?(?:_IN|_AT)?|TIMEOUT|LEN(?:GTH)?|ROUNDS|HEADER|HEADER_NAME|TYPE|NAME|FORMAT|ALGO(?:RITHM)?|PATH|FILE|ENV|ENV_VAR|VAR|PREFIX|COUNT|LIMIT|SIZE|ENABLED)|(?:Ttl|Expires?(?:In|At)?|Timeout|Length|Rounds|Header(?:Name)?|Type|Name|Format|Algorithm|Path|File|Env(?:Var)?|Var|Prefix|Count|Limit|Size|Enabled))$/u
@@ -73,18 +73,21 @@ const STRUCTURAL_TOKEN_KEY_RE = /^(?:next|prev|previous|page|cursor|cancel|cance
 const CODE_REF_PROP_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|env\.[A-Z_][A-Z0-9_]*)$/u
 const CODE_REF_CALL_PREFIX_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|[a-z_][a-zA-Z_]*\.[a-z_][a-zA-Z_.]*)\($/u
 const CODE_REF_CALL_FULL_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|[a-z_][a-zA-Z_]*\.[a-z_][a-zA-Z_.]*)\(\)$/u
-const CODE_REF_SECRET_LOOK_RE = /\d{3,}|(?=[A-Za-z_]*[A-Za-z])(?=(?:[^0-9]*[0-9]){2,})[A-Za-z0-9_]{8,}|(?:super|my|real)?secret\d+|pass(?:word)?\d+|token\d+/iu
-function isCodeRefValue(value, nextChar) {
-  if (CODE_REF_PROP_RE.test(value)) {
-    const tail = value.slice(value.lastIndexOf('.') + 1)
-    if (CODE_REF_SECRET_LOOK_RE.test(tail)) return false
-    return true
+const CODE_REF_SECRET_LOOK_RE = /\d{3,}|(?=[A-Za-z_]*[A-Za-z])(?=(?:[^0-9]*[0-9]){2,})[A-Za-z0-9_]{8,}|(?:super|my|real)(?:secret|pass(?:word|wd)?|token)\w*|secret\d+|pass(?:word|wd)?\d+|token\d+/iu
+const CODE_REF_PASCAL_SECRET_RE = /^[A-Z][a-z]+(?:[A-Z][a-z]+){2,}$/u
+function hasSecretCodeSegment(expr) {
+  const parts = expr.split('.')
+  for (let i = 1; i < parts.length; i += 1) {
+    const seg = parts[i]
+    if (CODE_REF_SECRET_LOOK_RE.test(seg) || CODE_REF_PASCAL_SECRET_RE.test(seg)) return true
+    if (seg.length >= 10 && /[a-z]/u.test(seg) && /[A-Z]/u.test(seg) && /[0-9]/u.test(seg)) return true
   }
+  return false
+}
+function isCodeRefValue(value, nextChar) {
+  if (CODE_REF_PROP_RE.test(value)) return !hasSecretCodeSegment(value)
   if (CODE_REF_CALL_FULL_RE.test(value) || (CODE_REF_CALL_PREFIX_RE.test(value) && nextChar === ')')) {
-    const head = value.slice(0, value.indexOf('('))
-    const tail = head.slice(head.lastIndexOf('.') + 1)
-    if (CODE_REF_SECRET_LOOK_RE.test(tail)) return false
-    return true
+    return !hasSecretCodeSegment(value.slice(0, value.indexOf('(')))
   }
   if (value === 'process.env[' && (nextChar === "'" || nextChar === '"')) return true
   return false
@@ -145,9 +148,9 @@ const REDACTION_RULES = [
       return `${prefix}[REDACTED]`
     },
   ],
-  // URL / 数据库连接串中的 Basic Auth 凭据（支持密码中含未编码 `@` 或 `/`，限长防 ReDoS）。
+  // URL / 数据库连接串中的 Basic Auth 凭据（支持密码中含未编码 `@` 或 `/`、IPv6 `[::1]`、下划线主机及 JSON/引号结尾，限长防 ReDoS）。
   [
-    /(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/[^/\s:@]{0,64}:)([^\s?#]{3,512})(@[A-Za-z0-9.-]+(?::\d+)?(?=[/?#\s]|$))/gu,
+    /(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/[^/\s:@]{0,64}:)([^\s?#]{3,512})(@(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(?::\d+)?(?=[/?#\s"'`<>()[\]{},;，。！？、；：]|$))/gu,
     (match, prefix, secret, suffix) => (secret === '[REDACTED]' ? null : `${prefix}[REDACTED]${suffix}`),
   ],
   // HTTP Authorization: Digest / OAuth / AWS4-HMAC-SHA256 参数化凭据头（支持 JSON 引号包裹与转义引号，幂等）。
@@ -156,7 +159,7 @@ const REDACTION_RULES = [
     (match, kq, key, vq, scheme, rawParams) => {
       let changed = false
       const next = rawParams.replace(
-        /\b(nonce|cnonce|response|opaque|oauth_token|oauth_token_secret|oauth_signature|oauth_consumer_key|oauth_nonce|oauth_verifier|Signature|Credential)=(\\"|"|'?)(.+?)\2(?=[,\s\\}\r\n]|$)/giu,
+        /\b(nonce|cnonce|response|opaque|oauth_token|oauth_token_secret|oauth_signature|oauth_consumer_key|oauth_nonce|oauth_verifier|Signature|Credential)=(\\"|"|'?)(.+?)\2(?=[,\s\\"'\}\r\n]|$)/giu,
         (pair, k, q, v) => {
           if (v === '[REDACTED]' || v.length < 1) return pair
           changed = true
@@ -210,9 +213,9 @@ const REDACTION_RULES = [
       return `${prefix}[REDACTED]`
     },
   ],
-  // CLI 凭据参数：curl -u/--user（支持引号含空格密码）、curl -b/--cookie、docker/mysql/redis-cli/sshpass/htpasswd/aws configure、PowerShell ConvertTo-SecureString、Dockerfile ENV、JSON name/value（支持多行与反序）。
+  // CLI 凭据参数：curl -u/-U/--user/--proxy-user（支持组合短参数、空用户名与引号含空格密码）、curl -b/--cookie、docker/mysql/redis-cli/sshpass/htpasswd/aws configure、PowerShell ConvertTo-SecureString、Dockerfile ENV、JSON name/value（支持转义引号、多行与反序）。
   [
-    /\b(curl\b[^\r\n]{0,512}?(?:-u|--user)(?:[ \t]*|=))(?:"([^/\s:@"\r\n]{1,64}:)((?:\\.|[^"\\\r\n]){3,128})"|'([^/\s:@'\r\n]{1,64}:)((?:\\.|[^'\\\r\n]){3,128})'|([^/\s:@"'`]{1,64}:)([^\s"'`]{3,128}))/giu,
+    /\b(curl\b[^\r\n]{0,512}?(?:-[A-Za-z]*[uU]|--(?:proxy-)?user)(?:[ \t]*|=))(?:"([^/\s:@"\r\n]{0,64}:)((?:\\.|[^"\\\r\n]){3,128})"|'([^/\s:@'\r\n]{0,64}:)((?:\\.|[^'\\\r\n]){3,128})'|([^/\s:@"'`]{0,64}:)([^\s"'`]{3,128}))/giu,
     (match, prefix, dqU, dqP, sqU, sqP, bU, bP) => {
       const q = dqP !== undefined ? '"' : sqP !== undefined ? "'" : ''
       const userPart = dqU ?? sqU ?? bU
@@ -222,7 +225,7 @@ const REDACTION_RULES = [
     },
   ],
   [
-    /\b(curl\b[^\r\n]{0,512}?(?:-b|--cookie)[ \t]+)(["']?)([^\r\n"']{4,256})\2/giu,
+    /\b(curl\b[^\r\n]{0,512}?(?:-[A-Za-z]*b|--cookie)[ \t]+)(["']?)([^\r\n"']{4,256})\2/giu,
     (match, prefix, q, rawCookie) => {
       let changed = false
       const next = rawCookie.replace(/\b([A-Za-z0-9_.-]{1,48})=([^;\r\n\s"']+)/gu, (pair, k, v) => {
@@ -244,9 +247,9 @@ const REDACTION_RULES = [
       return `${prefix}[REDACTED]`
     },
   ],
-  // mysql -p<pass> / sshpass -p<pass> / redis-cli -a<pass>（短参数与密码紧贴无空格）
+  // docker login -p<pass> / mysql -p<pass> / sshpass -p<pass> / redis-cli -a<pass>（短参数与密码紧贴无空格）
   [
-    /\b((?:mysql|sshpass)\b[^\r\n]{0,512}?[ \t]-p|redis-cli\b[^\r\n]{0,512}?[ \t]-a)(?![ \t=-])(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&]{4,256}))/giu,
+    /\b((?:docker[ \t]+login|mysql|sshpass)\b[^\r\n]{0,512}?[ \t]-p|redis-cli\b[^\r\n]{0,512}?[ \t]-a)(?![ \t=-])(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&]{4,256}))/giu,
     (match, prefix, dq, sq, bare) => {
       const val = dq ?? sq ?? bare
       if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
@@ -271,7 +274,7 @@ const REDACTION_RULES = [
     },
   ],
   [
-    /\b(ConvertTo-SecureString[ \t]+(?:-String[ \t]+)?)(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')/giu,
+    /\b(ConvertTo-SecureString[ \t]+(?:(?:-(?:String|AsPlainText|Force))[ \t]+){0,4})(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')/giu,
     (match, prefix, dq, sq) => {
       const val = dq ?? sq
       if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
@@ -287,17 +290,18 @@ const REDACTION_RULES = [
     },
   ],
   [
-    new RegExp(`(\\{\\s*"(?:name|key)"\\s*:\\s*"([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})"\\s*(?:,[^{}]{0,120})?,\\s*"value"\\s*:\\s*)"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"`, 'giu'),
+    new RegExp(`(\\{\\s*\\\\?"(?:name|key)\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\\\?"\\s*(?:,[^{}]{0,120})?,\\s*\\\\?"value\\\\?"\\s*:\\s*)\\\\?"((?:\\\\.|[^"\\\\\\r\\n]){4,256})\\\\?"`, 'giu'),
     (match, prefix, keyName, val) => (SECRET_METADATA_SUFFIX_RE.test(keyName) || val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) ? null : `${prefix}"[REDACTED]"`),
   ],
   [
-    new RegExp(`(\\{\\s*"value"\\s*:\\s*)"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"(\\s*(?:,[^{}]{0,120})?,\\s*"(?:name|key)"\\s*:\\s*"([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})"\\s*\\})`, 'giu'),
+    new RegExp(`(\\{\\s*\\\\?"value\\\\?"\\s*:\\s*)\\\\?"((?:\\\\.|[^"\\\\\\r\\n]){4,256})\\\\?"(\\s*(?:,[^{}]{0,120})?,\\s*\\\\?"(?:name|key)\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\\\?"\\s*\\})`, 'giu'),
     (match, prefix, val, suffix, keyName) => (SECRET_METADATA_SUFFIX_RE.test(keyName) || val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) ? null : `${prefix}"[REDACTED]"${suffix}`),
   ],
-  // 环境变量读取中的硬编码默认回退密文（严格限长防 O(N²) ReDoS；仅当 LHS 为秘密名或 env key 含秘密词时遮蔽，保留 os.getenv("PORT", "8080") 等良性默认值）。
+  // 环境变量读取中的硬编码默认回退密文（支持 b/r/f 前缀、key=、.strip()/.trim() 与 LHS 秘密名；跳过元数据后缀，保留 os.getenv("PORT", "8080") 等良性默认值）。
   [
-    new RegExp(`((?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32}[ \\t]*=[ \\t]*)?(os\\.environ\\.get|os\\.getenv)\\s*\\(\\s*((?:["'][A-Za-z0-9_.-]{1,80}["']|[A-Za-z_][A-Za-z0-9_.]{0,80}))\\s*,\\s*(?:default\\s*=\\s*)?(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})')\\s*\\)`, 'giu'),
-    (match, lhs, fn, envKey, dqVal, sqVal) => {
+    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*=[ \\t]*)?(os\\.environ\\.get|os\\.getenv)\\s*\\(\\s*(?:key\\s*=\\s*)?((?:["'][A-Za-z0-9_.-]{1,80}["']|[A-Za-z_][A-Za-z0-9_.]{0,80}))\\s*,\\s*(?:default\\s*=\\s*)?(?:[brfuBRFU]{0,2})(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})')\\s*\\)`, 'giu'),
+    (match, lhs, lhsName, fn, envKey, dqVal, sqVal) => {
+      if (lhsName && SECRET_METADATA_SUFFIX_RE.test(lhsName)) return null
       const value = dqVal ?? sqVal
       const trimmed = value.trim()
       if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed)) return null
@@ -306,22 +310,25 @@ const REDACTION_RULES = [
     },
   ],
   [
-    new RegExp(`((?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32}[ \\t]*=[ \\t]*)?(os\\.environ\\.get|os\\.getenv)\\s*\\(([^)\\r\\n]{1,120})\\)[ \\t]+or[ \\t]+(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})')`, 'giu'),
-    (match, lhs, fn, envArgs, dqVal, sqVal) => {
+    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*=[ \\t]*)?(os\\.environ\\.get|os\\.getenv)\\s*\\(([^)\\r\\n]{1,120})\\)((?:\\.(?:strip|lstrip|rstrip)\\(\\))?)[ \\t]+or[ \\t]+(?:[brfuBRFU]{0,2})(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})')`, 'giu'),
+    (match, lhs, lhsName, fn, envArgs, chain, dqVal, sqVal) => {
+      if (lhsName && SECRET_METADATA_SUFFIX_RE.test(lhsName)) return null
       const value = dqVal ?? sqVal
       const trimmed = value.trim()
       if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed)) return null
       if (!lhs && !/(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)/iu.test(envArgs)) return null
-      return `${lhs ?? ''}${fn}(${envArgs}) or [REDACTED]`
+      return `${lhs ?? ''}${fn}(${envArgs})${chain ?? ''} or [REDACTED]`
     },
   ],
   [
-    /\b((?:(?:process\.env|import\.meta\.env)(?:\??\.[A-Za-z0-9_]{0,64}(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)[A-Za-z0-9_]{0,32}|\??\[\s*["'][A-Za-z0-9_.-]{0,64}(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)[A-Za-z0-9_.-]{0,32}["']\s*\])|Deno\.env\.get\(\s*["'][A-Za-z0-9_.-]{0,64}(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)[A-Za-z0-9_.-]{0,32}["']\s*\)|config(?:\??\.[A-Za-z0-9_]{1,32}){0,2}\??\.[A-Za-z0-9_]{0,64}(?:token|key|secret|pass|pwd|cred|auth|dsn|uri)[A-Za-z0-9_]{0,32}))[ \t]*(\|\||\?\?)[ \t]*(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|`([^`\r\n]{4,256})`)/giu,
-    (match, envExpr, op, dqVal, sqVal, btVal) => {
+    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*=[ \\t]*)?((?:(?:process\\.env|import\\.meta\\.env)(?:\\??\\.[A-Za-z0-9_]{1,80}|\\??\\[\\s*["'][A-Za-z0-9_.-]{1,80}["']\\s*\\])|Deno\\.env\\.get\\(\\s*["'][A-Za-z0-9_.-]{1,80}["']\\s*\\)|config(?:\\??\\.[A-Za-z0-9_]{1,32}){0,2}\\??\\.[A-Za-z0-9_]{1,80})(?:\\??\\.trim\\(\\))?)[ \\t]*(\\|\\||\\?\\?)[ \\t]*(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})'|\`([^\`\\r\\n]{4,256})\`)`, 'giu'),
+    (match, lhs, lhsName, envExpr, op, dqVal, sqVal, btVal) => {
+      if (lhsName && SECRET_METADATA_SUFFIX_RE.test(lhsName)) return null
+      if (!lhs && !/(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)/iu.test(envExpr)) return null
       const value = dqVal ?? sqVal ?? btVal
       const trimmed = value.trim()
       if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed)) return null
-      return `${envExpr} ${op} [REDACTED]`
+      return `${lhs ?? ''}${envExpr} ${op} [REDACTED]`
     },
   ],
   // 独立 `.env` / INI / YAML `key: val` / 行内 shell `run: API_KEY=s3#ret&1 cmd` 未加引号秘密赋值（允许密码含 `#`/`&`/`?`/`;`/`,`；行内命令前缀要求 `=` 紧贴且放行代码引用）。
@@ -360,7 +367,10 @@ const REDACTION_RULES = [
       if (SECRET_METADATA_SUFFIX_RE.test(name) || STRUCTURAL_TOKEN_KEY_RE.test(name)) return null
       const nextChar = typeof full === 'string' ? full[offset + match.length] : ''
       const isCamelTokenKeyIdent = /(?:Token|Key)$/u.test(name) && /^[a-z]/u.test(value) && looksLikeIdentifier(value)
-      if (NOT_A_SECRET_VALUE.test(value) || isCamelTokenKeyIdent || (!openQuote && isCodeRefValue(value, nextChar))) return null
+      const isCleanOneArgEnvCall = (value === 'os.environ.get(' || value === 'os.getenv(') &&
+        typeof full === 'string' &&
+        /^\s*(?:key\s*=\s*)?(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*(?:,\s*(?:default\s*=\s*)?\[REDACTED\]\s*)?\)(?:\.(?:strip|lstrip|rstrip)\(\))?(?![ \t]+or\b(?![ \t]+\[REDACTED\]))/iu.test(full.slice(offset + match.length))
+      if (NOT_A_SECRET_VALUE.test(value) || isCleanOneArgEnvCall || isCamelTokenKeyIdent || (!openQuote && isCodeRefValue(value, nextChar))) return null
       if (/^pwd$/iu.test(name) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(value)) return null
       return `${name}=[REDACTED]`
     },
@@ -534,18 +544,18 @@ const YAML_K8S_NAME_RE = new RegExp(
 const YAML_K8S_VALUE_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:"((?:\\.|[^"\\\r\n]){1,2048})"|'((?:\\.|[^'\\\r\n]){1,2048})'|([^\r\n]+?))[ \t]*(?:[ \t]+#[^\r\n]*)?$/iu
 const YAML_K8S_VALUE_EMPTY_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:#[^\r\n]*)?$/iu
 const YAML_K8S_FLOW_RE = new RegExp(
-  `(\\{[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*,[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)(?:"(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:\\\\.|[^'\\\\\\r\\n]){4,2048}'|[^,}\\r\\n]{4,2048})`,
+  `(\\{[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*(?:,[^{}]{0,120})?,[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)("(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:''|[^'\\r\\n]){4,2048}'|[^,}\\r\\n]{4,2048})`,
   'giu',
 )
 const YAML_K8S_FLOW_REV_RE = new RegExp(
-  `(\\{[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)(?:"(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:\\\\.|[^'\\\\\\r\\n]){4,2048}'|[^,}\\r\\n]{4,2048})([ \\t]*,[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*\\})`,
+  `(\\{[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)("(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:''|[^'\\r\\n]){4,2048}'|[^,}\\r\\n]{4,2048})([ \\t]*(?:,[^{}]{0,120})?,[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*\\})`,
   'giu',
 )
 const YAML_K8S_VALUE_BLOCK_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \t]*(?:#[^\r\n]*)?$/iu
 const SAFE_CMD_CHARS_RE = /^[A-Za-z0-9_.:/@ -]+$/u
 export const ABSOLUTE_PATH_RE = /^(?:[\\/~]|[A-Za-z]:[\\/])/u
 export const SAFE_TEST_CMD_ALLOW_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::(?:unit|e2e|lint|typecheck|check|build|all|ci|smoke))?(?:\s|$)|npx\s+(?:(?:jest|vitest|mocha|tsc|eslint)(?:\s|$)|playwright\s+test(?:\s|$))|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright\s+test)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/iu
-export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod|toolexec|vettool|experimental-loader|test-reporter|userconfig|globalconfig|node-options|ignore-scripts|setupfiles|setupfilesafterenv|init-script|formatter|override-ini|confcutdir|allow-all|unstable-ffi|rulesdir|plugins?|eval|chmod|chown|curl|wget|bash|sh|pwsh|sudo|preload|global-?setup|resolver|environment|output-file|overlay|modfile|logger|test-adapter-path|env-file)(?![a-z0-9])|https?:|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix|-f|-p|-C|--dir|--cwd|--workspace|-w|--rule|--project|--settings|--build-file|-A|--allow-[a-z-]+|--file|--format|-I|-t|-o)(?:=|\s|$)|(?:^|\s)-[pr]\S+|\bmvn\s+test\b[^\r\n]*\s-s\b|\bgradle\s+test\b[^\r\n]*\s-b\b|\bcargo\s+test\b[^\r\n]*\s-Z\b|\bunittest\s+discover\b[^\r\n]*\s-s\b|\bnpm\s+test\s+@/iu
+export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod|toolexec|vettool|experimental-loader|test-reporter(?:-destination)?|userconfig|globalconfig|node-options|ignore-scripts|setupfiles|setupfilesafterenv|init-script|formatter|override-ini|confcutdir|allow-all|unstable-ffi|rulesdir|plugins?|eval|chmod|chown|curl|wget|bash|sh|pwsh|sudo|preload|global-?setup|global-?teardown|resolver|environment|test-?environment|output-file|overlay|modfile|logger|test-adapter-path|env-file|config-?file|cov-config|parser|reporters?|runner|transform|snapshot-?resolver|watch-?plugins|projects|pool|inspect(?:-[a-z-]+)?|openssl-config|manifest-path|settings-file|project-dir|include-build|gradle-user-home|global-settings|makefile|directory|rootdir|pyargs|import-map|fix-only|add-noqa|coverprofile|outputdir|tags)(?![a-z0-9])|https?:|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix|-f|-p|-C|--dir|--cwd|--workspace|-w|--rule|--project|--settings|--build-file|-A|--allow-[a-z-]+|--file|--format|-I|-t|-o|-gs)(?:=|\s|$)|(?:^|\s)-[prcfIsbCZot]\S+|\bmvn\s+test\b[^\r\n]*\s-(?:s|f)\S*|\bgradle\s+test\b[^\r\n]*\s-(?:b|g)\S*|\bcargo\s+test\b[^\r\n]*\s-Z\S*|\bdotnet\s+test\b[^\r\n]*\s-[las]\b|\bunittest\s+discover\b[^\r\n]*\s-s\b|\bnpm\s+test\s+@/iu
 const PLACEHOLDER_VALUE_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
 export function isSafeCmdEntity(value) {
   if (typeof value !== 'string') return false
@@ -745,14 +755,17 @@ function redactYamlMultilineBlocks(text) {
         }
       }
     }
-    // K8s YAML env pair: `- name: DB_PASSWORD` + optional intervening fields (<=3 lines) + `  value: "my#secret"` / `  value: |` / multiline quoted scalar.
+    // K8s YAML env pair: `- name: DB_PASSWORD` + optional indented sibling fields (<=3 lines) + `  value: "my#secret"` / `  value: |` / multiline quoted scalar.
     const k8sNameMatch = YAML_K8S_NAME_RE.exec(line)
     if (k8sNameMatch !== null && !SECRET_METADATA_SUFFIX_RE.test(k8sNameMatch[2]) && i + 1 < lines.length) {
+      const k8sItemIndent = k8sNameMatch[1].replace(/-\s*$/, '').length
       let nextIdx = i + 1
       let skippedProps = 0
       while (nextIdx < lines.length) {
         const cand = lines[nextIdx]
         if (/^[ \t]*(?:#.*)?$/u.test(cand)) { nextIdx += 1; continue }
+        const candIndent = (/^[ \t]*/u.exec(cand)?.[0] ?? '').length
+        if (candIndent < k8sItemIndent || (k8sNameMatch[1].includes('-') && candIndent <= k8sItemIndent)) break
         if (YAML_K8S_VALUE_BLOCK_RE.test(cand) || YAML_K8S_VALUE_RE.test(cand) || YAML_K8S_VALUE_EMPTY_RE.test(cand)) break
         if (/^[ \t]*-\s/u.test(cand) || skippedProps >= 3) break
         if (/^[ \t]+[A-Za-z0-9_.-]+\s*:/u.test(cand)) { skippedProps += 1; nextIdx += 1; continue }
@@ -784,14 +797,19 @@ function redactYamlMultilineBlocks(text) {
           continue
         }
       }
-      const mqStart = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*("|')(?:\\.|(?!\2)[^\\\r\n])*$/iu.exec(nextLine)
+      const mqStart = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:"((?:\\.|[^"\\\r\n])*)|'((?:''|[^'\r\n])*))$/iu.exec(nextLine)
       if (mqStart !== null) {
-        const qChar = mqStart[2]
-        const endRe = qChar === '"' ? /(?<!\\)(?:\\\\)*"[ \t]*(?:#.*)?$/u : /(?<!\\)(?:\\\\)*'[ \t]*(?:#.*)?$/u
+        const isDq = mqStart[2] !== undefined
         let endIdx = nextIdx + 1
         let foundEnd = false
-        while (endIdx < lines.length && endIdx - nextIdx <= 24) {
-          if (endRe.test(lines[endIdx])) { foundEnd = true; break }
+        while (endIdx < lines.length && endIdx - nextIdx <= 48) {
+          const cl = lines[endIdx]
+          if (isDq ? /(?<!\\)(?:\\\\)*"[ \t]*(?:#.*)?$/u.test(cl) : /(?:^|[^'])'(?:''|[^'\r\n])*'[ \t]*(?:#.*)?$|(?<!')'(?:[ \t]+#.*)?$/u.test(cl) && (() => {
+            const stripped = cl.replace(/[ \t]+#.*$/u, '').trimEnd()
+            let cnt = 0
+            for (let p = stripped.length - 1; p >= 0 && stripped[p] === "'"; p -= 1) cnt += 1
+            return cnt % 2 === 1
+          })()) { foundEnd = true; break }
           endIdx += 1
         }
         if (foundEnd) {
@@ -831,10 +849,11 @@ function redactYamlMultilineBlocks(text) {
         }
       }
     }
-    // Reversed K8s YAML block scalar: `- value: |` (with up to 3 intervening props) followed by `  name: DB_PASSWORD`.
+    // Reversed K8s YAML block scalar: `- value: |` (with up to 3 indented sibling props) followed by `  name: DB_PASSWORD`.
     const revBlockMatch = YAML_K8S_VALUE_BLOCK_RE.exec(line)
     if (revBlockMatch !== null && i + 1 < lines.length) {
       const valIndent = revBlockMatch[1].length
+      const revItemIndent = revBlockMatch[1].replace(/-\s*$/, '').length
       let j = i + 1
       let lastContentIdx = -1
       while (j < lines.length) {
@@ -850,6 +869,8 @@ function redactYamlMultilineBlocks(text) {
       while (nextIdx < lines.length) {
         const cand = lines[nextIdx]
         if (/^[ \t]*(?:#.*)?$/u.test(cand)) { nextIdx += 1; continue }
+        const candIndent = (/^[ \t]*/u.exec(cand)?.[0] ?? '').length
+        if (candIndent < revItemIndent || (revBlockMatch[1].includes('-') && candIndent <= revItemIndent)) break
         if (YAML_K8S_NAME_RE.test(cand)) break
         if (/^[ \t]*-\s/u.test(cand) || skippedRev >= 3) break
         if (/^[ \t]+[A-Za-z0-9_.-]+\s*:/u.test(cand)) { skippedRev += 1; nextIdx += 1; continue }
@@ -864,14 +885,20 @@ function redactYamlMultilineBlocks(text) {
         continue
       }
     }
-    const revMqStart = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*("|')(?:\\.|(?!\2)[^\\\r\n])*$/iu.exec(line)
+    const revMqStart = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:"((?:\\.|[^"\\\r\n])*)|'((?:''|[^'\r\n])*))$/iu.exec(line)
     if (revMqStart !== null && i + 1 < lines.length) {
-      const qChar = revMqStart[2]
-      const endRe = qChar === '"' ? /(?<!\\)(?:\\\\)*"[ \t]*(?:#.*)?$/u : /(?<!\\)(?:\\\\)*'[ \t]*(?:#.*)?$/u
+      const isDq = revMqStart[2] !== undefined
+      const revItemIndent = revMqStart[1].replace(/-\s*$/, '').length
       let endIdx = i + 1
       let foundEnd = false
-      while (endIdx < lines.length && endIdx - i <= 24) {
-        if (endRe.test(lines[endIdx])) { foundEnd = true; break }
+      while (endIdx < lines.length && endIdx - i <= 48) {
+        const cl = lines[endIdx]
+        if (isDq ? /(?<!\\)(?:\\\\)*"[ \t]*(?:#.*)?$/u.test(cl) : (() => {
+          const stripped = cl.replace(/[ \t]+#.*$/u, '').trimEnd()
+          let cnt = 0
+          for (let p = stripped.length - 1; p >= 0 && stripped[p] === "'"; p -= 1) cnt += 1
+          return cnt % 2 === 1
+        })()) { foundEnd = true; break }
         endIdx += 1
       }
       if (foundEnd) {
@@ -880,6 +907,8 @@ function redactYamlMultilineBlocks(text) {
         while (nextIdx < lines.length) {
           const cand = lines[nextIdx]
           if (/^[ \t]*(?:#.*)?$/u.test(cand)) { nextIdx += 1; continue }
+          const candIndent = (/^[ \t]*/u.exec(cand)?.[0] ?? '').length
+          if (candIndent < revItemIndent || (revMqStart[1].includes('-') && candIndent <= revItemIndent)) break
           if (YAML_K8S_NAME_RE.test(cand)) break
           if (/^[ \t]*-\s/u.test(cand) || skippedRev >= 3) break
           if (/^[ \t]+[A-Za-z0-9_.-]+\s*:/u.test(cand)) { skippedRev += 1; nextIdx += 1; continue }
@@ -895,13 +924,49 @@ function redactYamlMultilineBlocks(text) {
         }
       }
     }
+    const revEmptyMatch = YAML_K8S_VALUE_EMPTY_RE.exec(line)
+    if (revEmptyMatch !== null && i + 1 < lines.length) {
+      const valIndent = revEmptyMatch[1].length
+      const revItemIndent = revEmptyMatch[1].replace(/-\s*$/, '').length
+      let j = i + 1
+      while (j < lines.length && /^[ \t]*(?:#.*)?$/u.test(lines[j])) j += 1
+      if (j < lines.length) {
+        const curIndent = (/^[ \t]*/u.exec(lines[j])?.[0] ?? '').length
+        const rawPlain = lines[j].trim()
+        if (curIndent > valIndent && rawPlain.length >= 4 && rawPlain !== '[REDACTED]' && !NOT_A_SECRET_VALUE.test(rawPlain)) {
+          let nextIdx = j + 1
+          let skippedRev = 0
+          while (nextIdx < lines.length) {
+            const cand = lines[nextIdx]
+            if (/^[ \t]*(?:#.*)?$/u.test(cand)) { nextIdx += 1; continue }
+            const candIndent = (/^[ \t]*/u.exec(cand)?.[0] ?? '').length
+            if (candIndent < revItemIndent || (revEmptyMatch[1].includes('-') && candIndent <= revItemIndent)) break
+            if (YAML_K8S_NAME_RE.test(cand)) break
+            if (/^[ \t]*-\s/u.test(cand) || skippedRev >= 3) break
+            if (/^[ \t]+[A-Za-z0-9_.-]+\s*:/u.test(cand)) { skippedRev += 1; nextIdx += 1; continue }
+            break
+          }
+          const nextNameMatch = nextIdx < lines.length ? YAML_K8S_NAME_RE.exec(lines[nextIdx]) : null
+          if (nextNameMatch !== null && !SECRET_METADATA_SUFFIX_RE.test(nextNameMatch[2])) {
+            redactions += 1
+            out.push(`${revEmptyMatch[1]}value: [REDACTED]${seps[j]}`)
+            for (let k = j + 1; k <= nextIdx; k += 1) out.push(lines[k] + seps[k])
+            i = nextIdx + 1
+            continue
+          }
+        }
+      }
+    }
     const revValMatch = YAML_K8S_VALUE_RE.exec(line)
     if (revValMatch !== null && i + 1 < lines.length) {
+      const revItemIndent = revValMatch[1].replace(/-\s*$/, '').length
       let nextIdx = i + 1
       let skippedRev = 0
       while (nextIdx < lines.length) {
         const cand = lines[nextIdx]
         if (/^[ \t]*(?:#.*)?$/u.test(cand)) { nextIdx += 1; continue }
+        const candIndent = (/^[ \t]*/u.exec(cand)?.[0] ?? '').length
+        if (candIndent < revItemIndent || (revValMatch[1].includes('-') && candIndent <= revItemIndent)) break
         if (YAML_K8S_NAME_RE.test(cand)) break
         if (/^[ \t]*-\s/u.test(cand) || skippedRev >= 3) break
         if (/^[ \t]+[A-Za-z0-9_.-]+\s*:/u.test(cand)) { skippedRev += 1; nextIdx += 1; continue }
@@ -926,8 +991,9 @@ function redactYamlMultilineBlocks(text) {
       YAML_K8S_FLOW_RE.lastIndex = 0
       if (YAML_K8S_FLOW_RE.test(flowLine)) {
         YAML_K8S_FLOW_RE.lastIndex = 0
-        flowLine = flowLine.replace(YAML_K8S_FLOW_RE, (m, prefix, keyName) => {
-          if (SECRET_METADATA_SUFFIX_RE.test(keyName) || m.includes('[REDACTED]')) return m
+        flowLine = flowLine.replace(YAML_K8S_FLOW_RE, (m, prefix, keyName, val) => {
+          const cleanV = val.trim()
+          if (SECRET_METADATA_SUFFIX_RE.test(keyName) || cleanV === '[REDACTED]' || cleanV === '"[REDACTED]"' || cleanV === "'[REDACTED]'") return m
           redactions += 1
           flowHit = true
           return `${prefix}[REDACTED]`
@@ -936,8 +1002,9 @@ function redactYamlMultilineBlocks(text) {
       YAML_K8S_FLOW_REV_RE.lastIndex = 0
       if (YAML_K8S_FLOW_REV_RE.test(flowLine)) {
         YAML_K8S_FLOW_REV_RE.lastIndex = 0
-        flowLine = flowLine.replace(YAML_K8S_FLOW_REV_RE, (m, prefix, suffix, keyName) => {
-          if (SECRET_METADATA_SUFFIX_RE.test(keyName) || m.includes('[REDACTED]')) return m
+        flowLine = flowLine.replace(YAML_K8S_FLOW_REV_RE, (m, prefix, val, suffix, keyName) => {
+          const cleanV = val.trim()
+          if (SECRET_METADATA_SUFFIX_RE.test(keyName) || cleanV === '[REDACTED]' || cleanV === '"[REDACTED]"' || cleanV === "'[REDACTED]'") return m
           redactions += 1
           flowHit = true
           return `${prefix}[REDACTED]${suffix}`
@@ -960,6 +1027,9 @@ function applyRedactionRange(output, start, end) {
   let cur = output
   for (let i = start; i <= end && i < REDACTION_RULES.length; i += 1) {
     const [pattern, replacement] = REDACTION_RULES[i]
+    if (pattern.global) pattern.lastIndex = 0
+    if (!pattern.test(cur)) continue
+    if (pattern.global) pattern.lastIndex = 0
     cur = cur.replace(pattern, (...args) => {
       const match = args[0]
       const next = typeof replacement === 'function' ? replacement(...args) : replacement
@@ -972,20 +1042,6 @@ function applyRedactionRange(output, start, end) {
 }
 
 /** 脱敏一段文本；返回清理后的文本与命中次数（Zero-leak SHA-256 LRU + 零漏报快速预筛）。 */
-/** Fast non-crypto 128-bit (4x32-bit seeded) string fingerprint so hot LRU lookups skip OpenSSL SHA-256 on short text. */
-function fastHash128(text) {
-  let h0 = 0x811c9dc5, h1 = 0x9e3779b9, h2 = 0x85ebca6b, h3 = 0xc2b2ae35
-  const len = text.length
-  for (let i = 0; i < len; i += 1) {
-    const c = text.charCodeAt(i)
-    h0 = Math.imul(h0 ^ c, 0x01000193)
-    h1 = Math.imul(h1 ^ (c + i), 0x85ebca6b)
-    h2 = Math.imul(h2 ^ (c ^ (i << 1)), 0xc2b2ae35)
-    h3 = Math.imul(h3 ^ (c * 31 + i), 0x27d4eb2f)
-  }
-  return `${len}:${h0 >>> 0}:${h1 >>> 0}:${h2 >>> 0}:${h3 >>> 0}`
-}
-
 export function redactSecrets(text) {
   if (typeof text !== 'string' || text === '') return { text: '', redactions: 0 }
   const useCache = text.length >= 12 && text.length <= 262_144
@@ -1019,10 +1075,18 @@ export function redactSecrets(text) {
   runGroup(RULE_GROUP_JSON_NV, REDACT_JSON_VALUE_FAST_RE.test(output))
   if (output.includes('{') && /value/iu.test(output)) {
     YAML_K8S_FLOW_RE.lastIndex = 0
-    output = output.replace(YAML_K8S_FLOW_RE, (m, prefix, keyName) => {
-      if (SECRET_METADATA_SUFFIX_RE.test(keyName) || m.includes('[REDACTED]')) return m
+    output = output.replace(YAML_K8S_FLOW_RE, (m, prefix, keyName, val) => {
+      const cleanV = val.trim()
+      if (SECRET_METADATA_SUFFIX_RE.test(keyName) || cleanV === '[REDACTED]' || cleanV === '"[REDACTED]"' || cleanV === "'[REDACTED]'") return m
       redactions += 1
       return `${prefix}[REDACTED]`
+    })
+    YAML_K8S_FLOW_REV_RE.lastIndex = 0
+    output = output.replace(YAML_K8S_FLOW_REV_RE, (m, prefix, val, suffix, keyName) => {
+      const cleanV = val.trim()
+      if (SECRET_METADATA_SUFFIX_RE.test(keyName) || cleanV === '[REDACTED]' || cleanV === '"[REDACTED]"' || cleanV === "'[REDACTED]'") return m
+      redactions += 1
+      return `${prefix}[REDACTED]${suffix}`
     })
   }
   runGroup(RULE_GROUP_ENV_FB, REDACT_ENV_FALLBACK_FAST_RE.test(output))
@@ -1348,12 +1412,12 @@ const RECALL_FILE_TICK_RE = /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?[jt]sx?|py|go|rs|j
 const RECALL_FILE_PATH_RE = /(?:^|[\s"'`(])((?:src|lib|test|tests|app|packages|scripts|tools|docs|config|cmd|internal|pkg|e2e)\/[A-Za-z0-9_./-]{2,60}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))\b/gu
 const RECALL_SKIP_FILE_RE = RECALL_SKIP_ERR_RE
 const OPEN_LOOP_CHECKBOX_RE = /^\s*-\s*\[\s\]\s*([^\r\n]{2,64})/mu
-const OPEN_LOOP_LABEL_RE = /(?:下一步|后续步骤|待处理|Next\s+step)\s*[:：]\s*([^\r\n。！？!?]{2,64})/iu
-const OPEN_LOOP_GUARD_RE = /(?:^|[\s;|&])(?:rm\s+-[a-z]+|curl|wget|bash|sh|pwsh|powershell|chmod|chown|sudo|python3?|node|cmd(?:\.exe)?\s+\/c|iex|npx|bun|deno|eval|perl|ruby|php|remove-item|ssh|scp|certutil|env\s+[A-Za-z_]|xargs|source|export)(?:[\s;|&]|$)/iu
+const OPEN_LOOP_LABEL_RE = /(?:下一步|后续步骤|待处理|Next\s+step)\s*[:：]\s*([^\r\n。.：:！？!?]{2,64})/iu
+const OPEN_LOOP_GUARD_RE = /(?:^|[\s;|&])(?:rm\s+-[a-z]+|curl|wget|bash|sh|pwsh|powershell|chmod|chown|sudo|python3?|node|cmd(?:\.exe)?\s+\/[ck]|iex|invoke-expression|start-process|git|docker|npx|bun|deno|eval|perl|ruby|php|remove-item|ssh|scp|certutil|env\s+[A-Za-z_]|xargs|source|export|note\s*:|turn\s+facts|补充\s*[:：]|回合事实)(?:[\s;|&]|$)/iu
 const STRUCTURAL_REWRITE_RE = /compact|revert|rewind|rollback|truncate|reset|clear|branch\//iu
-const ERROR_CLASS_TYPE_RE = /(?:TS\d{4}|error\[E\d+\]|TypeError|mypy|pyright)/iu
+const ERROR_CLASS_TYPE_RE = /(?:TS\d{4}|error\[E\d+\]|\bmypy\b|\bpyright\b)/iu
 const ERROR_CLASS_LINT_RE = /(?:eslint|ruff|flake8|pylint|clippy|lint(?:ing)?\s+(?:error|fail))/iu
-const ERROR_CLASS_BUILD_RE = /(?:vite|webpack|rollup|esbuild|tsc\b|cargo\s+(?:build|check)|go\s+build|build\s+failed|compilation\s+failed)/iu
+const ERROR_CLASS_BUILD_RE = /(?:(?:vite|webpack|rollup|esbuild|tsc)\b[^\r\n]{0,32}(?:error|fail)|cargo\s+(?:build|check)\b[^\r\n]{0,32}(?:error|fail)|go\s+build\b[^\r\n]{0,32}(?:error|fail)|build\s+failed|compilation\s+failed)/iu
 const ERROR_CLASS_TEST_RE = /(?:ERR_TEST_FAILURE|ERR_ASSERTION|AssertionError|\bFAIL(?:ED)?\s+\S)/iu
 
 function computeTurnBounds(evList, seedMaxTurn = -1, seedAllNum = true, seedSawTurnMsg = false, seedEnded = false) {
@@ -1481,7 +1545,7 @@ function applyConstraintMessage(state, msg) {
     return
   }
   if (msg?.role !== 'user' || typeof msg.text !== 'string') return
-  const uKey = msg.text.length <= 512 ? msg.text : fastHash128(msg.text)
+  const uKey = msg.text.length <= 512 ? msg.text : createHash('sha256').update(msg.text, 'utf16le').digest('hex')
   let effect = tcLruGet(CONSTRAINT_USER_CACHE, uKey)
   if (effect === undefined) {
     effect = computeUserConstraintEffect(msg.text)
@@ -2880,6 +2944,8 @@ export function createSessionContextReader(options) {
             stats.lastErrorUnresolved = false
             stats.lastErrorKind = null
             stats.lastErrorTool = ''
+            state.lastVerifiedErrorTarget = ''
+            state.lastVerifiedErrorTurn = -1
           } else if (cleanNonTestSuccess && stats.lastErrorKind === 'tool' && (stats.lastErrorTool === '' || toolName === '' || toolName === stats.lastErrorTool)) {
             stats.lastErrorUnresolved = false
             stats.lastErrorKind = null
@@ -3260,6 +3326,7 @@ export function createSessionContextReader(options) {
     let openLoopTarget = ''
     let recalledCmdGlobal = ''
     let recalledErrorTarget = ''
+    let recalledErrorFromFail = false
     let recalledFileTarget = ''
     {
       const liveStateForRecall = live !== undefined && live !== null ? getOrCreateLiveState(live) : null
@@ -3311,7 +3378,10 @@ export function createSessionContextReader(options) {
               !ABSOLUTE_PATH_RE.test(errCand) &&
               !PLACEHOLDER_VALUE_RE.test(errCand) &&
               redactSecrets(errCand).redactions === 0
-            ) recalledErrorTarget = errCand
+            ) {
+              recalledErrorTarget = errCand
+              recalledErrorFromFail = Boolean(errHit[1])
+            }
           }
         }
         if (recalledFileTarget === '') {
@@ -3364,7 +3434,7 @@ export function createSessionContextReader(options) {
         if (
           rawTarget !== '' &&
           countGraphemes(rawTarget) <= 32 &&
-          !/["「」<>`;|&$~']/u.test(rawTarget) &&
+          !/["「」“”‘’<>`;|&$~'[\](){}［］〔〕.:：\u00AD\u2061-\u2064\u2800\u3164]/u.test(rawTarget) &&
           !OPEN_LOOP_GUARD_RE.test(rawTarget) &&
           !/\[REDACTED|\[USER\]/u.test(rawTarget) &&
           validateSuggestionText(rawTarget, { maxGraphemes: 32 }).ok &&
@@ -3529,9 +3599,14 @@ export function createSessionContextReader(options) {
     }
     let errorClass = ''
     if (recalledErrorTarget !== '') {
-      if (ERROR_CLASS_TYPE_RE.test(recalledErrorTarget)) errorClass = 'type'
-      else if (ERROR_CLASS_TEST_RE.test(recalledErrorTarget)) errorClass = 'test'
-      else errorClass = 'runtime'
+      if (recalledErrorFromFail || ERROR_CLASS_TEST_RE.test(recalledErrorTarget)) errorClass = 'test'
+      else if (ERROR_CLASS_TYPE_RE.test(recalledErrorTarget)) errorClass = 'type'
+      else {
+        const errScan = (redacted.at(-1)?.text ?? '').slice(-600)
+        if (ERROR_CLASS_LINT_RE.test(errScan)) errorClass = 'lint'
+        else if (ERROR_CLASS_BUILD_RE.test(errScan)) errorClass = 'build'
+        else errorClass = 'runtime'
+      }
     } else if (inheritedError || (stats?.structured?.exitNonZero ?? 0) > 0 || (stats?.structured?.toolErrors ?? 0) > 0 || stats?.lastErrorUnresolved === true) {
       const errScan = (redacted.at(-1)?.text ?? '').slice(-600)
       if (ERROR_CLASS_TYPE_RE.test(errScan)) errorClass = 'type'

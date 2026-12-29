@@ -514,7 +514,7 @@ export function createSettingsComponent(react, runtime, t) {
       const extraStats = (ss ? ` src=M:${ratioPart(ss.model)},C:${ratioPart(ss.context)},H:${ratioPart(ss.habit)},P:${ratioPart(ss.pinned)}` : '') +
         (ts ? ` trig=auto:${ratioPart(ts.auto)},manual:${ratioPart(ts.manual)}` : '')
       diagLines.push(
-        `summary7d: requests=${Number(s.requests) || 0} shown=${Number(s.shown) || 0} accepted=${Number(s.accepted) || 0} acceptRate=${s.acceptRate ?? 'n/a'} reversed=${typeof s.acceptedReversedCount === 'number' ? s.acceptedReversedCount : (Number(s.intentReversedCount) || 0)} p50=${s.latencyP50 ?? 'n/a'} p95=${s.latencyP95 ?? 'n/a'}${extraStats}${Number.isFinite(configState.routeP50) ? ` routeP50=${configState.routeP50}ms` : ''}`,
+        `summary7d: requests=${Number(s.requests) || 0} shown=${Number(s.shown) || 0} showRate=${s.showRate ?? 'n/a'} accepted=${Number(s.accepted) || 0} acceptRate=${s.acceptRate ?? 'n/a'} reversed=${typeof s.acceptedReversedCount === 'number' ? s.acceptedReversedCount : (Number(s.intentReversedCount) || 0)} fb=${Number(s.localFallbacks) || 0} p50=${s.latencyP50 ?? 'n/a'} p95=${s.latencyP95 ?? 'n/a'}${extraStats}${Number.isFinite(configState.routeP50) ? ` routeP50=${configState.routeP50}ms` : ''}`,
       )
     }
     if (configState.provider !== '') diagLines.push(`${t('settings.diagnosticProvider')}: ${configState.provider}`)
@@ -1935,16 +1935,17 @@ export function createSettingsComponent(react, runtime, t) {
           onClick: () => {
             const text = JSON.stringify(pinnedList, null, 2)
             const fallbackDownload = () => {
+              let url = ''
               try {
                 if (typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && typeof document?.createElement === 'function') {
-                  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
+                  url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
                   const a = document.createElement('a')
                   a.href = url
                   a.download = 'nmp-pinned-phrases.json'
                   document.body?.appendChild?.(a)
                   a.click?.()
                   a.remove?.()
-                  setTimeout(() => { try { URL.revokeObjectURL(url) } catch {} }, 0)
+                  setTimeout(() => { try { URL.revokeObjectURL(url) } catch {} }, 10000)
                   if (!mountedRef.current) return
                   setPinnedCopyFailed(false)
                   setPinnedCopied(true)
@@ -1952,7 +1953,9 @@ export function createSettingsComponent(react, runtime, t) {
                   pinnedCopiedTimerRef.current = setTimeout(() => { if (mountedRef.current) setPinnedCopied(false) }, 2000)
                   return
                 }
-              } catch {}
+              } catch {
+                if (url !== '') { try { URL.revokeObjectURL(url) } catch {} }
+              }
               if (!mountedRef.current) return
               setPinnedCopied(false)
               setPinnedCopyFailed(true)
@@ -2497,7 +2500,10 @@ export function createSettingsComponent(react, runtime, t) {
       resultRows.push([t('settings.resultRequests'), `${nmpNumber(summary.requests)}${t('settings.unitTimes')}`])
       const shownNum = Number(summary.shown) || 0
       const reqNum = Number(summary.requests) || 0
-      const showRateTxt = reqNum > 0 ? ` (${Math.round((shownNum / reqNum) * 1000) / 10}%)` : ''
+      const authShowRate = typeof summary.showRate === 'number' && Number.isFinite(summary.showRate)
+        ? summary.showRate
+        : (reqNum > 0 && shownNum <= reqNum ? Math.round((shownNum / reqNum) * 1000) / 10 : null)
+      const showRateTxt = authShowRate !== null ? ` (${authShowRate}%)` : ''
       resultRows.push([t('settings.resultShown'), `${nmpNumber(shownNum)}${t('settings.unitItems')}${showRateTxt}`])
       if (summary.triggerStats && typeof summary.triggerStats === 'object') {
         const ta = summary.triggerStats.auto
@@ -2507,7 +2513,9 @@ export function createSettingsComponent(react, runtime, t) {
         if (taShown > 0 || tmShown > 0) {
           const taAcc = Math.max(0, Math.floor(Number(ta?.accepted) || 0))
           const tmAcc = Math.max(0, Math.floor(Number(tm?.accepted) || 0))
-          resultRows.push([t('settings.triggerBreakdown'), `auto ${taAcc}/${taShown} · manual ${tmAcc}/${tmShown}`])
+          const taPct = taShown > 0 ? ` (${Math.round((taAcc / taShown) * 100)}%)` : ''
+          const tmPct = tmShown > 0 ? ` (${Math.round((tmAcc / tmShown) * 100)}%)` : ''
+          resultRows.push([t('settings.triggerBreakdown'), `auto ${taAcc}/${taShown}${taPct} · manual ${tmAcc}/${tmShown}${tmPct}`])
         }
       }
       // The rate covers the model's suggestions only; the user's own phrases taken are named apart.

@@ -380,7 +380,7 @@ function compactJsChunk(source) {
           }
           const nextCh = k < nLen ? srcNorm[k] : ''
           const nextCh2 = k + 1 < nLen ? srcNorm[k + 1] : ''
-          const safeAfter = nextCh !== ':' && nextCh !== '.' && nextCh !== '?' && nextCh !== '*' && !(nextCh === '=' && nextCh2 !== '=')
+          const safeAfter = nextCh !== ':' && nextCh !== '.' && !(nextCh === '?' && nextCh2 === '.') && nextCh !== '*' && !(nextCh === '=' && nextCh2 !== '=')
           if (safeAfter) {
             if (word === 'true') {
               flushSep('!', 'punct')
@@ -813,7 +813,7 @@ for (const relative of INPUTS) {
 }
 
 const SAFE_SHORTEN_RE = /^(?:(?!PLUGIN_|NMP_LOCALE_|NMP_DICTIONARIES$|__NMP_|createClient$)[A-Z][A-Z0-9_]{6,}|(?!createClient$|nmpBracket$|nmpUnpackLzAll$|nmpLzTables$|nmpTranslate$|nmpHostDictionaries$)[a-z][a-zA-Z0-9_]{5,})/
-const TYPE_HELPER_GLOBALS = new Set(['window','document','navigator','globalThis','process','Intl','performance','localStorage','sessionStorage','crypto','MutationObserver','ResizeObserver','IntersectionObserver','AbortController','AbortSignal','URL','TextEncoder','console','fetch','module','exports','require','react','client','requestAnimationFrame','cancelAnimationFrame','Node','Blob','NodeFilter','Element','HTMLElement','Range','Selection','Event','CSS'])
+const TYPE_HELPER_GLOBALS = new Set(['window','document','navigator','globalThis','process','Intl','performance','localStorage','sessionStorage','crypto','MutationObserver','ResizeObserver','IntersectionObserver','AbortController','AbortSignal','URL','TextEncoder','console','fetch','module','exports','require','react','client','requestAnimationFrame','cancelAnimationFrame','Node','Blob','NodeFilter','Element','HTMLElement','SVGElement','HTMLInputElement','Range','Selection','Event','CSS','Map','Set','Promise','Symbol','JSON','Math','Date','Array','Object','String','Number','Boolean','RegExp','Error','Buffer','structuredClone'])
 
 function transformCodeOutsideStrings(src, fn) {
   let out = ''
@@ -953,14 +953,6 @@ function transformCodeOutsideStrings(src, fn) {
 // Inject micro-helpers safely on compacted non-locale chunks only (never touching __NMP_I18N_KEYS / locales / version / build-id).
 function applyMicroOptimizations(chunksList, rawDecls) {
   const renameMap = new Map()
-  let rIdx = 0
-  const alpha = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
-  const nextShort = () => {
-    const a = rIdx % alpha.length
-    const b = (rIdx / alpha.length) | 0
-    rIdx += 1
-    return b === 0 ? `_$${alpha[a]}` : `_$${alpha[b - 1]}${alpha[a]}`
-  }
   const isSkippedChunk = (chunk) => (
     chunk.startsWith('const __NMP_I18N_KEYS') ||
     chunk.startsWith('const NMP_LOCALE_') ||
@@ -970,6 +962,28 @@ function applyMicroOptimizations(chunksList, rawDecls) {
     chunk.includes('function nmpBracket')
   )
   const allCode = chunksList.filter((c) => !isSkippedChunk(c)).join('\n')
+  const allSkippedCode = chunksList.filter((c) => isSkippedChunk(c)).join('\n')
+  // Build collision-free 2-byte short identifier pool excluding every existing 2-char token, JS keywords, and preamble helpers.
+  const USED_2B = new Set(['do','if','in','of','as','is','_g','_s','_a','_d','_o','_n','_p','_r','_f','_m','_t','_c','_e','_i'])
+  for (const hm of ['_ae','_re','_js','_mf','_dn','_iA','_is','_if','_io','_in','_ib','_nf','_ni','_mx','_mn','_mr','_of','_ok','_pf','_pd','_sp','_ps','_ds']) {
+    if (hm.length === 2) USED_2B.add(hm)
+  }
+  for (const m of allCode.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$])\b/g)) USED_2B.add(m[1])
+  for (const m of allSkippedCode.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$])\b/g)) USED_2B.add(m[1])
+  const SHORT_FIRST = '$_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+  const SHORT_SECOND = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$'
+  const SHORT_POOL = []
+  for (let i = 0; i < SHORT_FIRST.length; i += 1) {
+    for (let j = 0; j < SHORT_SECOND.length; j += 1) {
+      const cand = SHORT_FIRST[i] + SHORT_SECOND[j]
+      if (!USED_2B.has(cand)) SHORT_POOL.push(cand)
+    }
+  }
+  let rIdx = 0
+  const nextShort = () => {
+    if (rIdx < SHORT_POOL.length) return SHORT_POOL[rIdx++]
+    throw new Error('exhausted 2-byte short identifier pool')
+  }
   const SAFE_SKIP_NAMES = new Set(['module','exports','require','console','window','document','navigator','globalThis','process','performance','localStorage','sessionStorage','crypto','fetch','createClient','LANGUAGE_AUTO','LANGUAGE_IDS','nmpBracket','nmpUnpackLzAll','nmpLzTables','nmpTranslate','nmpHostDictionaries','NMP_HOST_DICTIONARIES'])
   for (const c of chunksList) {
     if (!isSkippedChunk(c)) continue
@@ -982,32 +996,31 @@ function applyMicroOptimizations(chunksList, rawDecls) {
   }
   let codeOnly = ''
   transformCodeOutsideStrings(allCode, (c) => { codeOnly += c + '""'; return c })
-  const allSkippedCode = chunksList.filter((c) => isSkippedChunk(c)).join('\n')
   for (const name of rawDecls.keys()) {
     if (!SAFE_SHORTEN_RE.test(name) || SAFE_SKIP_NAMES.has(name)) continue
     if (new RegExp(`\\b${name}\\b`).test(allSkippedCode)) continue
-    if (new RegExp(`\\.${name}\\b|[{,]\\s*${name}\\s*:|[,{]\\s*${name}\\s*(?:[,}=]|$)`).test(codeOnly)) continue
+    if (new RegExp(`(?<!\\.\\.)\\.${name}\\b|[{,]\\s*${name}\\s*:|[,{]\\s*${name}\\s*(?:[,}=]|$)`).test(codeOnly)) continue
     renameMap.set(name, nextShort())
   }
-  // Conservative unique-name local shortener: shorten local const/let/var/function names (len >= 10)
+  // Conservative unique-name local shortener: shorten local const/let/var/function names (len >= 6)
   // declared strictly once outside skipped chunks, never used as property access/key/shorthand/destructure/param/accessor.
   const localDeclCounts = new Map()
-  for (const m of codeOnly.matchAll(/\b(?:const|let|var|function\*?)\s+([a-z][a-zA-Z0-9_]{9,})\b/g)) {
+  for (const m of codeOnly.matchAll(/\b(?:const|let|var|function\*?)\s+([a-z][a-zA-Z0-9_]{5,})\b/g)) {
     const nm = m[1]
     localDeclCounts.set(nm, (localDeclCounts.get(nm) ?? 0) + 1)
   }
   const freqCounts = new Map()
-  for (const m of codeOnly.matchAll(/\b([a-z][a-zA-Z0-9_]{9,})\b/g)) {
+  for (const m of codeOnly.matchAll(/\b([a-z][a-zA-Z0-9_]{5,})\b/g)) {
     const nm = m[1]
     if (localDeclCounts.get(nm) === 1) freqCounts.set(nm, (freqCounts.get(nm) ?? 0) + 1)
   }
   const PROP_KEY_SET = new Set()
-  for (const m of codeOnly.matchAll(/\.([a-z][a-zA-Z0-9_]{9,})\b|[{,]\s*([a-z][a-zA-Z0-9_]{9,})\s*:|(?<!\$)\{\s*([a-z][a-zA-Z0-9_]{9,})\s*[,}=]|\bcatch\s*\(\s*([a-z][a-zA-Z0-9_]{9,})\b|\b(?:get|set)\s+([a-z][a-zA-Z0-9_]{9,})\s*\(/g)) {
-    for (let g = 1; g <= 5; g += 1) if (m[g]) PROP_KEY_SET.add(m[g])
+  for (const m of codeOnly.matchAll(/(?<!\.\.)\.([a-z][a-zA-Z0-9_]{5,})\b|[{,]\s*([a-z][a-zA-Z0-9_]{5,})\s*:|(?<!\$)\{\s*([a-z][a-zA-Z0-9_]{5,})\s*[,}=]|\bcatch\s*\(\s*([a-z][a-zA-Z0-9_]{5,})\b|\b(?:get|set)\s+([a-z][a-zA-Z0-9_]{5,})\s*\(|(?<![.\w$])([a-z][a-zA-Z0-9_]{5,})\s*=>/g)) {
+    for (let g = 1; g <= 6; g += 1) if (m[g]) PROP_KEY_SET.add(m[g])
   }
   // Exclude any name appearing in a function/arrow parameter list.
   for (const m of codeOnly.matchAll(/(?:\bfunction\s*[\w$]*|\)\s*=>|\b[A-Za-z_$][\w$]*)\s*\(([^()]{1,240})\)\s*(?:\{|=>)/g)) {
-    for (const pm of m[1].matchAll(/\b([a-z][a-zA-Z0-9_]{9,})\b/g)) PROP_KEY_SET.add(pm[1])
+    for (const pm of m[1].matchAll(/\b([a-z][a-zA-Z0-9_]{5,})\b/g)) PROP_KEY_SET.add(pm[1])
   }
   // Also exclude any name appearing inside a destructuring pattern right after `=` or `:` or `[,{]`.
   for (const name of localDeclCounts.keys()) {
@@ -1023,7 +1036,7 @@ function applyMicroOptimizations(chunksList, rawDecls) {
 // String-aware typeof rewrite (runs on code tokens + exact quoted type literal only, skipping strings/template text/regex).
 function replaceTypeofChecks(src) {
   const TYPE_FN = { string: '_is', function: '_if', object: '_io', number: '_in', boolean: '_ib' }
-  const TYPEOF_RE = /^typeof ([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)(===|!==)'(string|function|object|number|boolean)'/
+  const TYPEOF_RE = /^typeof ([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*)(===|!==)'(string|function|object|number|boolean)'/
   let out = ''
   let i = 0
   const n = src.length
@@ -1036,14 +1049,14 @@ function replaceTypeofChecks(src) {
     const ch = src[i]
     const next = i + 1 < n ? src[i + 1] : ''
     if (mode === 'code') {
-      if (ch === 't' && src.startsWith('typeof ', i) && lastCh !== '.' && !(lastWord !== '' && /[\p{ID_Continue}$_]/u.test(lastCh))) {
+      if (ch === 't' && src.startsWith('typeof ', i) && lastCh !== '.' && lastCh !== '=' && lastWord !== 'typeof' && !(lastWord !== '' && /[\p{ID_Continue}$_]/u.test(lastCh))) {
         const m = TYPEOF_RE.exec(src.slice(i, i + 96))
         if (m !== null) {
           const expr = m[1]
           const op = m[2]
           const typ = m[3]
           const afterCh = src[i + m[0].length] ?? ''
-          if (!TYPE_HELPER_GLOBALS.has(expr.split('.')[0]) && afterCh !== '*') {
+          if (!TYPE_HELPER_GLOBALS.has(expr.split(/[.?]/)[0]) && afterCh !== '*') {
             out += `${op === '!==' ? '!' : ''}${TYPE_FN[typ]}(${expr})`
             lastCh = ')'
             lastWord = ''
@@ -1127,6 +1140,12 @@ function replaceTypeofChecks(src) {
     s = s.replace(/(?<![.\w$])Object\.freeze\(/g, '_of(')
     s = s.replace(/(?<![.\w$])Object\.keys\(/g, '_ok(')
     s = s.replace(/(?<![.\w$])(?:Number\.)?parseFloat\(/g, '_pf(')
+    s = s.replace(/(?<![.\w$])globalThis\b/g, '_g')
+    s = s.replace(/(?<![.\w$])JSON\.stringify\(/g, '_js(')
+    s = s.replace(/(?<![.\w$])Math\.floor\(/g, '_mf(')
+    s = s.replace(/(?<![.\w$])Date\.now\(/g, '_dn(')
+    s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.addEventListener\(/g, '_ae($1,')
+    s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.removeEventListener\(/g, '_re($1,')
     s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.preventDefault\(\)[;\n](\1)\.stopPropagation\(\)/g, '_ps($1)')
     s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.preventDefault\(\)/g, '_pd($1)')
     s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.stopPropagation\(\)/g, '_sp($1)')
@@ -1134,14 +1153,150 @@ function replaceTypeofChecks(src) {
     if (identRe !== null) s = s.replace(identRe, (m) => renameMap.get(m) ?? m)
     return s
   }
-  return chunksList.map((chunk) => {
+  const optChunksList = chunksList.map((chunk) => {
     if (isSkippedChunk(chunk)) return chunk
     const replaced = chunk.includes("'data-nmp-setting':") ? chunk.replace(/'data-nmp-setting':/g, '[_ds]:') : chunk
     return replaceTypeofChecks(transformCodeOutsideStrings(replaced, applyTypeAndRename))
   })
+  // Lexer-safe repeated string literal interning (runs after typeof rewrite so 'string'/'function' counts are accurate).
+  // Skips strings containing escapes/newlines, 'use strict', and 'data-nmp-*' attributes.
+  const scanStringTokens = (src, onLiteral) => {
+    let i = 0
+    const n = src.length
+    let mode = 'code'
+    const tplBraces = []
+    let regexInClass = false
+    let lastCh = ''
+    let lastWord = ''
+    while (i < n) {
+      const ch = src[i]
+      const next = i + 1 < n ? src[i + 1] : ''
+      if (mode === 'code') {
+        if (ch === '/' && next === '/') {
+          while (i < n && src[i] !== '\n') i += 1
+          continue
+        }
+        if (ch === "'" || ch === '"') {
+          const q = ch
+          let j = i + 1
+          let hasEsc = false
+          while (j < n) {
+            if (src[j] === '\\') { hasEsc = true; j += 2; continue }
+            if (src[j] === q || src[j] === '\n') break
+            j += 1
+          }
+          if (!hasEsc && src[j] === q) {
+            const raw = src.slice(i + 1, j)
+            if (raw.length >= 4 && raw.length <= 45 && raw !== 'use strict' && !raw.startsWith('data-nmp-')) {
+              let k = j + 1
+              while (k < n && (src[k] === ' ' || src[k] === '\t')) k += 1
+              const nextCh = src[k] ?? ''
+              const isObjKey = (lastCh === '{' || lastCh === ',') && nextCh === ':'
+              const isCaseOrTernary = (lastWord === 'case' || lastCh === '?') && nextCh === ':'
+              const isMethodKey = (lastCh === '{' || lastCh === ',') && nextCh === '('
+              const isBadPrev = lastCh === '.' || lastWord === 'import' || lastWord === 'export' || lastWord === 'from'
+              if (!isBadPrev && !isMethodKey && (nextCh !== ':' || isCaseOrTernary)) {
+                onLiteral(i, j + 1, raw, q, false)
+              } else if (!isBadPrev && isObjKey) {
+                onLiteral(i, j + 1, raw, q, true)
+              }
+            }
+          }
+          lastCh = q
+          lastWord = ''
+          i = j + 1
+          continue
+        }
+        if (ch === '`') { mode = 'tpl'; i += 1; continue }
+        if (ch === '/' && (lastCh === '' || '(,=:[!&|?;{}~^+-*%<>'.includes(lastCh) || REGEX_PRECEDING_KEYWORDS.has(lastWord))) {
+          mode = 'regex'; regexInClass = false; i += 1; continue
+        }
+        if (tplBraces.length > 0) {
+          if (ch === '{') tplBraces[tplBraces.length - 1] += 1
+          else if (ch === '}') {
+            tplBraces[tplBraces.length - 1] -= 1
+            if (tplBraces[tplBraces.length - 1] === 0) {
+              tplBraces.pop(); mode = 'tpl'; i += 1; continue
+            }
+          }
+        }
+        if (/[\p{ID_Start}$_]/u.test(ch)) {
+          let j = i + 1
+          while (j < n && /[\p{ID_Continue}$_]/u.test(src[j])) j += 1
+          lastWord = src.slice(i, j)
+          lastCh = lastWord[lastWord.length - 1]
+          i = j
+          continue
+        }
+        if (ch !== ' ' && ch !== '\t' && ch !== '\n') { lastCh = ch; lastWord = '' }
+        i += 1
+        continue
+      }
+      if (mode === 'tpl') {
+        if (ch === '\\' && i + 1 < n) { i += 2; continue }
+        if (ch === '$' && next === '{') { tplBraces.push(1); mode = 'code'; lastCh = '('; lastWord = ''; i += 2; continue }
+        if (ch === '`') { mode = 'code'; lastCh = '`'; lastWord = '' }
+        i += 1
+        continue
+      }
+      if (mode === 'regex') {
+        if (ch === '\\' && i + 1 < n && next !== '\n') { i += 2; continue }
+        if (ch === '[') regexInClass = true
+        else if (ch === ']') regexInClass = false
+        else if ((ch === '/' && !regexInClass) || ch === '\n') { mode = 'code'; lastCh = '/'; lastWord = ''; regexInClass = false }
+        i += 1
+        continue
+      }
+    }
+  }
+  const strStats = new Map()
+  for (let ci = 0; ci < optChunksList.length; ci += 1) {
+    if (isSkippedChunk(chunksList[ci])) continue
+    scanStringTokens(optChunksList[ci], (_s, _e, raw, q, isKey) => {
+      let st = strStats.get(raw)
+      if (st === undefined) { st = { v: 0, k: 0, q }; strStats.set(raw, st) }
+      if (isKey) st.k += 1
+      else st.v += 1
+    })
+  }
+  const internEntries = []
+  for (const [raw, st] of strStats) {
+    const save = st.v * raw.length + st.k * Math.max(0, raw.length - 2) - (raw.length + 6)
+    if (save >= 12) internEntries.push([save, raw, st.q])
+  }
+  internEntries.sort((a, b) => b[0] - a[0])
+  const internMap = new Map()
+  const internDecls = []
+  for (const [, raw, q] of internEntries) {
+    const sym = nextShort()
+    internMap.set(raw, sym)
+    internDecls.push(`${sym}=${q}${raw}${q}`)
+  }
+  const finalChunks = internMap.size === 0 ? optChunksList : optChunksList.map((chunk, ci) => {
+    if (isSkippedChunk(chunksList[ci])) return chunk
+    const edits = []
+    scanStringTokens(chunk, (start, end, raw, _q, isKey) => {
+      const sym = internMap.get(raw)
+      if (sym !== undefined) edits.push([start, end, isKey ? `[${sym}]` : sym])
+    })
+    if (edits.length === 0) return chunk
+    let out = ''
+    let pos = 0
+    for (let ei = 0; ei < edits.length; ei += 1) {
+      const [s, e, rep] = edits[ei]
+      const prevCh = s > 0 ? chunk[s - 1] : ''
+      const nextCh = e < chunk.length ? chunk[e] : ''
+      const needPre = !rep.startsWith('[') && /[A-Za-z0-9_$]/.test(prevCh)
+      const needPost = !rep.startsWith('[') && /[A-Za-z0-9_$]/.test(nextCh)
+      out += chunk.slice(pos, s) + (needPre ? ' ' : '') + rep + (needPost ? ' ' : '')
+      pos = e
+    }
+    return out + chunk.slice(pos)
+  })
+  return { chunks: finalChunks, internDecl: internDecls.length > 0 ? `const ${internDecls.join(',')};` : '' }
 }
 
-const optChunks = applyMicroOptimizations(chunks, declared)
+const { chunks: optChunks, internDecl } = applyMicroOptimizations(chunks, declared)
 
 const bundle = `// GENERATED by scripts/build-client.mjs — edit src/client/*.js or src/shared/*.js instead.
 // dsh-next-message-predictor ${packageVersion} (browser half).
@@ -1151,8 +1306,8 @@ window.__ModuleLoader__.load({
     var module = { exports: {} };
     var exports = module.exports;
     var react = require("react");
-    const _iA=Array.isArray,_is=v=>typeof v==='string',_if=v=>typeof v==='function',_io=v=>typeof v==='object',_in=v=>typeof v==='number',_ib=v=>typeof v==='boolean',_nf=Number.isFinite,_ni=Number.isInteger,_mx=Math.max,_mn=Math.min,_mr=Math.round,_of=Object.freeze,_ok=Object.keys,_pf=parseFloat,_pd=e=>e?.preventDefault?.(),_sp=e=>e?.stopPropagation?.(),_ps=e=>{e?.preventDefault?.();e?.stopPropagation?.()},_ds='data-nmp-setting';
-
+    const _iA=Array.isArray,_is=v=>typeof v==='string',_if=v=>typeof v==='function',_io=v=>typeof v==='object',_in=v=>typeof v==='number',_ib=v=>typeof v==='boolean',_nf=Number.isFinite,_ni=Number.isInteger,_mx=Math.max,_mn=Math.min,_mr=Math.round,_mf=Math.floor,_of=Object.freeze,_ok=Object.keys,_pf=parseFloat,_js=JSON.stringify,_dn=Date.now,_g=globalThis,_ae=(t,e,f,o)=>t.addEventListener(e,f,o),_re=(t,e,f,o)=>t.removeEventListener(e,f,o),_pd=e=>e?.preventDefault?.(),_sp=e=>e?.stopPropagation?.(),_ps=e=>{e?.preventDefault?.();e?.stopPropagation?.()},_ds='data-nmp-setting';
+${internDecl ? `    ${internDecl}\n` : ''}
 ${optChunks.join('\n')}
 
     var client = createClient(react);

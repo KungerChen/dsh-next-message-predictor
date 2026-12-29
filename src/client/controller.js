@@ -512,7 +512,18 @@ export function createClientRuntime(options) {
     } catch { /* ignore quota/storage errors */ }
   }
   let lastStorageCfgRefreshAt = 0
+  let storageCfgTimer = null
+  let pendingStorageCfgToken = ''
   const CFG_REV_TOKEN_RE = /^\d{1,10}:\d{1,16}$/u
+  const triggerStorageCfgRefresh = (token) => {
+    const incomingRev = Number(token.slice(0, token.indexOf(':')))
+    const curRev = configStore.getSnapshot().revision
+    if (!Number.isInteger(incomingRev) || incomingRev < 0 || incomingRev > 0xFFFFFFFF || incomingRev === curRev || token === lastKnownCfgToken) return
+    lastStorageCfgRefreshAt = now()
+    void loadStatus(RPC_TIMEOUT_STATUS_MS, true).then((res) => {
+      if (res?.ok === true) lastKnownCfgToken = token
+    })
+  }
   const onStorage = (event) => {
     if (disposed || !event || typeof event !== 'object') return
     if (event.storageArea && globalThis.localStorage && event.storageArea !== globalThis.localStorage) return
@@ -520,21 +531,39 @@ export function createClientRuntime(options) {
       if (event.newValue === null) localPhraseRecency.clear()
       else if (typeof event.newValue === 'string') mergeRecencyJson(event.newValue)
     } else if (event.key === LOCAL_DEMOTE_STORAGE_KEY) {
-      localPhraseDemote.clear()
-      if (typeof event.newValue === 'string') mergeDemoteJson(event.newValue)
+      if (event.newValue === null) {
+        localPhraseDemote.clear()
+      } else if (typeof event.newValue === 'string' && event.newValue.length <= 4096) {
+        try {
+          const parsed = JSON.parse(event.newValue)
+          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            localPhraseDemote.clear()
+            mergeDemoteJson(event.newValue)
+          }
+        } catch { /* ignore corrupt storage payload */ }
+      }
     } else if (event.key === CFG_REV_STORAGE_KEY && typeof event.newValue === 'string' && event.newValue.length <= 32) {
       if (!CFG_REV_TOKEN_RE.test(event.newValue) || event.newValue === lastKnownCfgToken) return
       const curTs = now()
-      if (curTs - lastStorageCfgRefreshAt < 500) return
-      const incomingRev = Number(event.newValue.slice(0, event.newValue.indexOf(':')))
-      const curRev = configStore.getSnapshot().revision
-      if (Number.isInteger(incomingRev) && incomingRev >= 0 && incomingRev <= 0xFFFFFFFF && incomingRev !== curRev) {
-        const token = event.newValue
-        lastStorageCfgRefreshAt = curTs
-        void loadStatus(RPC_TIMEOUT_STATUS_MS, true).then((res) => {
-          if (res?.ok === true) lastKnownCfgToken = token
-        })
+      const elapsed = curTs - lastStorageCfgRefreshAt
+      if (elapsed < 500) {
+        pendingStorageCfgToken = event.newValue
+        if (storageCfgTimer === null) {
+          storageCfgTimer = setTimeout(() => {
+            storageCfgTimer = null
+            const tok = pendingStorageCfgToken
+            pendingStorageCfgToken = ''
+            if (!disposed && tok !== '') triggerStorageCfgRefresh(tok)
+          }, Math.max(10, 500 - elapsed))
+        }
+        return
       }
+      if (storageCfgTimer !== null) {
+        clearTimeout(storageCfgTimer)
+        storageCfgTimer = null
+        pendingStorageCfgToken = ''
+      }
+      triggerStorageCfgRefresh(event.newValue)
     }
   }
   const storageTarget = typeof globalThis.window?.addEventListener === 'function' ? globalThis.window : null
@@ -1908,6 +1937,28 @@ export function createClientRuntime(options) {
       lastSessionCheckAt = now()
     }
     const current = latestEnv
+    const stashOfferRecord = (sid, record) => {
+      offersBySession.delete(sid)
+      offersBySession.set(sid, { record, at: now() })
+      while (offersBySession.size > SESSION_CACHE_LIMIT) offersBySession.delete(offersBySession.keys().next().value)
+    }
+    const resultEarly = body.result
+    // Authoritative Host invalidations MUST purge even a locked local-provisional offer immediately.
+    if (
+      resultEarly?.kind === 'stale' &&
+      ['stale-context', 'turn-accepted', 'session-paused', 'session-state-changed', 'config-changed', 'turn-not-completed', 'unverified-completion'].includes(resultEarly.reason)
+    ) {
+      if (resultEarly.reason === 'config-changed') void loadStatus()
+      if (['session-state-changed', 'session-paused', 'turn-accepted', 'turn-dismissed'].includes(resultEarly.reason)) {
+        void refreshSessionState()
+      }
+      invalidateAnchorNow(env, 'abstained', `stale:${resultEarly.reason}`)
+      return
+    }
+    if (resultEarly?.kind === 'abstain' && resultEarly.reason === 'stale-context') {
+      invalidateAnchorNow(env, 'abstained', 'stale-context')
+      return
+    }
     // If user started typing/continuing a visible provisional offer while auto LLM returned, preserve it instead of wiping under cursor.
     if (current !== null && !semanticEmpty(current) && sameAnchor(current, env) && !invalidatedAnchors.has(anchorIdentityKey(env)) && configStore.getSnapshot().revision === requestedRevision) {
       const curProv = assistStore.getSnapshot()
@@ -1917,26 +1968,22 @@ export function createClientRuntime(options) {
         if (res?.kind === 'offer' && body.configRevision === requestedRevision && res.expiresAt > now() &&
           (sessionVersion === undefined || (sameSessionVersion(body.sessionVersion, sessionVersion) && currentSessionVersion(body.sessionVersion)))) {
           const stashedRing = offerRing(res)
-          offersBySession.delete(env.sessionId)
-          offersBySession.set(env.sessionId, {
-            record: {
-              text: res.text,
-              candidates: stashedRing.map((e) => e.text),
-              sources: stashedRing.map((e) => e.source),
-              originalIndices: stashedRing.map((_, idx) => idx),
-              candidateIndex: 0,
-              suggestionId: res.suggestionId,
-              expiresAt: res.expiresAt,
-              sessionId: env.sessionId,
-              turnId: env.turnId,
-              turnKey: tkey,
-              completedEventSeq: env.completedEventSeq,
-              contextRevision: env.contextRevision,
-              configRevision: requestedRevision,
-              sessionVersion: body.sessionVersion ?? null,
-              fallback: res.fallback === true,
-            },
-            at: now(),
+          stashOfferRecord(env.sessionId, {
+            text: res.text,
+            candidates: stashedRing.map((e) => e.text),
+            sources: stashedRing.map((e) => e.source),
+            originalIndices: stashedRing.map((_, idx) => idx),
+            candidateIndex: 0,
+            suggestionId: res.suggestionId,
+            expiresAt: res.expiresAt,
+            sessionId: env.sessionId,
+            turnId: env.turnId,
+            turnKey: tkey,
+            completedEventSeq: env.completedEventSeq,
+            contextRevision: env.contextRevision,
+            configRevision: requestedRevision,
+            sessionVersion: body.sessionVersion ?? null,
+            fallback: res.fallback === true,
           })
         }
         return
@@ -1988,26 +2035,22 @@ export function createClientRuntime(options) {
         // Keep the locked provisional choice visible; stash the real model offer for switch-back/resume.
         setAssist({ upgrading: false })
         const stashedRing = offerRing(result)
-        offersBySession.delete(env.sessionId)
-        offersBySession.set(env.sessionId, {
-          record: {
-            text: result.text,
-            candidates: stashedRing.map((e) => e.text),
-            sources: stashedRing.map((e) => e.source),
-            originalIndices: stashedRing.map((_, idx) => idx),
-            candidateIndex: 0,
-            suggestionId: result.suggestionId,
-            expiresAt: result.expiresAt,
-            sessionId: env.sessionId,
-            turnId: env.turnId,
-            turnKey: tkey,
-            completedEventSeq: env.completedEventSeq,
-            contextRevision: env.contextRevision,
-            configRevision: requestedRevision,
-            sessionVersion: body.sessionVersion ?? null,
-            fallback: result.fallback === true,
-          },
-          at: now(),
+        stashOfferRecord(env.sessionId, {
+          text: result.text,
+          candidates: stashedRing.map((e) => e.text),
+          sources: stashedRing.map((e) => e.source),
+          originalIndices: stashedRing.map((_, idx) => idx),
+          candidateIndex: 0,
+          suggestionId: result.suggestionId,
+          expiresAt: result.expiresAt,
+          sessionId: env.sessionId,
+          turnId: env.turnId,
+          turnKey: tkey,
+          completedEventSeq: env.completedEventSeq,
+          contextRevision: env.contextRevision,
+          configRevision: requestedRevision,
+          sessionVersion: body.sessionVersion ?? null,
+          fallback: result.fallback === true,
         })
         return
       }
@@ -2134,27 +2177,53 @@ export function createClientRuntime(options) {
     if (peekAbort !== null) return
     const check = eligibility(env)
     if (!check.ok) return
-    // Wave 22C: when switching back while a background LLM call is still in flight, paint verified 0ms provisional placeholder immediately.
+    // Wave 22C/23A: when switching back while a background LLM call is still in flight, paint verified 0ms provisional placeholder with provisional+upgrading flags intact.
+    const tkey0 = turnKeyOf(env)
+    let paintedPeekProv = false
+    const clearPeekUpgrading = () => {
+      if (!paintedPeekProv) return
+      const a0 = assistStore.getSnapshot()
+      if (a0.status === 'offered' && a0.provisional === true && a0.upgrading === true && a0.suggestionId === `local-provisional:${tkey0}`) {
+        setAssist({ upgrading: false })
+      }
+    }
     if (awaitingBackground && semanticEmpty(env)) {
       const curA = assistStore.getSnapshot()
       const prov = provisionalByAnchor.get(key)
-      const tkey0 = turnKeyOf(env)
       const reqRev0 = configStore.getSnapshot().revision
+      const curSessSnap = coordinating() ? sessionStore.getSnapshot() : undefined
+      const provSvOk = !coordinating() || (prov?.sessionVersion && sameSessionVersion(prov.sessionVersion, curSessSnap))
       if (
         (curA.status === 'idle' || curA.status === 'closed') &&
-        prov && prov.expiresAt > now() && prov.configRevision === reqRev0 &&
+        prov && prov.expiresAt > now() && prov.configRevision === reqRev0 && provSvOk &&
         !suppressedTurns.has(tkey0) && !dismissedTurns.has(tkey0) && !acceptedTurns.has(tkey0) &&
         Array.isArray(prov.local) && prov.local.length > 0
       ) {
-        showOffer(env, {
-          text: prov.text,
-          local: prov.local,
-          suggestionId: `local-provisional:${tkey0}`,
-          expiresAt: prov.expiresAt,
-          provisional: true,
-          upgrading: true,
-          sessionVersion: prov.sessionVersion ?? (coordinating() ? sessionStore.getSnapshot() : undefined),
-        })
+        const provTexts = prov.local.map((e) => e.text).filter((t) => typeof t === 'string' && t !== '')
+        if (provTexts.length > 0) {
+          paintedPeekProv = true
+          setAssist({
+            ...INITIAL_ASSIST,
+            status: 'offered',
+            provisional: true,
+            upgrading: true,
+            text: provTexts[0],
+            candidates: provTexts,
+            sources: prov.local.map((e) => e.source ?? SOURCE_CONTEXT),
+            originalIndices: provTexts.map((_, idx) => idx),
+            candidateIndex: 0,
+            suggestionId: `local-provisional:${tkey0}`,
+            expiresAt: prov.expiresAt,
+            sessionId: env.sessionId,
+            turnId: env.turnId,
+            turnKey: tkey0,
+            completedEventSeq: env.completedEventSeq,
+            contextRevision: env.contextRevision,
+            offerDraftRev: env.draftRev,
+            configRevision: reqRev0,
+            sessionVersion: prov.sessionVersion ?? curSessSnap ?? null,
+          })
+        }
       }
     }
     const sessionVersion = coordinating() ? sessionStore.getSnapshot() : undefined
@@ -2183,13 +2252,14 @@ export function createClientRuntime(options) {
       if (peekAbort === abort) peekAbort = null
       if (disposed || abort.signal.aborted) return
       if (body?.result?.kind !== 'offer') {
+        clearPeekUpgrading()
         cachePeekedAnchors.delete(key)
         cachePeekedAnchors.set(key, { status: 'miss', at: now() })
         while (cachePeekedAnchors.size > CLIENT_SET_LIMIT) cachePeekedAnchors.delete(cachePeekedAnchors.keys().next().value)
         return
       }
       const validation = validateResponseForClient(body, { requestId: id, anchor })
-      if (!validation.ok) return
+      if (!validation.ok) { clearPeekUpgrading(); return }
       if (sessionVersion !== undefined && body.sessionVersion !== undefined && sameSessionVersion(body.sessionVersion, sessionVersion)) {
         lastSessionCheckAt = now()
       }
@@ -2197,6 +2267,7 @@ export function createClientRuntime(options) {
       const assist = assistStore.getSnapshot()
       const tkey = current !== null ? turnKeyOf(current) : ''
       const recoverableStatus = assist.status === 'idle' || assist.status === 'closed' ||
+        (assist.status === 'offered' && assist.provisional === true && assist.upgrading === true && assist.turnKey === tkey) ||
         (assist.status === 'abstained' && (assist.reason === 'stale-view' || assist.reason === 'window-inactive' || assist.reason === 'menu-open'))
       if (
         current === null || !sameAnchor(current, env) || !semanticEmpty(current) ||
@@ -2204,8 +2275,8 @@ export function createClientRuntime(options) {
         suppressedTurns.has(tkey) || dismissedTurns.has(tkey) || acceptedTurns.has(tkey) || invalidatedAnchors.has(key) ||
         configStore.getSnapshot().revision !== requestedRevision ||
         !eligibility(current).ok || body.result.expiresAt <= now()
-      ) return
-      if (sessionVersion !== undefined && (!sameSessionVersion(body.sessionVersion, sessionVersion) || !currentSessionVersion(body.sessionVersion))) return
+      ) { clearPeekUpgrading(); return }
+      if (sessionVersion !== undefined && (!sameSessionVersion(body.sessionVersion, sessionVersion) || !currentSessionVersion(body.sessionVersion))) { clearPeekUpgrading(); return }
       backgroundRequestedAnchors.delete(key)
       cachePeekedAnchors.delete(key)
       cachePeekedAnchors.set(key, { status: 'hit', at: now() })
@@ -2213,6 +2284,7 @@ export function createClientRuntime(options) {
       showOffer(current, { ...body.result, sessionVersion: body.sessionVersion })
     } catch {
       if (peekAbort === abort) peekAbort = null
+      clearPeekUpgrading()
       /* optional cache peek; do NOT poison cachePeekedAnchors on abort/timeout/network glitch */
     }
   }
@@ -3197,6 +3269,11 @@ export function createClientRuntime(options) {
         ...(typeof painted.sources?.[painted.candidateIndex] === 'string' ? { source: painted.sources[painted.candidateIndex] } : {}),
       }, signal, SEND_CLAIM_TIMEOUT_MS)
       if (signal.aborted || disposed) return 'session-state-changed'
+      const latestCfg = configStore.getSnapshot()
+      if (latestCfg.config.sendOnTab !== true || latestCfg.revision !== revision || painted.provisional === true ||
+        (Number.isFinite(painted.expiresAt) && painted.expiresAt <= now()) || !currentSessionVersion(sessionVersion)) {
+        return 'session-state-changed'
+      }
       const result = body?.ok === true ? body.value : null
       if (result?.granted === true && sameSessionVersion(sessionVersion, result.sessionVersion)) return ''
       return result?.reason ?? 'send-interrupted'
@@ -3599,6 +3676,10 @@ export function createClientRuntime(options) {
     disposed = true
     if (storageTarget !== null && typeof storageTarget.removeEventListener === 'function') {
       storageTarget.removeEventListener('storage', onStorage)
+    }
+    if (storageCfgTimer !== null) {
+      clearTimeout(storageCfgTimer)
+      storageCfgTimer = null
     }
     clearTimeout(updateTimer)
     clearTimer()

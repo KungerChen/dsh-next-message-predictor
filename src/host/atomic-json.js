@@ -1,4 +1,5 @@
 import { appendFile, copyFile, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
 import { dirname } from 'node:path'
 
 const TRANSIENT_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
@@ -103,27 +104,38 @@ export async function unlinkWithRetry(file) {
 }
 
 const ensuredDirs = new Set()
+const MAX_ENSURED_DIRS = 64
+
+function markDirEnsured(dir) {
+  if (ensuredDirs.has(dir)) ensuredDirs.delete(dir)
+  else if (ensuredDirs.size >= MAX_ENSURED_DIRS) ensuredDirs.delete(ensuredDirs.values().next().value)
+  ensuredDirs.add(dir)
+}
 
 /** Same-directory replacement; a failed write leaves the previous file intact. */
 export async function writeJsonAtomic(file, value) {
   const dir = dirname(file)
-  const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`
+  let temp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`
   let handle
   let created = false
   try {
     if (!ensuredDirs.has(dir)) {
       await mkdir(dir, { recursive: true })
-      if (ensuredDirs.size >= 64) ensuredDirs.clear()
-      ensuredDirs.add(dir)
+      markDirEnsured(dir)
+    } else {
+      markDirEnsured(dir)
     }
     try {
-      handle = await open(temp, 'wx')
+      handle = await open(temp, 'wx', 0o600)
     } catch (error) {
       if (error?.code === 'ENOENT') {
         ensuredDirs.delete(dir)
         await mkdir(dir, { recursive: true })
-        ensuredDirs.add(dir)
-        handle = await open(temp, 'wx')
+        markDirEnsured(dir)
+        handle = await open(temp, 'wx', 0o600)
+      } else if (error?.code === 'EEXIST') {
+        temp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`
+        handle = await open(temp, 'wx', 0o600)
       } else {
         throw error
       }

@@ -187,8 +187,10 @@ export function chargeForCall(input) {
 }
 
 function emptyState() {
-  return { schemaVersion: SCHEMA_VERSION, dispatches: {}, turns: {}, budgetDays: {}, updatedAt: 0 }
+  return { schemaVersion: SCHEMA_VERSION, dispatches: Object.create(null), turns: Object.create(null), budgetDays: Object.create(null), updatedAt: 0 }
 }
+
+const UNSAFE_OBJ_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 function emptyDay() {
   return {
@@ -220,7 +222,7 @@ function normalizeState(raw) {
   if (raw === null || typeof raw !== 'object') return { state, dropped }
   if (raw.dispatches !== null && typeof raw.dispatches === 'object') {
     for (const [key, value] of Object.entries(raw.dispatches)) {
-      if (!isPlainRecord(value) || typeof value.at !== 'number') {
+      if (UNSAFE_OBJ_KEYS.has(key) || !isPlainRecord(value) || typeof value.at !== 'number') {
         dropped += 1
         continue
       }
@@ -241,7 +243,7 @@ function normalizeState(raw) {
   }
   if (raw.turns !== null && typeof raw.turns === 'object') {
     for (const [key, value] of Object.entries(raw.turns)) {
-      if (!isPlainRecord(value) || typeof value.at !== 'number') {
+      if (UNSAFE_OBJ_KEYS.has(key) || !isPlainRecord(value) || typeof value.at !== 'number') {
         dropped += 1
         continue
       }
@@ -254,7 +256,7 @@ function normalizeState(raw) {
   }
   if (raw.budgetDays !== null && typeof raw.budgetDays === 'object') {
     for (const [day, value] of Object.entries(raw.budgetDays)) {
-      if (!isPlainRecord(value)) {
+      if (UNSAFE_OBJ_KEYS.has(day) || !isPlainRecord(value)) {
         dropped += 1
         continue
       }
@@ -549,7 +551,7 @@ export function createPersistentLedger(options) {
   }
 
   function dayEntry(day) {
-    if (store.state.budgetDays[day] === undefined) store.state.budgetDays[day] = emptyDay()
+    if (!Object.hasOwn(store.state.budgetDays, day)) store.state.budgetDays[day] = emptyDay()
     return store.state.budgetDays[day]
   }
 
@@ -577,6 +579,11 @@ export function createPersistentLedger(options) {
     const cutoff = ts - DISPATCH_TTL_MS
     for (const [key, entry] of Object.entries(state.dispatches)) {
       if (entry.at < cutoff) delete state.dispatches[key]
+    }
+    if (store.reserveBackups instanceof Map) {
+      for (const [rk, rv] of store.reserveBackups) {
+        if (!rv || !Object.hasOwn(state.dispatches, rv.dispatchKey)) store.reserveBackups.delete(rk)
+      }
     }
     const dispatchKeysList = Object.keys(state.dispatches)
     if (dispatchKeysList.length > MAX_DISPATCHES) {

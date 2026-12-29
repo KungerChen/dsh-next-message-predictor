@@ -925,6 +925,11 @@ export function createPredictorService(options) {
         .filter((e) => e && typeof e.key === 'string' && typeof e.at === 'number' && e.at > dismissCutoff)
         .map((e) => e.key),
     )
+    const hasPassPhase = ctx.turnStats?.testRuns > 0 && !needsTest && !hasError
+    const errClass = ctx.contextEntities?.errorClass ?? ''
+    const hasConflictPhase = /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(finalAssistantText) &&
+      !/(?:\bno\s+(?:merge\s+)?conflicts?\b|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(finalAssistantText)
+    const hasStrongPhase = hasError || needsTest || hasConflictPhase || ctx.assistantAskingHighImpact === true || (ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true)
     const habitOut = []
     if (config.habitSuggestions === true) {
       let habits = []
@@ -1002,6 +1007,12 @@ export function createPredictorService(options) {
               let score = BARE_ACK_HABIT_RE.test(String(text).trim()) ? -4 : 0
               if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
               if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
+              if (errClass === 'type' && /(?:type|类型|tsc|ts\d{4})/iu.test(text)) score += 3
+              if (errClass === 'lint' && /(?:lint|eslint|ruff|格式)/iu.test(text)) score += 3
+              if (errClass === 'build' && /(?:build|构建|打包|vite)/iu.test(text)) score += 3
+              if (errClass === 'test' && /(?:test|测试|失败|单测)/iu.test(text)) score += 3
+              if (hasPassPhase && /(?:diff|review|pr\b|提交|总结|排查)/iu.test(text)) score += 2
+              if (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(text)) score += 3
               if (localDismissedKeys.size > 0 && localDismissedKeys.has(affinityKey(normalizePhraseKey(text)))) score -= 4
               score += affinityBoost(text)
               return { text, idx, score }
@@ -1010,22 +1021,6 @@ export function createPredictorService(options) {
             .map((entry) => entry.text)
         : habitList
       for (const text of rankedHabits) habitOut.push(text)
-    }
-    const hasPassPhase = ctx.turnStats?.testRuns > 0 && !needsTest && !hasError
-    const errClass = ctx.contextEntities?.errorClass ?? ''
-    const hasConflictPhase = /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(finalAssistantText) &&
-      !/(?:\bno\s+(?:merge\s+)?conflicts?\b|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(finalAssistantText)
-    const hasStrongPhase = hasError || needsTest || hasConflictPhase || ctx.assistantAskingHighImpact === true || (ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true)
-    if (habitOut.length > 1 && (hasPassPhase || hasConflictPhase || errClass !== '')) {
-      habitOut.sort((a, b) => {
-        const s = (t) =>
-          (hasPassPhase && /(?:diff|review|pr\b|提交|总结|排查)/iu.test(t) ? 2 : 0) +
-          (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(t) ? 3 : 0) +
-          (errClass === 'type' && /(?:type|类型|tsc|ts\d{4})/iu.test(t) ? 3 : 0) +
-          (errClass === 'lint' && /(?:lint|eslint|ruff|格式)/iu.test(t) ? 3 : 0) +
-          (errClass === 'build' && /(?:build|构建|打包|vite)/iu.test(t) ? 3 : 0)
-        return s(b) - s(a)
-      })
     }
     const rawPinned = Array.isArray(config.pinnedPhrases) ? config.pinnedPhrases : []
     // Expand dynamic context-variable macros (`{cmd}`, `{file}`, `{error}`), silently skipping unresolved macros.
@@ -1042,7 +1037,7 @@ export function createPredictorService(options) {
     }
     // Language-, workflow-, affinity-, and dismissal-aware pinned phrase reranking (preserves user order in Chinese chats so English CLI pins like `npm run check` stay in place).
     const lang = ctx.conversationLanguage === 'en' ? 'en' : ctx.conversationLanguage === 'zh' ? 'zh' : ''
-    const rankedPinned = expandedPinned.length > 1 && (lang === 'en' || needsTest || hasError || hasPassPhase || hasConflictPhase || localDismissedKeys.size > 0 || recentAcceptedByHash.size > 0)
+    const rankedPinned = expandedPinned.length > 1 && (lang === 'en' || needsTest || hasError || errClass !== '' || hasPassPhase || hasConflictPhase || localDismissedKeys.size > 0 || recentAcceptedByHash.size > 0)
       ? expandedPinned
           .map((text, idx) => {
             if (typeof text !== 'string') return { text, idx, score: -100 }
@@ -1054,6 +1049,7 @@ export function createPredictorService(options) {
             if (errClass === 'type' && /(?:type|类型|tsc|ts\d{4})/iu.test(text)) score += 3
             if (errClass === 'lint' && /(?:lint|eslint|ruff|格式)/iu.test(text)) score += 3
             if (errClass === 'build' && /(?:build|构建|打包|vite)/iu.test(text)) score += 3
+            if (errClass === 'test' && /(?:test|测试|失败|单测)/iu.test(text)) score += 3
             if (hasPassPhase && /(?:diff|review|pr\b|提交|总结)/iu.test(text)) score += 2
             if (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(text)) score += 3
             if (localDismissedKeys.size > 0 && localDismissedKeys.has(affinityKey(normalizePhraseKey(text)))) score -= 4
@@ -1969,6 +1965,11 @@ export function createPredictorService(options) {
         const turnStats = context.turnStats
         const needsTest = turnStats?.inheritedDirty === true || turnStats?.dirtyAfterLastTest === true || (turnStats?.fileWrites > 0 && turnStats?.testRuns === 0)
         const hasError = turnStats?.inheritedError === true || turnStats?.lastErrorUnresolved === true
+        const hasPassPhase = turnStats?.testRuns > 0 && !needsTest && !hasError
+        const errClassR = context.contextEntities?.errorClass ?? ''
+        const hasConflictPhase = /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(finalAssistantText) &&
+          !/(?:\bno\s+(?:merge\s+)?conflicts?\b|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(finalAssistantText)
+        const openLoopNorm = typeof context.openLoopTarget === 'string' && context.openLoopTarget.trim() !== '' ? normalizePhraseKey(context.openLoopTarget) : ''
         const cutoffMs = now() - DISMISS_MEMORY_TTL_MS
         const rawDismissed = recentDismissedKeysBySession.get(request.anchor.sessionId) ?? []
         const activeDismissed = rawDismissed.filter((entry) => entry && typeof entry.key === 'string' && typeof entry.at === 'number' && entry.at > cutoffMs)
@@ -1994,6 +1995,10 @@ export function createPredictorService(options) {
             score += groundWeights[idx]
             if (needsTest && /(?:测试|回归|验证|检查|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 1.5
             if (hasError && /(?:报错|日志|原因|排查|修复|修一下|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 1.5
+            if (errClassR === 'test' && /(?:test|测试|失败|单测)/iu.test(text)) score += 1.2
+            if (hasPassPhase && /(?:diff|review|pr\b|提交|总结)/iu.test(text)) score += 1.2
+            if (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(text)) score += 1.8
+            if (openLoopNorm !== '' && normalizePhraseKey(text).includes(openLoopNorm)) score += 1.6
             if ((needsTest || hasError || anyGrounded) && BARE_GENERIC_RE.test(text.trim())) score -= 2.0
             if (dismissedKeys.size > 0 && dismissedKeys.has(affinityKey(normalizePhraseKey(text)))) score -= 4.0
             score += affinityBoost(text)
@@ -2917,7 +2922,10 @@ export function createPredictorService(options) {
           }
           const seenI = new Set()
           rawInstant = []
-          for (const t of [...baseInstant, ...macroInstant]) {
+          const orderedInstant = macroInstant.length > 0
+            ? [...baseInstant.slice(0, Math.max(0, 3 - macroInstant.length)), ...macroInstant, ...baseInstant]
+            : baseInstant
+          for (const t of orderedInstant) {
             const k = normalizePhraseKey(t)
             if (k === '' || seenI.has(k)) continue
             seenI.add(k)
@@ -2927,12 +2935,15 @@ export function createPredictorService(options) {
           prewarm.cachedInstantKey = instantKey
           prewarm.cachedInstant = rawInstant
         }
-        const instant = dismissedHashed.size > 0
+        const instant = (dismissedHashed.size > 0
           ? rawInstant.filter((t) => {
               const k = normalizePhraseKey(t)
               return k !== '' && !dismissedHashed.has(affinityKey(k))
             })
-          : rawInstant
+          : rawInstant.slice())
+        if (instant.length > 1 && recentAcceptedByHash.size > 0) {
+          instant.sort((a, b) => affinityBoost(b) - affinityBoost(a))
+        }
         if (instant.length > 0) {
           return operationResult(operation, {
             ...latestSnap,
@@ -3208,6 +3219,7 @@ export function createPredictorService(options) {
       if (nextRevision !== revision) {
         lastRoute = null
         lastRouteBySession.clear()
+        lastEffortByRoute.clear()
         clearPrewarm()
         registry.cancelWhere(() => true)
         resultCache.clear()

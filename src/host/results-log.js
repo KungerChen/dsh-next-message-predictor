@@ -582,6 +582,7 @@ export function createResultsLog(options) {
               obj = { t: ts, ...rec }
               line = `${JSON.stringify(obj)}\n`
             } catch (serErr) {
+              store.droppedCount = (store.droppedCount ?? 0) + 1
               logger(`[next-message-predictor] results serialize failed: ${serErr instanceof Error ? serErr.message : String(serErr)}`)
               head += 1
               continue
@@ -598,6 +599,7 @@ export function createResultsLog(options) {
           await rotateIfNeeded(combinedBytes)
           if (store.recordingStateError || store.recordingStatePending || store.bytes + combinedBytes > maxBytes * 2 || store.pausedSince !== null) {
             store.agg = null
+            store.droppedCount = (store.droppedCount ?? 0) + store.pendingBatch.length + entries.length
             store.pendingBatch.length = 0
             if (!store.recordingStateError) await noteRecordingGap()
             return
@@ -1086,7 +1088,8 @@ export function createResultsLog(options) {
         try {
           obj = JSON.parse(line)
         } catch {
-          /* 损坏行忽略 */
+          result.droppedLines += 1
+          result.partial = true
           continue
         }
         if (Number.isFinite(windowStart) && typeof obj?.t === 'number' && obj.t < windowStart) {

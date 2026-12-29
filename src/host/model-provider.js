@@ -243,7 +243,6 @@ export function createModelProvider(deps) {
     let scanInStr = false
     let scanEsc = false
     let scanClosedAt = -1
-    let trailingNonWs = 0
     let trailingTotal = 0
     // Depth-1 root-key & value-type fail-fast state machine (zero allocation on hot path).
     // States: 0=after '{' expect key or '}', 1=reading root key, 2=after key expect ':',
@@ -254,6 +253,7 @@ export function createModelProvider(deps) {
     let rootKeyIsMulti = false
     let rootValStart = ''
     let rootArrayDepth = 0
+    let rootExpectComma = false
     let rootNullPos = 0
     let rootWsRun = 0
     let fenceWsPos = -1
@@ -388,24 +388,28 @@ export function createModelProvider(deps) {
                 break
               }
               if (rootValStart === '[') {
-                if (/\s/u.test(ch)) { rootWsRun += 1; if (rootWsRun > 256) return 'output-invalid-json'; continue }
-                rootWsRun = 0
                 if (rootNullPos > 0) {
                   const expectNull = 'null'
                   if (ch !== expectNull[rootNullPos]) return 'output-suggestion-not-string'
                   rootNullPos += 1
-                  if (rootNullPos === 4) rootNullPos = 0
+                  if (rootNullPos === 4) { rootNullPos = 0; rootExpectComma = true }
                   continue
                 }
+                if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') { rootWsRun += 1; if (rootWsRun > 256) return 'output-invalid-json'; continue }
+                rootWsRun = 0
                 if (ch === '[' || ch === '{') return 'output-suggestion-not-string'
                 if (ch === ']') {
                   rootArrayDepth -= 1
                   if (rootArrayDepth === 0) rootState = 5
+                } else if (rootExpectComma) {
+                  if (ch !== ',') return 'output-invalid-json'
+                  rootExpectComma = false
                 } else if (ch === '"') {
                   scanInStr = true
+                  rootExpectComma = true
                 } else if (ch === 'n') {
                   rootNullPos = 1
-                } else if (ch !== ',') {
+                } else {
                   return 'output-suggestion-not-string'
                 }
               } else if (rootValStart === 'n') {
@@ -416,7 +420,7 @@ export function createModelProvider(deps) {
                   if (rootNullPos === 4) rootState = 5
                 } else {
                   if (ch === ',') return 'output-unexpected-fields'
-                  if (/\s/u.test(ch)) rootState = 5
+                  if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') rootState = 5
                   else return 'output-invalid-json'
                 }
               } else if (ch === '"') {
@@ -425,7 +429,7 @@ export function createModelProvider(deps) {
                 scanDepth += 1
               }
             } else if (rootState === 5) {
-              if (/\s/u.test(ch)) { rootWsRun += 1; if (rootWsRun > 256) return 'output-invalid-json'; continue }
+              if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') { rootWsRun += 1; if (rootWsRun > 256) return 'output-invalid-json'; continue }
               rootWsRun = 0
               if (ch === ',') return 'output-unexpected-fields'
               if (ch === '}') { scanDepth = 0; scanClosedAt = scanPos; scanPos += 1; break }

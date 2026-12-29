@@ -130,6 +130,8 @@ export function buildInstantCandidates(input) {
       } else {
         rawProposals.push(lang === 'en' ? `Fix the \`${entities.error}\` failure` : `修复 \`${entities.error}\` 报错`)
       }
+    } else if (errClass === 'test') {
+      rawProposals.push(lang === 'en' ? (codeRestricted ? 'Analyze the failing tests' : 'Debug the failing tests') : (codeRestricted ? '排查失败测试原因' : '排查失败的测试'))
     } else if (errClass === 'lint') {
       rawProposals.push(lang === 'en' ? (codeRestricted ? 'Analyze the lint errors' : 'Fix the lint errors') : (codeRestricted ? '排查 lint 报错原因' : '修复 lint 报错'))
     } else if (errClass === 'build') {
@@ -140,7 +142,7 @@ export function buildInstantCandidates(input) {
   }
 
   // 2) Files edited without verification test run (docs-only edits, including multiple .md files, use doc-check suggestion).
-  const hasNonDocCodeMention = /(?:^|[\s`"'(])(?:src|lib|app|packages|cmd|internal|pkg)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|vue|svelte|c|cpp|h|rb|php|swift|kt)\b/iu.test(assistantTextEarly)
+  const hasNonDocCodeMention = /(?:^|[\s`"'(])(?:src|lib|app|packages|cmd|internal|pkg|test|tests|e2e|scripts|tools)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|vue|svelte|c|cpp|h|rb|php|swift|kt)\b/iu.test(assistantTextEarly)
   const isDocsOnlyEdit = needsTest && entities.file !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(entities.file) && !hasNonDocCodeMention && (assistantTextEarly.trim() === '' || /(?:更新|修改|编辑|整理|写入|补全|updated|edited|modified|wrote|revised)/iu.test(assistantTextEarly))
   if (isDocsOnlyEdit) {
     rawProposals.push(lang === 'en' ? 'Check doc links and examples' : '检查一下文档链接和示例是否一致')
@@ -154,8 +156,10 @@ export function buildInstantCandidates(input) {
 
   // 2b) Green tests / verified pass -> read-only git diff review + optional edge-case tests.
   if (turnStats && turnStats.testRuns > 0 && !needsTest && !hasError) {
-    const hasPassCue = (turnStats?.structured?.exitZero ?? 0) > 0 && !/(?:fail(?:ed|ing)?|error|失败|报错)/iu.test(assistantTextEarly)
-      || /\b(?:all\s+tests?\s+pass(?:ed)?|(\d+)\/\1\s+pass(?:ed)?)\b|全部通过|测试(?:已|全部)?通过/iu.test(assistantTextEarly)
+    const hasPassCue = (
+      ((turnStats?.structured?.exitZero ?? 0) > 0 && !/(?:fail(?:ed|ing)?|error|失败|报错)/iu.test(assistantTextEarly)) ||
+      /\b(?:all\s+tests?\s+pass(?:ed)?|(\d+)\/\1\s+pass(?:ed)?)\b|全部通过|测试(?:已|全部)?通过/iu.test(assistantTextEarly)
+    ) && !/(?:\bnot\s+all\s+tests?\s+pass\b|\bnow\s+\d+\s+fail|仍.{0,4}失败|未全部通过)/iu.test(assistantTextEarly)
     if (hasPassCue) {
       rawProposals.push(lang === 'en' ? 'Review the git diff' : '先看一下 git diff')
       if (!codeRestricted && !restrictions.has('test')) {
@@ -213,24 +217,25 @@ export function buildInstantCandidates(input) {
     }
   }
 
-  // 6) Clean file target edge-case follow-up.
-  if (entities.file !== '' && rawProposals.length < maxCount) {
+  // 6) Clean file target edge-case follow-up (skip for docs-only edits).
+  if (entities.file !== '' && !isDocsOnlyEdit && rawProposals.length < maxCount) {
     rawProposals.push(lang === 'en' ? `Check edge cases in \`${entities.file}\`` : `检查一下 \`${entities.file}\` 的边界条件`)
   }
 
   // 7) Multi-step plan progression (numbered step finished or checklist/plan list).
   const assistantText = typeof finalAssistantText === 'string' ? finalAssistantText : ''
-  const hasStepDone = /(?:第\s*[1-9]\d?\s*[步项阶段]\s*(?:已完成|完成|搞定)|步骤\s*[1-9]\d?\s*(?:已完成|完成)|\b(?:step|phase)\s+[1-9]\d?\s+(?:done|complete|completed|finished)\b)/iu.test(assistantText)
-  const hasPlanList = /(?:下一步|计划|待办|plan|next\s+step|todo|-\s*\[\s*\])/iu.test(assistantText) &&
-    /(?:^|\n)\s*1[.、)]\s+\S[\s\S]{0,240}\n\s*2[.、)]\s+\S/iu.test(assistantText)
   if (
     rawProposals.length < maxCount &&
     ctx.assistantAskingHighImpact !== true &&
     !(ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true) &&
-    !codeRestricted &&
-    (hasStepDone || hasPlanList)
+    !codeRestricted
   ) {
-    rawProposals.push(lang === 'en' ? 'Continue to the next step' : '继续下一步')
+    const hasStepDone = /(?:第\s*[1-9]\d?\s*[步项阶段]\s*(?:已完成|完成|搞定)|步骤\s*[1-9]\d?\s*(?:已完成|完成)|\b(?:step|phase)\s+[1-9]\d?\s+(?:done|complete|completed|finished)\b)/iu.test(assistantText)
+    const hasPlanList = /(?:下一步|计划|待办|plan|next\s+step|todo|-\s*\[\s*\])/iu.test(assistantText) &&
+      /(?:^|\n)\s*1[.、)]\s+\S[\s\S]{0,240}\n\s*2[.、)]\s+\S/iu.test(assistantText)
+    if (hasStepDone || hasPlanList) {
+      rawProposals.push(lang === 'en' ? 'Continue to the next step' : '继续下一步')
+    }
   }
 
   // 8) Multi-file edit review summary (zero-risk read-only recap).
@@ -239,13 +244,9 @@ export function buildInstantCandidates(input) {
   }
 
   // 9) Code/diff block ending (read-only explanation prompt when no files written this turn; excludes plain text/log/output fences).
-  const hasCodeFence = /```(?!txt\b|text\b|log\b|output\b)[A-Za-z0-9_+-]*\r?\n[\s\S]+?```/iu.test(assistantText)
-  if (
-    rawProposals.length < maxCount &&
-    hasCodeFence &&
-    (!turnStats || turnStats.fileWrites === 0)
-  ) {
-    rawProposals.push(lang === 'en' ? 'Explain the key logic here' : '解释一下这段代码逻辑')
+  if (rawProposals.length < maxCount && (!turnStats || turnStats.fileWrites === 0)) {
+    const hasCodeFence = /```(?!txt\b|text\b|log\b|output\b)[A-Za-z0-9_+-]*\r?\n[\s\S]+?```/iu.test(assistantText)
+    if (hasCodeFence) rawProposals.push(lang === 'en' ? 'Explain the key logic here' : '解释一下这段代码逻辑')
   }
 
   // 10) Ordinary non-high-impact follow-up question (NEVER emit bare approval while any user restriction is active!).

@@ -28,7 +28,7 @@ test('Wave 21B: LZ77 V4 + safe micro-helpers + NMP_MONO push lib/client.js stric
 
 test('Wave 21A: controller cross-tab sync fixes FNV-1a hash ordering, storageArea, future clamp & local-demote', () => {
   const src = readText('src/client/controller.js')
-  assert.match(src, /incomingRev >= 0 && incomingRev <= 0xFFFFFFFF && incomingRev !== curRev/u)
+  assert.match(src, /incomingRev < 0 \|\| incomingRev > 0xFFFFFFFF \|\| incomingRev === curRev/u)
   assert.match(src, /event\.storageArea && globalThis\.localStorage && event\.storageArea !== globalThis\.localStorage/u)
   assert.match(src, /const LOCAL_DEMOTE_STORAGE_KEY = 'nmp\.local-demote\.v1'/u)
   assert.match(src, /if \(event\.newValue === null\) localPhraseRecency\.clear\(\)/u)
