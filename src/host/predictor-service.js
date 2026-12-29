@@ -8,6 +8,7 @@
 //
 // 硬规则：本模块不调用任何会话提交/发送 API；不向会话 append；不传 sessionId 给模型。
 
+import { createHash } from 'node:crypto'
 import {
   LOCAL_PHRASES_MAX,
   OFFER_TTL_MS,
@@ -264,6 +265,16 @@ export function createPredictorService(options) {
   /** RAM-only per-session soft dismissal memory ({ key, at }, 15 min TTL, max 5 per session, cleared on dispose). */
   const DISMISS_MEMORY_TTL_MS = 15 * 60 * 1000
   const recentDismissedKeysBySession = boundedMap(64)
+  /** Privacy-preserving RAM-only accepted phrase affinity (SHA-256 16-hex -> { count, at }, zero plaintext). */
+  const recentAcceptedByHash = boundedMap(64)
+  const affinityKey = (normKey) => createHash('sha256').update(normKey, 'utf8').digest('hex').slice(0, 16)
+  const affinityBoost = (text) => {
+    const key = normalizePhraseKey(text)
+    if (key === '') return 0
+    const entry = recentAcceptedByHash.get(affinityKey(key))
+    if (!entry || !Number.isFinite(entry.count) || entry.count <= 0) return 0
+    return Math.min(4, entry.count * 2)
+  }
   /** suggestionId -> { sessionId, texts } lightweight RAM map for recording/clearing dismissed phrase keys (cleared on dispose). */
   const offerTextById = boundedMap(200)
   let configWriteQueue = Promise.resolve()
@@ -768,6 +779,7 @@ export function createPredictorService(options) {
               if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
               if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
               if (localDismissedKeys.size > 0 && localDismissedKeys.has(normalizePhraseKey(text))) score -= 4
+              score += affinityBoost(text)
               return { text, idx, score }
             })
             .sort((a, b) => b.score - a.score || a.idx - b.idx)
@@ -783,9 +795,9 @@ export function createPredictorService(options) {
       const expanded = expandPinnedMacro(rawPhrase, ctx.contextEntities)
       if (expanded !== '') expandedPinned.push(expanded)
     }
-    // Language-, workflow-, and dismissal-aware pinned phrase reranking (preserves user order in Chinese chats so English CLI pins like `npm run check` stay in place).
+    // Language-, workflow-, affinity-, and dismissal-aware pinned phrase reranking (preserves user order in Chinese chats so English CLI pins like `npm run check` stay in place).
     const lang = ctx.conversationLanguage === 'en' ? 'en' : ctx.conversationLanguage === 'zh' ? 'zh' : ''
-    const rankedPinned = expandedPinned.length > 1 && (lang === 'en' || needsTest || hasError || localDismissedKeys.size > 0)
+    const rankedPinned = expandedPinned.length > 1 && (lang === 'en' || needsTest || hasError || localDismissedKeys.size > 0 || recentAcceptedByHash.size > 0)
       ? expandedPinned
           .map((text, idx) => {
             if (typeof text !== 'string') return { text, idx, score: -100 }
@@ -795,6 +807,7 @@ export function createPredictorService(options) {
             if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
             if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
             if (localDismissedKeys.size > 0 && localDismissedKeys.has(normalizePhraseKey(text))) score -= 4
+            score += affinityBoost(text)
             return { text, idx, score }
           })
           .sort((a, b) => b.score - a.score || a.idx - b.idx)
@@ -2386,6 +2399,11 @@ export function createPredictorService(options) {
       const resolvedIdx = rawIdx === undefined ? 0 : (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < allTexts.length ? rawIdx : -1)
       const acceptedText = resolvedIdx >= 0 ? (allTexts[resolvedIdx] ?? '') : ''
       const normKey = normalizePhraseKey(acceptedText)
+      if (normKey !== '') {
+        const ak = affinityKey(normKey)
+        const prevAff = recentAcceptedByHash.get(ak)
+        recentAcceptedByHash.set(ak, { count: Math.min(99, (prevAff?.count ?? 0) + 1), at: now() })
+      }
       if (normKey !== '' && acceptedMeta.sessionId) {
         const prev = recentDismissedKeysBySession.get(acceptedMeta.sessionId)
         if (Array.isArray(prev) && prev.length > 0) {
@@ -2863,6 +2881,7 @@ export function createPredictorService(options) {
     offerMetaById.clear()
     offerTextById.clear()
     recentDismissedKeysBySession.clear()
+    recentAcceptedByHash.clear()
     suggestionDispatches.clear()
     clearContextCaches()
     diagnostics.record('service-dispose')

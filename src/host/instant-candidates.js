@@ -163,6 +163,42 @@ export function buildInstantCandidates(input) {
     rawProposals.push(lang === 'en' ? `Check edge cases in \`${entities.file}\`` : `检查一下 \`${entities.file}\` 的边界条件`)
   }
 
+  // 7) Multi-step plan progression (numbered step finished or checklist/plan list).
+  const assistantText = typeof finalAssistantText === 'string' ? finalAssistantText : ''
+  if (
+    rawProposals.length < maxCount &&
+    ctx.assistantAskingHighImpact !== true &&
+    !(ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true) &&
+    !codeRestricted &&
+    /(?:第\s*[1-9]\s*[步项阶段]\s*(?:已完成|完成|搞定)|步骤\s*[1-9]\s*(?:已完成|完成)|\b(?:step|phase)\s+[1-9]\s+(?:done|complete|completed|finished)\b|(?:^|\n)\s*1[.、)]\s+\S[\s\S]{0,240}\n\s*2[.、)]\s+\S)/iu.test(assistantText)
+  ) {
+    rawProposals.push(lang === 'en' ? 'Continue to the next step' : '继续下一步')
+  }
+
+  // 8) Multi-file edit review summary (zero-risk read-only recap).
+  if (rawProposals.length < maxCount && turnStats && turnStats.fileWrites >= 2 && !hasError) {
+    rawProposals.push(lang === 'en' ? 'Summarize the changes made' : '总结一下本次改动')
+  }
+
+  // 9) Code/diff block ending (read-only explanation prompt when no files written this turn).
+  if (
+    rawProposals.length < maxCount &&
+    assistantText.includes('```') &&
+    (!turnStats || turnStats.fileWrites === 0)
+  ) {
+    rawProposals.push(lang === 'en' ? 'Explain the key logic here' : '解释一下关键改动逻辑')
+  }
+
+  // 10) Ordinary non-high-impact follow-up question.
+  if (
+    rawProposals.length < maxCount &&
+    ctx.assistantAskingOrdinaryContinue === true &&
+    ctx.assistantAskingHighImpact !== true &&
+    !(ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true)
+  ) {
+    rawProposals.push(lang === 'en' ? 'Yes, go ahead' : '好的，继续')
+  }
+
   const out = []
   const seen = new Set()
   const filterCtx = {

@@ -191,10 +191,10 @@ test('Wave 17B: session.state includeCachedOffer piggybacks cached offer in 1 RT
   svc.dispose()
 })
 
-test('Wave 17B: lib/client.js strips @nmp-host-only blocks and stays compact (< 495 KB)', () => {
+test('Wave 17B: lib/client.js strips @nmp-host-only blocks and stays compact (< 512 KB)', () => {
   const bundle = readFileSync(join(process.cwd(), 'lib/client.js'), 'utf8')
   const bytes = Buffer.byteLength(bundle, 'utf8')
-  assert.ok(bytes < 495_000, `expected lib/client.js < 495000 bytes, got ${bytes}`)
+  assert.ok(bytes < 512_000, `expected lib/client.js < 512000 bytes, got ${bytes}`)
   assert.equal(bundle.includes('@nmp-host-only'), false)
   assert.equal(bundle.includes('function parsePredictionJson'), false)
   assert.equal(bundle.includes('function validatePredictRequest'), false)

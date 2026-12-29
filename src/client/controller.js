@@ -12,11 +12,13 @@
 import {
   DEFAULT_CONFIG,
   OFFER_TTL_MS,
+  PINNED_PHRASES_MAX,
   ROUTE,
   SCHEMA_VERSION,
   checkConfigField,
   isPlainObject,
   nmpPrefixMatches,
+  pinnedPhraseProblem,
 } from '../shared/config.js'
 import { normalizePhraseKey } from '../shared/output-validation.js'
 import {
@@ -220,11 +222,29 @@ export function createClientRuntime(options) {
   const assistStore = createStore(INITIAL_ASSIST)
   const signalsStore = createStore({ composing: false, menuTick: 0 })
   const noticeStore = createStore(INITIAL_NOTICE)
+  const PIN_TOAST_STORAGE_KEY = 'nmp.pin-toast.v1'
   let noticeSeq = 0
   const setNotice = (patch) => {
     noticeSeq += 1
     noticeStore.set({ ...patch, seq: noticeSeq })
   }
+  try {
+    const rawPinToast = typeof globalThis.sessionStorage?.getItem === 'function'
+      ? globalThis.sessionStorage.getItem(PIN_TOAST_STORAGE_KEY)
+      : null
+    if (typeof rawPinToast === 'string' && rawPinToast.length > 0 && rawPinToast.length <= 256) {
+      globalThis.sessionStorage?.removeItem?.(PIN_TOAST_STORAGE_KEY)
+      const parsed = JSON.parse(rawPinToast)
+      if (
+        parsed !== null && typeof parsed === 'object' &&
+        Number.isInteger(parsed.count) && parsed.count >= 0 &&
+        Number.isInteger(parsed.max) && parsed.max > 0 &&
+        typeof parsed.expiresAt === 'number' && parsed.expiresAt > now()
+      ) {
+        setNotice({ kind: 'pin-feedback', reason: 'pinned-ok', count: parsed.count, max: parsed.max, sessionId: '', at: now() })
+      }
+    }
+  } catch { /* storage unavailable */ }
   const displayStore = createStore({ reason: '', shown: false, detached: false })
   const sessionStore = createStore(INITIAL_SESSION_STATE)
   const sessionControlStore = createStore(INITIAL_SESSION_CONTROL)
@@ -318,9 +338,10 @@ export function createClientRuntime(options) {
   let dismissedLocalPinTurn = ''
   /** Verified Host session habit phrases cached in RAM per sessionId for 0ms local type-ahead (cleared on dispose). */
   const sessionHabitsBySession = new Map()
-  /** Privacy-preserving FNV-1a hashed MRU timestamps for accepted local phrases (zero plaintext persisted). */
+  /** Privacy-preserving FNV-1a hashed frecency ({ c: count, t: timestamp }) for accepted local phrases (zero plaintext persisted). */
   const LOCAL_RECENCY_STORAGE_KEY = 'nmp.local-recency.v1'
   const LOCAL_RECENCY_LIMIT = 50
+  const FRECENCY_HALF_LIFE_MS = 7 * 24 * 60 * 60 * 1000
   const hashRecencyKey = (key) => {
     let h = 0x811c9dc5
     for (let i = 0; i < key.length; i += 1) {
@@ -329,32 +350,44 @@ export function createClientRuntime(options) {
     }
     return (h >>> 0).toString(36)
   }
+  const parseRecencyEntry = (v) => {
+    if (Number.isFinite(v) && v > 0) return { c: 1, t: v }
+    if (v !== null && typeof v === 'object' && !Array.isArray(v) && Number.isFinite(v.c) && v.c > 0 && Number.isFinite(v.t) && v.t > 0) {
+      return { c: Math.min(999, Math.floor(v.c)), t: v.t }
+    }
+    return null
+  }
+  const frecencyScore = (entry) => (entry ? Math.log2(entry.c + 1) * FRECENCY_HALF_LIFE_MS + entry.t : 0)
   const localPhraseRecency = new Map()
   try {
     const rawRecency = typeof globalThis.localStorage?.getItem === 'function'
       ? globalThis.localStorage.getItem(LOCAL_RECENCY_STORAGE_KEY)
       : null
-    if (typeof rawRecency === 'string' && rawRecency.length > 0 && rawRecency.length <= 4096) {
+    if (typeof rawRecency === 'string' && rawRecency.length > 0 && rawRecency.length <= 8192) {
       const parsed = JSON.parse(rawRecency)
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const entries = Object.entries(parsed)
-          .filter(([k, v]) => typeof k === 'string' && k.length > 0 && k.length <= 16 && Number.isFinite(v) && v > 0)
-          .sort((a, b) => a[1] - b[1])
+          .map(([k, v]) => [k, parseRecencyEntry(v)])
+          .filter(([k, e]) => typeof k === 'string' && k.length > 0 && k.length <= 16 && e !== null)
+          .sort((a, b) => frecencyScore(a[1]) - frecencyScore(b[1]))
           .slice(-LOCAL_RECENCY_LIMIT)
-        for (const [k, v] of entries) localPhraseRecency.set(k, v)
+        for (const [k, e] of entries) localPhraseRecency.set(k, e)
       }
     }
   } catch { /* storage unavailable */ }
   const readLocalRecency = (phrase) => {
     const norm = normalizePhraseKey(phrase)
-    return norm === '' ? 0 : (localPhraseRecency.get(hashRecencyKey(norm)) ?? 0)
+    if (norm === '') return 0
+    return frecencyScore(localPhraseRecency.get(hashRecencyKey(norm)))
   }
   const noteLocalRecency = (phrase) => {
     const norm = normalizePhraseKey(phrase)
     if (norm === '') return
     const hk = hashRecencyKey(norm)
+    const prev = localPhraseRecency.get(hk)
+    const nextEntry = { c: Math.min(999, (prev?.c ?? 0) + 1), t: now() }
     localPhraseRecency.delete(hk)
-    localPhraseRecency.set(hk, now())
+    localPhraseRecency.set(hk, nextEntry)
     while (localPhraseRecency.size > LOCAL_RECENCY_LIMIT) localPhraseRecency.delete(localPhraseRecency.keys().next().value)
     try {
       if (typeof globalThis.localStorage?.setItem === 'function') {
@@ -2882,6 +2915,39 @@ export function createClientRuntime(options) {
     })
   }
 
+  /** Pin one candidate directly from the Deck popover with zero-text cross-reload toast. */
+  async function pinSuggestion(rawText) {
+    const sessionId = latestEnv?.sessionId ?? ''
+    const text = typeof rawText === 'string' ? rawText.trim() : ''
+    const current = Array.isArray(configStore.getSnapshot().config.pinnedPhrases)
+      ? [...configStore.getSnapshot().config.pinnedPhrases]
+      : []
+    if (current.length >= PINNED_PHRASES_MAX) {
+      setNotice({ kind: 'pin-feedback', reason: 'pinned-full', max: PINNED_PHRASES_MAX, sessionId, at: now() })
+      return { ok: false, reason: 'pinned-full' }
+    }
+    const problem = pinnedPhraseProblem(text, current)
+    if (problem !== '') {
+      const reason = problem === 'duplicate' ? 'already-pinned' : 'invalid'
+      setNotice({ kind: 'pin-feedback', reason, sessionId, at: now() })
+      return { ok: false, reason }
+    }
+    const nextPinned = [...current, text]
+    const res = await saveConfig({ pinnedPhrases: nextPinned })
+    if (!res?.ok) {
+      setNotice({ kind: 'pin-feedback', reason: 'invalid', sessionId, at: now() })
+      return { ok: false, reason: 'save-failed' }
+    }
+    try {
+      globalThis.sessionStorage?.setItem?.(
+        PIN_TOAST_STORAGE_KEY,
+        JSON.stringify({ count: nextPinned.length, max: PINNED_PHRASES_MAX, expiresAt: now() + 4000 }),
+      )
+    } catch { /* ignore storage errors */ }
+    setNotice({ kind: 'pin-feedback', reason: 'pinned-ok', count: nextPinned.length, max: PINNED_PHRASES_MAX, sessionId, at: now() })
+    return { ok: true, count: nextPinned.length, max: PINNED_PHRASES_MAX }
+  }
+
   /** Remove one candidate from the active ring without killing the whole turn's offer (Deck 2.0), preserving original Host indices & continuation matches. */
   function dismissCandidate(index) {
     const state = assistStore.getSnapshot()
@@ -3143,6 +3209,7 @@ export function createClientRuntime(options) {
     markInsertRejected,
     dismissCurrent,
     dismissCandidate,
+    pinSuggestion,
     takeAnnouncement,
     noteShown,
     loadResults,

@@ -813,17 +813,18 @@ export function createOverlayComponent(react, runtime, t) {
       }
     }, [deckOpen])
     useEffect(() => {
-      if (notice.kind !== 'none' && notice.kind !== 'send-feedback') return undefined
+      if (notice.kind !== 'none' && notice.kind !== 'send-feedback' && notice.kind !== 'pin-feedback') return undefined
       const delayMs = isRetryableNoticeReason ? 6000 : 3500
       const timer = setTimeout(() => runtime.clearNotice(), delayMs)
       return () => clearTimeout(timer)
     }, [notice.kind, notice.at, notice.seq, isRetryableNoticeReason])
     useEffect(() => {
-      // A send note stays readable after its own draft fill (typing would otherwise
-      // clear it the moment it appears); it still clears on a session switch or
-      // after the 3.5 s timer above.
+      // A send/pin note stays readable after its own draft fill or reload toast;
+      // it still clears on a session switch or after the 3.5 s timer above.
       if (notice.kind === 'send-feedback') {
         if (notice.sessionId !== sessionId) runtime.clearNotice()
+      } else if (notice.kind === 'pin-feedback') {
+        if (notice.sessionId !== '' && notice.sessionId !== sessionId) runtime.clearNotice()
       } else if (notice.kind !== '' && (draft !== '' || notice.sessionId !== sessionId)) runtime.clearNotice()
     }, [notice.kind, notice.sessionId, draft, sessionId])
 
@@ -853,7 +854,9 @@ export function createOverlayComponent(react, runtime, t) {
 
     // Consolidate geometry need so state transitions (wantButton -> predicting -> offered -> send-feedback)
     // do not tear down ResizeObserver or flash geometry to null.
-    const needGeometry = visible || noticeText !== '' || wantButton || (notice.kind === 'send-feedback' && notice.sessionId === sessionId)
+    const needGeometry = visible || noticeText !== '' || wantButton ||
+      (notice.kind === 'send-feedback' && notice.sessionId === sessionId) ||
+      (notice.kind === 'pin-feedback' && (notice.sessionId === '' || notice.sessionId === sessionId))
     useLayoutEffect(() => {
       if (!needGeometry) {
         setGeometry(null)
@@ -1371,7 +1374,7 @@ export function createOverlayComponent(react, runtime, t) {
             : 0
           const canOpenDeckNow = inContinuation
             ? (!isMacPlatform && continuationMatches > 1)
-            : (cur.candidates.length > 1 || !fullPreviewRef.current)
+            : true
           if (canOpenDeckNow && !readComposing(input) && !hasOpenMenuOrDialog(ownCard)) {
             event.preventDefault()
             event.stopPropagation()
@@ -1491,7 +1494,7 @@ export function createOverlayComponent(react, runtime, t) {
           return acc
         }, [])
       : []
-    const canOpenDeck = showGhost && (isContinuation ? continuationMatchList.length > 1 : (assist.candidates.length > 1 || !fullPreview))
+    const canOpenDeck = showGhost && (!isContinuation || continuationMatchList.length > 1)
 
     partialModHeldRef.current = partialModHeld
 
@@ -2544,6 +2547,28 @@ export function createOverlayComponent(react, runtime, t) {
                     : renderFilteredText(candText),
               ),
               src !== 'model' ? nmpSourceMark(h, src, srcHint) : null,
+              src !== 'pinned' && !isLocalPinOffer
+                ? h('span', {
+                    role: 'button',
+                    'data-nmp-deck-pin': String(idx),
+                    title: t('ghost.pinOne'),
+                    'aria-label': t('ghost.pinOne'),
+                    onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
+                    onClick: (event) => {
+                      event.stopPropagation()
+                      void runtime.pinSuggestion?.(candText)
+                    },
+                    style: {
+                      flex: 'none',
+                      padding: '0 2px',
+                      fontSize: '11px',
+                      lineHeight: '16px',
+                      borderRadius: '4px',
+                      opacity: active ? 0.85 : 0.45,
+                      cursor: 'pointer',
+                    },
+                  }, '📌')
+                : null,
               assist.candidates.length > 1
                 ? h('span', {
                     role: 'button',
@@ -2599,6 +2624,30 @@ export function createOverlayComponent(react, runtime, t) {
       candidateDeckPopover,
       ghost,
       noticeNode,
+      notice.kind === 'pin-feedback' && (notice.sessionId === '' || notice.sessionId === sessionId)
+        ? h('div', {
+          'data-nmp-pin-feedback': '',
+          role: 'status',
+          style: {
+            position: 'absolute',
+            top: geometry !== null ? `${geometry.top}px` : '4px',
+            right: '8px',
+            zIndex: 3,
+            padding: '2px 6px',
+            borderRadius: '4px',
+            background: 'var(--dsw-alias-bg-layer-1)',
+            border: '1px solid var(--dsw-alias-border-l2)',
+            color: 'var(--dsw-alias-label-secondary)',
+            fontSize: '11px',
+          },
+        }, notice.reason === 'pinned-ok'
+          ? t('ghost.pinSaved').split('{n}').join(String(notice.count ?? '')).split('{max}').join(String(notice.max ?? ''))
+          : notice.reason === 'pinned-full'
+            ? t('ghost.pinFull').split('{max}').join(String(notice.max ?? 10))
+            : notice.reason === 'already-pinned'
+              ? t('ghost.pinDuplicate')
+              : t('reason.invalid-config'))
+        : null,
       notice.kind === 'send-feedback' && notice.sessionId === sessionId
         ? h('div', {
           'data-nmp-send-feedback': '',

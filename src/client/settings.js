@@ -481,6 +481,8 @@ export function createSettingsComponent(react, runtime, t) {
     const [pinnedError, setPinnedError] = useState('')
     const [editingPinnedIdx, setEditingPinnedIdx] = useState(-1)
     const [editingPinnedText, setEditingPinnedText] = useState('')
+    const [pinnedCopied, setPinnedCopied] = useState(false)
+    const pinnedCopiedTimerRef = useRef(null)
     const [testingRoute, setTestingRoute] = useState(false)
     const [routeTestResult, setRouteTestResult] = useState(null)
     const mountedRef = useRef(true)
@@ -491,6 +493,7 @@ export function createSettingsComponent(react, runtime, t) {
       mountedRef.current = true
       return () => {
         mountedRef.current = false
+        clearTimeout(pinnedCopiedTimerRef.current)
         routeTestAbortRef.current?.abort()
         routeTestAbortRef.current = null
       }
@@ -1441,12 +1444,46 @@ export function createSettingsComponent(react, runtime, t) {
       setEditingPinnedText('')
       setPinnedError('')
     }
+    const applyStarterPack = (itemsKey) => {
+      if (busy) return
+      const items = t(itemsKey).split('|').map((l) => l.trim()).filter((l) => l !== '')
+      if (items.length === 0) return
+      const next = [...pinnedList]
+      let firstProblem = ''
+      for (const line of items) {
+        if (next.length >= PINNED_PHRASES_MAX) {
+          if (firstProblem === '') firstProblem = t('settings.pinnedErrorFull').split('{n}').join(String(PINNED_PHRASES_MAX))
+          break
+        }
+        const problem = pinnedPhraseProblem(line, next)
+        if (problem !== '') {
+          if (problem !== 'duplicate' && firstProblem === '') firstProblem = pinnedProblemText(problem)
+          continue
+        }
+        next.push(line)
+      }
+      if (next.length !== pinnedList.length) setPinnedIfChanged(next)
+      setPinnedError(firstProblem)
+    }
     const pastePinnedLines = (event) => {
       if (busy) return
       const raw = event?.clipboardData?.getData?.('text')
-      if (typeof raw !== 'string' || !/[\r\n]/u.test(raw)) return
+      if (typeof raw !== 'string') return
+      const trimmedRaw = raw.trim()
+      let lines = null
+      if (trimmedRaw.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmedRaw)
+          if (Array.isArray(parsed) && parsed.every((x) => typeof x === 'string')) {
+            lines = parsed.map((l) => l.trim()).filter((l) => l !== '')
+          }
+        } catch { /* fall back to newline check */ }
+      }
+      if (lines === null) {
+        if (!/[\r\n]/u.test(raw)) return
+        lines = raw.split(/\r?\n/u).map((l) => l.trim()).filter((l) => l !== '')
+      }
       event.preventDefault()
-      const lines = raw.split(/\r?\n/u).map((l) => l.trim()).filter((l) => l !== '')
       if (lines.length === 0) return
       const next = [...pinnedList]
       let firstProblem = ''
@@ -1573,6 +1610,43 @@ export function createSettingsComponent(react, runtime, t) {
             },
           }, `+ ${token}`),
         ),
+      ),
+      h(
+        'div',
+        { 'data-nmp-setting': 'pinnedPacks', style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+        h('span', { style: { ...NMP_HINT_STYLE, fontSize: '11px' } }, t('settings.pinnedPacksLabel')),
+        h('button', {
+          type: 'button',
+          'data-nmp-starter-pack': 'dev',
+          disabled: busy || pinnedList.length >= PINNED_PHRASES_MAX,
+          onClick: () => applyStarterPack('settings.pinnedPackDevItems'),
+          style: { ...buttonStyle(busy || pinnedList.length >= PINNED_PHRASES_MAX), height: '22px', padding: '0 8px', fontSize: '11px', borderRadius: '999px' },
+        }, t('settings.pinnedPackDev')),
+        h('button', {
+          type: 'button',
+          'data-nmp-starter-pack': 'review',
+          disabled: busy || pinnedList.length >= PINNED_PHRASES_MAX,
+          onClick: () => applyStarterPack('settings.pinnedPackReviewItems'),
+          style: { ...buttonStyle(busy || pinnedList.length >= PINNED_PHRASES_MAX), height: '22px', padding: '0 8px', fontSize: '11px', borderRadius: '999px' },
+        }, t('settings.pinnedPackReview')),
+        h('button', {
+          type: 'button',
+          'data-nmp-setting': 'pinnedExport',
+          disabled: busy || pinnedList.length === 0,
+          onClick: () => {
+            const text = JSON.stringify(pinnedList, null, 2)
+            const write = globalThis.navigator?.clipboard?.writeText
+            if (typeof write === 'function') {
+              void Promise.resolve(write.call(globalThis.navigator.clipboard, text)).then(() => {
+                if (!mountedRef.current) return
+                setPinnedCopied(true)
+                clearTimeout(pinnedCopiedTimerRef.current)
+                pinnedCopiedTimerRef.current = setTimeout(() => { if (mountedRef.current) setPinnedCopied(false) }, 2000)
+              }).catch(() => {})
+            }
+          },
+          style: { ...buttonStyle(busy || pinnedList.length === 0), height: '22px', padding: '0 8px', fontSize: '11px', borderRadius: '999px', marginLeft: 'auto' },
+        }, t(pinnedCopied ? 'settings.copied' : 'settings.pinnedExport')),
       ),
       pinnedError !== '' ? h('div', { 'data-nmp-setting': 'pinnedError', role: 'alert', style: { ...NMP_HINT_STYLE, color: NMP_DANGER } }, pinnedError) : null,
       pinnedList.length === 0
