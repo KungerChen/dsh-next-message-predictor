@@ -514,6 +514,22 @@ export function createOverlayComponent(react, runtime, t) {
     // Fail-closed until rendered layout actually measures textRef as unclipped (N20/R23/R46).
     const [fullPreview, setFullPreview] = useState(false)
     const [domEnv, setDomEnv] = useState(null)
+    const [partialModHeld, setPartialModHeld] = useState(false)
+    const [hoverChunkIdx, setHoverChunkIdx] = useState(-1)
+    const [deckOpen, setDeckOpen] = useState(false)
+    const [deckFilter, setDeckFilter] = useState('')
+    const [deckFilterFocused, setDeckFilterFocused] = useState(false)
+    const [deckRect, setDeckRect] = useState(null)
+    const deckOpenRef = useRef(false)
+    deckOpenRef.current = deckOpen
+    const fullPreviewRef = useRef(false)
+    fullPreviewRef.current = fullPreview
+    useEffect(() => {
+      if (!deckOpen) {
+        setDeckFilter('')
+        setDeckFilterFocused(false)
+      }
+    }, [deckOpen])
 
     if (typeof useChat !== 'function' || typeof useSession !== 'function' || typeof useInput !== 'function') {
       if (!warnedMissingProps) {
@@ -796,22 +812,6 @@ export function createOverlayComponent(react, runtime, t) {
     }
     // A "no suggestion" notice leaves by itself (longer on retryable errors so user can click Retry); typing or a new turn clears it sooner.
     const isRetryableNoticeReason = notice.kind === 'none' && ['timeout', 'transport', 'busy', 'stream-failed'].includes(notice.reason)
-    const [partialModHeld, setPartialModHeld] = useState(false)
-    const [hoverChunkIdx, setHoverChunkIdx] = useState(-1)
-    const [deckOpen, setDeckOpen] = useState(false)
-    const [deckFilter, setDeckFilter] = useState('')
-    const [deckFilterFocused, setDeckFilterFocused] = useState(false)
-    const [deckRect, setDeckRect] = useState(null)
-    const deckOpenRef = useRef(false)
-    deckOpenRef.current = deckOpen
-    const fullPreviewRef = useRef(false)
-    fullPreviewRef.current = fullPreview
-    useEffect(() => {
-      if (!deckOpen) {
-        setDeckFilter('')
-        setDeckFilterFocused(false)
-      }
-    }, [deckOpen])
     useEffect(() => {
       if (notice.kind !== 'none' && notice.kind !== 'send-feedback' && notice.kind !== 'pin-feedback') return undefined
       const delayMs = isRetryableNoticeReason ? 6000 : 3500

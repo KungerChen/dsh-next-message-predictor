@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 
 import { buildInstantCandidates } from '../src/host/instant-candidates.js'
 import { createClientRuntime } from '../src/client/controller.js'
+import { createOverlayComponent } from '../src/client/overlay.js'
 import { createPredictorService } from '../src/host/predictor-service.js'
 import { createSessionContextReader } from '../src/host/context-builder.js'
 import { DEFAULT_CONFIG, PINNED_PHRASES_MAX, pinnedPhraseProblem } from '../src/shared/config.js'
@@ -331,4 +332,29 @@ test('Wave 17C: all 9 locales starter macro packs pass pinnedPhraseProblem', () 
       }
     }
   }
+})
+
+test('Wave 17D: NextMessageGhostOverlay executes synchronously with zero TDZ / ReferenceError', () => {
+  const fakeReact = {
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useRef: (init) => ({ current: init }),
+    useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+    useMemo: (fn) => fn(),
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useSyncExternalStore: (_sub, getSnap) => getSnap(),
+  }
+  const rt = createClientRuntime({ rpc: async () => ({ ok: true, value: {} }), requireSessionState: false })
+  const t = (key) => NMP_LOCALE_ZH[key] ?? key
+  const Overlay = createOverlayComponent(fakeReact, rt, t)
+  const tree = Overlay({
+    sessionId: 'sess-smoke',
+    useInput: (sel) => sel({ draft: '', draftRev: 0, occurrences: [], attachmentIds: [], claim: undefined, phase: 'plain', queue: [] }),
+    inputActions: { captureInsertion: () => null, insertText: () => false },
+    useSession: (sel) => sel({ running: false, blank: false, removed: false, awaitingFirstTurn: false, subagent: null }),
+    useChat: (sel) => sel({ legacy: { nodes: [], turnEnds: new Map() } }),
+    useSessionStatus: () => undefined,
+  })
+  assert.ok(tree && tree.props && tree.props['data-nmp-anchor'] === '')
+  rt.dispose()
 })
