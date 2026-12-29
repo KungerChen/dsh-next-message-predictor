@@ -330,10 +330,126 @@ export function createSettingsComponent(react, runtime, t) {
   const { createElement: h, useState, useEffect, useRef } = react
   const NmpHelp = createHelpComponent(react)
 
-  return function NextMessagePredictorSettings() {
-    const configState = useStoreSettings(react, runtime.configStore)
+  function NmpLiveStateNote(props) {
+    const { enabled, autoPredict, tk } = props
+    const assist = useStoreSettings(react, runtime.assistStore)
+    const waitingStates = ['idle', 'closed']
+    const stateText = !enabled
+      ? t('state.disabled')
+      : !autoPredict && waitingStates.includes(assist.status)
+        ? tk('state.manualWaiting')
+        : assist.status === 'paused'
+          ? t('reason.session-paused')
+          : nmpCodeLabel(t, 'state', assist.status)
+    const stateReason = !enabled || !assist.reason
+      ? ''
+      : assist.status === 'conflict'
+        ? assist.reason.replace(/^conflict:/, '')
+        : nmpCodeLabel(t, 'reason', assist.reason)
+    const stateLine = `${t('settings.stateNow')}${stateText}${stateReason !== '' && stateReason !== stateText ? nmpBracket(t.language(), stateReason) : ''}`
+    const stateBad = enabled && (assist.status === 'conflict' || assist.status === 'failed')
+    return h('span', { 'data-nmp-setting': 'state', style: stateBad ? { color: NMP_DANGER } : undefined }, stateLine)
+  }
+
+  function NmpDiagnosticsSection(props) {
+    const { configState, counters, budget, busy, statusBusy, refreshStatusNow, buttonStyle, group } = props
     const assist = useStoreSettings(react, runtime.assistStore)
     const display = useStoreSettings(react, runtime.displayStore)
+    const [diagCopied, setDiagCopied] = useState(false)
+    const diagCopiedTimerRef = useRef(null)
+    const aliveRef = useRef(true)
+    useEffect(() => {
+      aliveRef.current = true
+      return () => {
+        aliveRef.current = false
+        clearTimeout(diagCopiedTimerRef.current)
+      }
+    }, [])
+    const diagLines = []
+    diagLines.push(`${t('settings.diagnosticState')}: ${assist.status}${assist.reason ? ` (${assist.reason})` : ''}`)
+    if (display?.shown || display?.reason) {
+      const state = display.shown ? t('settings.diagnosticShown') : nmpCodeLabel(t, 'reason', display.reason)
+      diagLines.push(`${t(display.detached ? 'settings.diagnosticLastDisplay' : 'settings.diagnosticDisplay')}: ${state}`)
+    }
+    if (assist.status === 'conflict') {
+      diagLines.push(`${t('settings.conflictHint')}: ${assist.reason}`)
+    }
+    diagLines.push(`${t('settings.diagnosticRevision')}: ${configState.revision}`)
+    diagLines.push(`${t('settings.diagnosticMode')}: ${configState.mode || 'n/a'} / ${configState.promptVersion || 'n/a'}`)
+    if (counters !== null) {
+      diagLines.push(
+        `${t('settings.diagnosticCounters')}: ${t('settings.countRequests')}=${counters.requestsReceived} ${t('settings.countOffers')}=${counters.offers} ${t('settings.countProviderCalls')}=${counters.providerCalls} ${t('settings.countSendClaims')}=${counters.sendClaims ?? 0}`,
+      )
+      diagLines.push(
+        `${t('settings.diagnosticTokens')}: in=${counters.inputTokens} out=${counters.outputTokens} reasoning=${counters.reasoningTokens} cacheR=${counters.cacheReadTokens} unknown=${counters.unknownUsage}`,
+      )
+      diagLines.push(
+        `${t('settings.diagnosticContext')}: built=${counters.contextBuilds} failed=${counters.contextFailures} outputRejects=${counters.outputRejects}${counters.mainPrefixHits || counters.mainPrefixFallbacks ? ` mainPrefix=${counters.mainPrefixHits ?? 0}/${(counters.mainPrefixHits ?? 0) + (counters.mainPrefixFallbacks ?? 0)}` : ''}`,
+      )
+    }
+    if (budget !== null && budget !== undefined) {
+      diagLines.push(
+        `${t('settings.diagnosticBudget')}: ${budget.day} requests=${budget.requests}/${budget.dailyRequestLimit} measured=${(Number(budget.inputTokens) || 0) + (Number(budget.outputTokens) || 0) + (Number(budget.reasoningTokens) || 0)} estimated=${Number(budget.estimatedTokens) || 0} reserved=${Number(budget.reservedTokens) || 0} limit=${budget.dailyTokenBudget} unknownCalls=${Number(budget.unknownUsage) || 0} orphaned=${Number(budget.orphanedCalls) || 0} ledger=${budget.ledgerState ?? 'ok'}${budget.persistPending === true ? ' persist=pending' : ''}`,
+      )
+    }
+    const capabilities = configState.capabilities ?? {}
+    diagLines.push(
+      `${t('settings.diagnosticCapabilities')}: route=${String(capabilities.connectionFetch)} session=${String(capabilities.sessionStore)} configEditor=${String(capabilities.configEditor)}`,
+    )
+    if (configState.provider !== '') diagLines.push(`${t('settings.diagnosticProvider')}: ${configState.provider}`)
+    const configErrors = Array.isArray(configState.configErrors) ? configState.configErrors : []
+    if (configErrors.length > 0) {
+      diagLines.push(`${t('settings.diagnosticConfigErrors')}: ${configErrors.join('; ')}`)
+    }
+    return h(
+      react.Fragment,
+      null,
+      group('diagnostics'),
+      h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' } },
+          h('div', { style: NMP_HINT_STYLE }, t('settings.diagnosticsHint')),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flex: 'none' } },
+            h('button', {
+              type: 'button',
+              'data-nmp-setting': 'copyDiagnostics',
+              disabled: busy,
+              onClick: () => {
+                const text = diagLines.join('\n')
+                const write = globalThis.navigator?.clipboard?.writeText
+                if (typeof write === 'function') {
+                  void Promise.resolve(write.call(globalThis.navigator.clipboard, text)).then(() => {
+                    if (!aliveRef.current) return
+                    setDiagCopied(true)
+                    clearTimeout(diagCopiedTimerRef.current)
+                    diagCopiedTimerRef.current = setTimeout(() => { if (aliveRef.current) setDiagCopied(false) }, 2000)
+                  }).catch(() => {})
+                }
+              },
+              style: buttonStyle(busy),
+            }, t(diagCopied ? 'settings.copied' : 'settings.copyDiagnostics')),
+            h('button', {
+              type: 'button',
+              disabled: busy || statusBusy,
+              onClick: () => {
+                refreshStatusNow()
+              },
+              style: buttonStyle(busy || statusBusy),
+            }, t('settings.refresh')),
+          ),
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)', fontFamily: 'var(--ds-font-family-code, monospace)', overflowWrap: 'anywhere' } },
+          diagLines.map((line, index) => h('div', { key: index }, line)),
+        ),
+      ),
+    )
+  }
+
+  return function NextMessagePredictorSettings() {
+    const configState = useStoreSettings(react, runtime.configStore)
     const update = useStoreSettings(react, runtime.updateStore)
     const [saveBusy, setBusy] = useState(false)
     const busy = saveBusy || update.phase === 'checking'
@@ -365,8 +481,6 @@ export function createSettingsComponent(react, runtime, t) {
     const [pinnedError, setPinnedError] = useState('')
     const [editingPinnedIdx, setEditingPinnedIdx] = useState(-1)
     const [editingPinnedText, setEditingPinnedText] = useState('')
-    const [diagCopied, setDiagCopied] = useState(false)
-    const diagCopiedTimerRef = useRef(null)
     const [testingRoute, setTestingRoute] = useState(false)
     const [routeTestResult, setRouteTestResult] = useState(null)
     const mountedRef = useRef(true)
@@ -377,7 +491,6 @@ export function createSettingsComponent(react, runtime, t) {
       mountedRef.current = true
       return () => {
         mountedRef.current = false
-        clearTimeout(diagCopiedTimerRef.current)
         routeTestAbortRef.current?.abort()
         routeTestAbortRef.current = null
       }
@@ -1021,22 +1134,6 @@ export function createSettingsComponent(react, runtime, t) {
     const showButton = config.showPredictButton !== false
     const requireInputFocus = config.requireInputFocus === true
     const sendOnTab = config.sendOnTab === true
-    const waitingStates = ['idle', 'closed']
-    const stateText = !enabled
-      ? t('state.disabled')
-      : !autoPredict && waitingStates.includes(assist.status)
-        ? tk('state.manualWaiting')
-        : assist.status === 'paused'
-          ? t('reason.session-paused')
-          : nmpCodeLabel(t, 'state', assist.status)
-    // A conflict already says what is wrong; the detail worth adding is who the other plugin is.
-    const stateReason = !enabled || !assist.reason
-      ? ''
-      : assist.status === 'conflict'
-        ? assist.reason.replace(/^conflict:/, '')
-        : nmpCodeLabel(t, 'reason', assist.reason)
-    const stateLine = `${t('settings.stateNow')}${stateText}${stateReason !== '' && stateReason !== stateText ? nmpBracket(t.language(), stateReason) : ''}`
-    const stateBad = enabled && (assist.status === 'conflict' || assist.status === 'failed')
     const isDefaultShortcut = (parseShortcut(config.predictShortcut) === null ? DEFAULT_PREDICT_SHORTCUT : config.predictShortcut) === DEFAULT_PREDICT_SHORTCUT
 
     rows.push(
@@ -1047,7 +1144,7 @@ export function createSettingsComponent(react, runtime, t) {
           'enabled',
           t('settings.enabled'),
           nmpSwitch(h, { name: 'enabled', checked: enabled, disabled: busy, label: t('settings.enabled'), onClick: () => toggle('enabled', !enabled, enabled ? 'settings.savedOff' : 'settings.savedOn') }),
-          { first: true, strong: true, note: h('span', { 'data-nmp-setting': 'state' }, stateLine), noteColor: stateBad ? NMP_DANGER : undefined },
+          { first: true, strong: true, note: h(NmpLiveStateNote, { enabled, autoPredict, tk }) },
         ),
         row(
           'autoPredict',
@@ -1962,43 +2059,6 @@ export function createSettingsComponent(react, runtime, t) {
     )
 
     // ── Folded: advanced options ────────────────────────────────────────────
-    const diagLines = []
-    diagLines.push(`${t('settings.diagnosticState')}: ${assist.status}${assist.reason ? ` (${assist.reason})` : ''}`)
-    if (display?.shown || display?.reason) {
-      const state = display.shown ? t('settings.diagnosticShown') : nmpCodeLabel(t, 'reason', display.reason)
-      diagLines.push(`${t(display.detached ? 'settings.diagnosticLastDisplay' : 'settings.diagnosticDisplay')}: ${state}`)
-    }
-    if (assist.status === 'conflict') {
-      diagLines.push(`${t('settings.conflictHint')}: ${assist.reason}`)
-    }
-    diagLines.push(`${t('settings.diagnosticRevision')}: ${configState.revision}`)
-    diagLines.push(`${t('settings.diagnosticMode')}: ${configState.mode || 'n/a'} / ${configState.promptVersion || 'n/a'}`)
-    if (counters !== null) {
-      diagLines.push(
-        `${t('settings.diagnosticCounters')}: ${t('settings.countRequests')}=${counters.requestsReceived} ${t('settings.countOffers')}=${counters.offers} ${t('settings.countProviderCalls')}=${counters.providerCalls} ${t('settings.countSendClaims')}=${counters.sendClaims ?? 0}`,
-      )
-      diagLines.push(
-        `${t('settings.diagnosticTokens')}: in=${counters.inputTokens} out=${counters.outputTokens} reasoning=${counters.reasoningTokens} cacheR=${counters.cacheReadTokens} unknown=${counters.unknownUsage}`,
-      )
-      diagLines.push(
-        `${t('settings.diagnosticContext')}: built=${counters.contextBuilds} failed=${counters.contextFailures} outputRejects=${counters.outputRejects}${counters.mainPrefixHits || counters.mainPrefixFallbacks ? ` mainPrefix=${counters.mainPrefixHits ?? 0}/${(counters.mainPrefixHits ?? 0) + (counters.mainPrefixFallbacks ?? 0)}` : ''}`,
-      )
-    }
-    if (budget !== null && budget !== undefined) {
-      diagLines.push(
-        `${t('settings.diagnosticBudget')}: ${budget.day} requests=${budget.requests}/${budget.dailyRequestLimit} measured=${(Number(budget.inputTokens) || 0) + (Number(budget.outputTokens) || 0) + (Number(budget.reasoningTokens) || 0)} estimated=${Number(budget.estimatedTokens) || 0} reserved=${Number(budget.reservedTokens) || 0} limit=${budget.dailyTokenBudget} unknownCalls=${Number(budget.unknownUsage) || 0} orphaned=${Number(budget.orphanedCalls) || 0} ledger=${budget.ledgerState ?? 'ok'}${budget.persistPending === true ? ' persist=pending' : ''}`,
-      )
-    }
-    const capabilities = configState.capabilities ?? {}
-    diagLines.push(
-      `${t('settings.diagnosticCapabilities')}: route=${String(capabilities.connectionFetch)} session=${String(capabilities.sessionStore)} configEditor=${String(capabilities.configEditor)}`,
-    )
-    if (configState.provider !== '') diagLines.push(`${t('settings.diagnosticProvider')}: ${configState.provider}`)
-    const configErrors = Array.isArray(configState.configErrors) ? configState.configErrors : []
-    if (configErrors.length > 0) {
-      diagLines.push(`${t('settings.diagnosticConfigErrors')}: ${configErrors.join('; ')}`)
-    }
-
     const redact = config.redactSecrets !== false
     const reuseMainPrefix = config.reuseMainPrefix === true
     const turnFacts = config.includeTurnFacts !== false
@@ -2260,47 +2320,7 @@ export function createSettingsComponent(react, runtime, t) {
             ),
           ),
 
-          group('diagnostics'),
-          h(
-            'div',
-            { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-            h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' } },
-              h('div', { style: NMP_HINT_STYLE }, t('settings.diagnosticsHint')),
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flex: 'none' } },
-                h('button', {
-                  type: 'button',
-                  'data-nmp-setting': 'copyDiagnostics',
-                  disabled: busy,
-                  onClick: () => {
-                    const text = diagLines.join('\n')
-                    const write = globalThis.navigator?.clipboard?.writeText
-                    if (typeof write === 'function') {
-                      void Promise.resolve(write.call(globalThis.navigator.clipboard, text)).then(() => {
-                        if (!mountedRef.current) return
-                        setDiagCopied(true)
-                        clearTimeout(diagCopiedTimerRef.current)
-                        diagCopiedTimerRef.current = setTimeout(() => { if (mountedRef.current) setDiagCopied(false) }, 2000)
-                      }).catch(() => {})
-                    }
-                  },
-                  style: buttonStyle(busy),
-                }, t(diagCopied ? 'settings.copied' : 'settings.copyDiagnostics')),
-                h('button', {
-                  type: 'button',
-                  disabled: busy || statusBusy,
-                  onClick: () => {
-                    refreshStatusNow()
-                  },
-                  style: buttonStyle(busy || statusBusy),
-                }, t('settings.refresh')),
-              ),
-            ),
-            h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)', fontFamily: 'var(--ds-font-family-code, monospace)', overflowWrap: 'anywhere' } },
-              diagLines.map((line, index) => h('div', { key: index }, line)),
-            ),
-          ),
+          h(NmpDiagnosticsSection, { configState, counters, budget, busy, statusBusy, refreshStatusNow, buttonStyle, group }),
         ),
       ),
     )

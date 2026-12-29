@@ -54,6 +54,7 @@ function hasLoneSurrogate(text) {
   return false
 }
 
+/* @nmp-host-only-start */
 /** Unwrap ONLY a clean full-response markdown JSON fence (and optional UTF-8 BOM). */
 function unwrapJsonEnvelope(raw) {
   const cleaned = raw.replace(/^\uFEFF/u, '').trim()
@@ -152,6 +153,7 @@ export function parseCandidatesJson(raw, options) {
   if (accepted.length === 0) return { ok: false, reason: firstReason || 'empty' }
   return { ok: true, suggestions: accepted }
 }
+/* @nmp-host-only-end */
 
 /**
  * Comparison key for the user's own phrases (session habit phrases and pinned

@@ -483,6 +483,7 @@ export function checkConfigField(key, value) {
   return { ok: false, error: `unknown config field "${key}"` }
 }
 
+/* @nmp-host-only-start */
 /**
  * Build the effective config from a raw loader-row value.
  *
@@ -551,3 +552,4 @@ export function configRevision(config) {
   }
   return hash >>> 0
 }
+/* @nmp-host-only-end */

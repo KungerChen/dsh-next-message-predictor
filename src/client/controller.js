@@ -264,6 +264,7 @@ export function createClientRuntime(options) {
   let sessionWrite = null
   let terminalWrite = null
   let lastSessionCheckAt = 0
+  let lastActivityAt = now()
   let knownSessionSnapshot = null
   /** Sessions observed in `running: true` before switching away (2 min TTL), so returning after completion auto-triggers. */
   const runningSessions = new Map()
@@ -1117,10 +1118,21 @@ export function createClientRuntime(options) {
       aa.branchEpoch === ba.branchEpoch
   }
 
+  function pollIntervalMs() {
+    if (!latestEnv?.windowVisible) return 10000
+    if (!latestEnv?.windowFocused) return 5000
+    if (latestEnv.running || !semanticEmpty(latestEnv)) return 4000
+    const status = assistStore.getSnapshot().status
+    if (status === 'offered' || status === 'waiting' || status === 'requesting' || completionArm !== null) return SESSION_POLL_MS
+    if (now() - lastActivityAt < 10000) return 1500
+    return 3000
+  }
+
   function sessionStateReason(env, opts) {
     if (!coordinating()) return ''
     const state = sessionStore.getSnapshot()
-    const staleThreshold = sessionRead !== null ? SESSION_FRESH_MS * 2 : SESSION_FRESH_MS
+    const baseFresh = Math.max(SESSION_FRESH_MS, pollIntervalMs() * 2 + SESSION_RPC_TIMEOUT_MS)
+    const staleThreshold = sessionRead !== null ? baseFresh * 2 : baseFresh
     if (state.sessionId !== env.sessionId || state.pending || !state.available ||
       !sameSessionQuery(sessionQuery, stateQueryFor(env)) || now() - lastSessionCheckAt > staleThreshold) {
       return state.reason || 'session-state-unavailable'
@@ -1167,7 +1179,7 @@ export function createClientRuntime(options) {
     sessionPollTimer = setTimeout(() => {
       sessionPollTimer = undefined
       void refreshSessionState()
-    }, latestEnv?.windowVisible ? SESSION_POLL_MS : SESSION_BACKGROUND_POLL_MS)
+    }, pollIntervalMs())
     sessionPollTimer?.unref?.()
   }
 
@@ -1204,7 +1216,9 @@ export function createClientRuntime(options) {
     const pauseChanged = known !== null && (!sameHost || value.pauseRevision !== known.value.pauseRevision)
     const terminalChanged = sameTurn && value.turnRevision !== known.value.turnRevision
     const next = { ...value, available: true, pauseAvailable: true, pending: false, reason: '' }
-    const wasStale = now() - lastSessionCheckAt > SESSION_FRESH_MS
+    const cachedOffer = next.cachedOffer
+    if (Object.prototype.hasOwnProperty.call(next, 'cachedOffer')) delete next.cachedOffer
+    const wasStale = now() - lastSessionCheckAt > Math.max(SESSION_FRESH_MS, pollIntervalMs() * 2 + SESSION_RPC_TIMEOUT_MS)
     knownSessionSnapshot = { query, value }
     lastSessionCheckAt = now()
     const sessionStateChanged = !previous.available || !previous.pauseAvailable || previous.pending || previous.reason ||
@@ -1224,6 +1238,39 @@ export function createClientRuntime(options) {
       if (pauseChanged || value.paused || !terminalChanged || active.status !== value.terminal || active.turnKey !== currentTurnKey) {
         invalidateSessionWork(query.sessionId, pauseChanged || value.paused, value)
         workInvalidated = true
+      }
+    }
+    // 1-RTT piggybacked cachedOffer hydration on session switch-back.
+    if (
+      !workInvalidated &&
+      !value.paused &&
+      value.terminal === '' &&
+      cachedOffer?.result?.kind === 'offer' &&
+      cachedOffer.configRevision === configStore.getSnapshot().revision &&
+      cachedOffer.result.expiresAt > now() &&
+      sameSessionVersion(cachedOffer.sessionVersion, next) &&
+      latestEnv !== null &&
+      query.anchor !== undefined &&
+      sameAnchor(latestEnv, query.anchor) &&
+      semanticEmpty(latestEnv)
+    ) {
+      const key = anchorIdentityKey(latestEnv)
+      const tkey = turnKeyOf(latestEnv)
+      const curAssist = assistStore.getSnapshot()
+      const recoverable = curAssist.status === 'idle' || curAssist.status === 'closed' ||
+        (curAssist.status === 'abstained' && (curAssist.reason === 'stale-view' || curAssist.reason === 'window-inactive' || curAssist.reason === 'menu-open'))
+      if (
+        recoverable &&
+        !suppressedTurns.has(tkey) && !dismissedTurns.has(tkey) && !acceptedTurns.has(tkey) &&
+        !invalidatedAnchors.has(key) &&
+        eligibility(latestEnv).ok
+      ) {
+        backgroundRequestedAnchors.delete(key)
+        cachePeekedAnchors.delete(key)
+        cachePeekedAnchors.set(key, { status: 'hit', at: now() })
+        while (cachePeekedAnchors.size > CLIENT_SET_LIMIT) cachePeekedAnchors.delete(cachePeekedAnchors.keys().next().value)
+        showOffer(latestEnv, { ...cachedOffer.result, sessionVersion: next })
+        return true
       }
     }
     if (latestEnv !== null && (sessionStateChanged || workInvalidated || wasStale || active.status === 'waiting' || completionArm !== null || pendingBySession.has(query.sessionId) || offersBySession.has(query.sessionId))) {
@@ -1251,9 +1298,22 @@ export function createClientRuntime(options) {
     cancelSessionRead()
     const abort = new AbortController()
     sessionRead = abort
+    const curAssist = assistStore.getSnapshot()
+    const cfgSnap = configStore.getSnapshot()
+    const recoverable = curAssist.status === 'idle' || curAssist.status === 'closed' ||
+      (curAssist.status === 'abstained' && (curAssist.reason === 'stale-view' || curAssist.reason === 'window-inactive' || curAssist.reason === 'menu-open'))
+    const payload = (
+      query.anchor !== undefined &&
+      cfgSnap.ready === true &&
+      cfgSnap.config.enabled === true &&
+      recoverable &&
+      !offersBySession.has(query.sessionId)
+    )
+      ? { ...query, includeCachedOffer: true, expectedConfigRevision: cfgSnap.revision }
+      : query
     let body
     try {
-      body = await rpc(OPERATION_SESSION_STATE, query, abort.signal, SESSION_RPC_TIMEOUT_MS)
+      body = await rpc(OPERATION_SESSION_STATE, payload, abort.signal, SESSION_RPC_TIMEOUT_MS)
     } catch {
       body = null
     }
@@ -1281,7 +1341,12 @@ export function createClientRuntime(options) {
       }
       sessionQuery = query
       void refreshSessionState()
-    } else if ((!previous?.windowVisible && env.windowVisible) || (!previous?.windowFocused && env.windowFocused)) {
+    } else if (
+      (!previous?.windowVisible && env.windowVisible) ||
+      (!previous?.windowFocused && env.windowFocused) ||
+      (previous?.running === true && !env.running) ||
+      (previous !== null && !semanticEmpty(previous) && semanticEmpty(env) && now() - lastSessionCheckAt > 1200)
+    ) {
       void refreshSessionState()
     }
   }
@@ -1717,6 +1782,15 @@ export function createClientRuntime(options) {
     if (disposed) return
     const previous = latestEnv
     latestEnv = env
+    if (
+      previous === null ||
+      previous.sessionId !== env.sessionId ||
+      previous.turnId !== env.turnId ||
+      previous.running !== env.running ||
+      previous.draft !== env.draft
+    ) {
+      lastActivityAt = now()
+    }
     if (env?.sessionId) lastSessionId = env.sessionId
     updateSessionControl(env)
     if (assistStore.getSnapshot().status === 'offered') {
@@ -2341,6 +2415,7 @@ export function createClientRuntime(options) {
    * A refusal goes to the notice store so the composer can say why.
    */
   function predictNow(opts) {
+    lastActivityAt = now()
     const env = latestEnv
     const sessionId = env !== null && env !== undefined && typeof env.sessionId === 'string' ? env.sessionId : ''
     const requestedIntent = opts && typeof opts.intent === 'string' && ['continue', 'verify', 'explain', 'shorter'].includes(opts.intent)
@@ -2720,6 +2795,7 @@ export function createClientRuntime(options) {
 
   /** Finalize a successful native insertion. */
   function markAccepted(offer) {
+    lastActivityAt = now()
     if ((offer?.source === SOURCE_PINNED || offer?.source === SOURCE_HABIT) && typeof offer?.text === 'string') {
       noteLocalRecency(offer.text)
     }
@@ -2849,6 +2925,7 @@ export function createClientRuntime(options) {
 
   /** Esc / explicit dismiss for the current turn. */
   function dismissCurrent(env) {
+    lastActivityAt = now()
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered' || !prepareAdoption(env)) return false
     if (state.suggestionId.startsWith('local-pin:')) {

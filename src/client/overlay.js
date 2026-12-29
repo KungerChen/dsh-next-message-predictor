@@ -35,6 +35,9 @@ import { SEND_CLAIM_TIMEOUT_MS } from '../shared/protocol.js'
 import { nmpPrepareComposerUndo } from './editor-history.js'
 
 const EMPTY_NODES = []
+const NMP_IS_MAC = typeof navigator === 'object' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
+const NMP_PARTIAL_SHORTCUT_LABEL = formatPartialShortcut()
+const NMP_DECK_SHORTCUT_LABEL = formatDeckShortcut()
 
 /**
  * N20 (R23 / R30 / R46): Verify from actual rendered layout whether the full suggestion
@@ -510,7 +513,7 @@ export function createOverlayComponent(react, runtime, t) {
     const [fit, setFit] = useState(null)
     // Fail-closed until rendered layout actually measures textRef as unclipped (N20/R23/R46).
     const [fullPreview, setFullPreview] = useState(false)
-    const [env, setEnv] = useState(null)
+    const [domEnv, setDomEnv] = useState(null)
 
     if (typeof useChat !== 'function' || typeof useSession !== 'function' || typeof useInput !== 'function') {
       if (!warnedMissingProps) {
@@ -550,7 +553,7 @@ export function createOverlayComponent(react, runtime, t) {
     // Subscribed for the interface language: render again when it changes.
     useStore(react, runtime.shellStore)
     // Strings name the predict shortcut as `{key}`; show whatever the user set.
-    const keyLabel = formatShortcut(configState.config.predictShortcut)
+    const keyLabel = useMemo(() => formatShortcut(configState.config.predictShortcut), [configState.config.predictShortcut])
     const tk = (key) => t(key).split('{key}').join(keyLabel)
 
     // Observe editor changes within the composer. Portal changes refresh the
@@ -683,8 +686,35 @@ export function createOverlayComponent(react, runtime, t) {
     useEffect(() => () => runtime.detachView(sessionId), [sessionId])
     useEffect(() => runtime.noteLegacy(chatParsed), [chatParsed])
 
+    const env = useMemo(() => (domEnv === null ? null : {
+      sessionId: typeof sessionId === 'string' ? sessionId : '',
+      turnId: candidate === null ? '' : `t${candidate.turn}a${candidate.assistantSeq}`,
+      completedEventSeq: candidate === null ? 0 : candidate.completedEventSeq,
+      branchEpoch: 'v1',
+      contextRevision: `${nodeCount}:${candidate === null ? 0 : candidate.assistantSeq}`,
+      running,
+      hasFinalText: candidate !== null,
+      sessionBlank,
+      sessionRemoved,
+      awaitingFirstTurn,
+      canManageSession: subagent === null && !sessionRemoved,
+      draft: typeof draft === 'string' ? draft : '',
+      draftRev: typeof draftRev === 'number' ? draftRev : 0,
+      occurrencesCount: Array.isArray(occurrences) ? occurrences.length : 0,
+      attachmentCount: Array.isArray(attachmentIds) ? attachmentIds.length : 0,
+      claimed: claim !== undefined && claim !== null,
+      phase: typeof phase === 'string' ? phase : 'plain',
+      queuedCount: Array.isArray(queue) ? queue.length : 0,
+      pendingInteraction: pendingInteraction !== undefined && pendingInteraction !== null,
+      ...domEnv,
+    }), [
+      sessionId, candidate, nodeCount, running, sessionBlank, sessionRemoved, awaitingFirstTurn, subagent,
+      draft, draftRev, occurrences, attachmentIds, claim, phase, queue, pendingInteraction, domEnv,
+    ])
+
     // Compute the current view snapshot from React-owned state plus DOM facts;
     // run in useLayoutEffect before browser paint so type-ahead / partial-adopt / backspace never flicker 1 frame.
+    // Split domEnv (7 DOM fields) from React-derived fields so typing never causes an extra synchronous setEnv render.
     useLayoutEffect(() => {
       const anchor = anchorRef.current
       const card = findCard(anchor)
@@ -694,6 +724,16 @@ export function createOverlayComponent(react, runtime, t) {
         removed: sessionRemoved,
         awaitingFirstTurn,
         subagent,
+      }
+      const nextDom = {
+        canEdit: readCanEdit(input, session),
+        composing: signals.composing === true || readComposing(input),
+        menuOpen:
+          (pendingInteraction !== undefined && pendingInteraction !== null) || hasOpenMenuOrDialog(card),
+        windowVisible: pageVisible(),
+        windowFocused: pageFocused(),
+        focused: editorHasFocus(input) || (deckOpenRef.current && (deckFilterFocused || deckRef.current?.contains?.(document.activeElement) === true)),
+        inputMissing: input === null,
       }
       const nextEnv = {
         sessionId: typeof sessionId === 'string' ? sessionId : '',
@@ -706,7 +746,6 @@ export function createOverlayComponent(react, runtime, t) {
         sessionBlank,
         sessionRemoved,
         awaitingFirstTurn,
-        canEdit: readCanEdit(input, session),
         canManageSession: subagent === null && !sessionRemoved,
         draft: typeof draft === 'string' ? draft : '',
         draftRev: typeof draftRev === 'number' ? draftRev : 0,
@@ -715,16 +754,10 @@ export function createOverlayComponent(react, runtime, t) {
         claimed: claim !== undefined && claim !== null,
         phase: typeof phase === 'string' ? phase : 'plain',
         queuedCount: Array.isArray(queue) ? queue.length : 0,
-        composing: signals.composing === true || readComposing(input),
         pendingInteraction: pendingInteraction !== undefined && pendingInteraction !== null,
-        menuOpen:
-          (pendingInteraction !== undefined && pendingInteraction !== null) || hasOpenMenuOrDialog(card),
-        windowVisible: pageVisible(),
-        windowFocused: pageFocused(),
-        focused: editorHasFocus(input) || (deckOpenRef.current && (deckFilterFocused || deckRef.current?.contains?.(document.activeElement) === true)),
-        inputMissing: input === null,
+        ...nextDom,
       }
-      setEnv((previous) => (sameEnv(previous, nextEnv) ? previous : nextEnv))
+      setDomEnv((previous) => (sameEnv(previous, nextDom) ? previous : nextDom))
       runtime.sync(nextEnv)
     }, [
       sessionId, candidate, nodeCount, running, sessionBlank, sessionRemoved, awaitingFirstTurn, subagent,
@@ -1600,7 +1633,7 @@ export function createOverlayComponent(react, runtime, t) {
         : currentSource === 'pinned'
           ? t('ghost.localPinned')
           : ''
-    const parsedShortcutObj = parseShortcut(configState.config.predictShortcut)
+    const parsedShortcutObj = useMemo(() => parseShortcut(configState.config.predictShortcut), [configState.config.predictShortcut])
     const canReverseShortcut = parsedShortcutObj !== null && parsedShortcutObj.shift !== true
     const anotherBase = !anotherAvailable
       ? t('ghost.anotherNone')
@@ -1620,9 +1653,11 @@ export function createOverlayComponent(react, runtime, t) {
     const continuationSuffix = isContinuation ? assist.text.slice(draft.length) : ''
     const continuationNextChunk = isContinuation && partialModHeld ? nmpNextPartialChunk(continuationSuffix) : ''
     const fullNextChunk = !isContinuation && partialModHeld && env?.focused ? nmpNextPartialChunk(assist.text) : ''
-    const activeHoverChunks = partialModHeld && env?.focused
-      ? nmpSplitPartialChunks(isContinuation ? continuationSuffix : assist.text, 12)
-      : null
+    const activeHoverChunks = useMemo(() => (
+      partialModHeld && env?.focused
+        ? nmpSplitPartialChunks(isContinuation ? continuationSuffix : assist.text, 12)
+        : null
+    ), [partialModHeld, env?.focused, isContinuation, continuationSuffix, assist.text])
     const renderInteractiveChunks = (chunks, fullText, onAfterAdopt) => {
       if (!Array.isArray(chunks) || chunks.length <= 1) {
         const single = isContinuation ? continuationNextChunk : fullNextChunk
@@ -1681,9 +1716,9 @@ export function createOverlayComponent(react, runtime, t) {
         }, chunk),
       )
     }
-    const partialShortcutLabel = formatPartialShortcut()
-    const deckShortcutLabel = formatDeckShortcut()
-    const isMacRender = typeof navigator === 'object' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
+    const partialShortcutLabel = NMP_PARTIAL_SHORTCUT_LABEL
+    const deckShortcutLabel = NMP_DECK_SHORTCUT_LABEL
+    const isMacRender = NMP_IS_MAC
     const continuationAvailWidth = caretPos !== null && geometry !== null ? Math.max(0, geometry.width - caretPos.indentPx) : 0
     const showSingleLineChips = continuationAvailWidth >= (continuationMatchList.length > 1 ? 136 : 96)
     const multiContChipsReserve = continuationMatchList.length > 1 ? 88 : 44

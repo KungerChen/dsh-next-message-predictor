@@ -110,6 +110,7 @@ export function validateTurnAnchor(anchor) {
   return ''
 }
 
+/* @nmp-host-only-start */
 /**
  * Validate a browser request envelope.
  * @returns {{ok: true, request: object} | {ok: false, error: string}}
@@ -179,6 +180,7 @@ export function makeOffer(text, suggestionId, expiresAt) {
 export function makeResult(kind, reason, extra) {
   return { kind, reason, ...(extra === undefined ? {} : extra) }
 }
+/* @nmp-host-only-end */
 
 /** Validate the response envelope before the browser is allowed to paint it. */
 export function validateResponseForClient(raw, expected) {
@@ -272,6 +274,7 @@ export function offerRing(result) {
   return ring
 }
 
+/* @nmp-host-only-start */
 /**
  * The optional part of an `accepted` report: which ring entry was taken.
  * Returns null when absent or malformed (an older page sends neither field).
@@ -290,4 +293,5 @@ export function acceptedChoice(body) {
 export function isTurnId(turnId) {
   return typeof turnId === 'string' && turnId.length > 0 && turnId.length <= MAX_ANCHOR_STRING && !/[\u0000-\u001f\u007f]/u.test(turnId)
 }
+/* @nmp-host-only-end */
 

@@ -1206,66 +1206,69 @@ function computeUserConstraintEffect(rawText) {
   return { reset, ops, chose, terseChose }
 }
 
+function applyConstraintMessage(state, msg) {
+  if (msg?.role === 'assistant' && typeof msg.text === 'string') {
+    const aHash = createHash('sha256').update(msg.text, 'utf16le').digest('hex')
+    let asksChoice = tcLruGet(CONSTRAINT_ASST_CACHE, aHash)
+    if (asksChoice === undefined) {
+      asksChoice = TC_CHOICE_PROMPT_RE.test(msg.text)
+      tcLruSet(CONSTRAINT_ASST_CACHE, aHash, asksChoice)
+    }
+    if (asksChoice) {
+      state.userAlreadyChose = false
+      state.lastAssistantAskedChoice = true
+    } else {
+      state.lastAssistantAskedChoice = false
+    }
+    return
+  }
+  if (msg?.role !== 'user' || typeof msg.text !== 'string') return
+  const uHash = createHash('sha256').update(msg.text, 'utf16le').digest('hex')
+  let effect = tcLruGet(CONSTRAINT_USER_CACHE, uHash)
+  if (effect === undefined) {
+    effect = computeUserConstraintEffect(msg.text)
+    tcLruSet(CONSTRAINT_USER_CACHE, uHash, effect)
+  }
+  if (effect.reset) {
+    state.restrictions.clear()
+    state.allowedScopes.clear()
+    state.userAlreadyChose = false
+    state.lastAssistantAskedChoice = false
+  }
+  for (let i = 0; i < effect.ops.length; i += 1) {
+    const op = effect.ops[i]
+    if (op[0] === 'r+') state.restrictions.add(op[1])
+    else if (op[0] === 'r-') state.restrictions.delete(op[1])
+    else if (op[0] === 'a+') state.allowedScopes.add(op[1])
+    else state.allowedScopes.delete(op[1])
+  }
+  if (effect.chose || (state.lastAssistantAskedChoice && effect.terseChose)) {
+    state.userAlreadyChose = true
+  }
+}
+
 /**
  * N09 / N02 / N12 / N19 共用的回合限制提取器（只信任真人消息，绝不把助手文字或引文当作用户授权）。
  * 支持跨轮延续、同轮补充、局部解禁（如“不准改代码”后改为“只改测试”）与换题重置。
  */
 export function extractTurnConstraints(messages, options = {}) {
-  const restrictions = new Set()
-  const allowedScopes = new Set()
-  let userAlreadyChose = false
-  const list = Array.isArray(messages) ? messages : []
-  let lastAssistantAskedChoice = false
-
-  for (const msg of list) {
-    if (msg?.role === 'assistant' && typeof msg.text === 'string') {
-      const aHash = createHash('sha256').update(msg.text, 'utf16le').digest('hex')
-      let asksChoice = tcLruGet(CONSTRAINT_ASST_CACHE, aHash)
-      if (asksChoice === undefined) {
-        asksChoice = TC_CHOICE_PROMPT_RE.test(msg.text)
-        tcLruSet(CONSTRAINT_ASST_CACHE, aHash, asksChoice)
-      }
-      if (asksChoice) {
-        userAlreadyChose = false
-        lastAssistantAskedChoice = true
-      } else {
-        lastAssistantAskedChoice = false
-      }
-      continue
-    }
-    if (msg?.role !== 'user' || typeof msg.text !== 'string') continue
-    const uHash = createHash('sha256').update(msg.text, 'utf16le').digest('hex')
-    let effect = tcLruGet(CONSTRAINT_USER_CACHE, uHash)
-    if (effect === undefined) {
-      effect = computeUserConstraintEffect(msg.text)
-      tcLruSet(CONSTRAINT_USER_CACHE, uHash, effect)
-    }
-    if (effect.reset) {
-      restrictions.clear()
-      allowedScopes.clear()
-      userAlreadyChose = false
-      lastAssistantAskedChoice = false
-    }
-    for (let i = 0; i < effect.ops.length; i += 1) {
-      const op = effect.ops[i]
-      if (op[0] === 'r+') restrictions.add(op[1])
-      else if (op[0] === 'r-') restrictions.delete(op[1])
-      else if (op[0] === 'a+') allowedScopes.add(op[1])
-      else allowedScopes.delete(op[1])
-    }
-    if (effect.chose || (lastAssistantAskedChoice && effect.terseChose)) {
-      userAlreadyChose = true
-    }
+  const state = {
+    restrictions: new Set(),
+    allowedScopes: new Set(),
+    userAlreadyChose: false,
+    lastAssistantAskedChoice: false,
   }
+  const list = Array.isArray(messages) ? messages : []
+  for (const msg of list) applyConstraintMessage(state, msg)
 
   const lastAssistant = list.findLast((m) => m?.role === 'assistant')?.text ?? ''
   const assistantAskingHighImpact = isAskingHighImpactApproval(lastAssistant)
   const assistantAskingChoice = TC_CHOICE_PROMPT_RE.test(lastAssistant)
   const assistantAskingOrdinaryContinue = !assistantAskingHighImpact && TC_ORDINARY_CONTINUE_RE.test(lastAssistant)
   return {
-    restrictions,
-    allowedScopes,
-    userAlreadyChose,
+    restrictions: state.restrictions,
+    allowedScopes: state.allowedScopes,
+    userAlreadyChose: state.userAlreadyChose,
     assistantAskingHighImpact,
     assistantAskingChoice,
     assistantAskingOrdinaryContinue,
@@ -1492,7 +1495,16 @@ export function trimMessages(messages, limits) {
   const finalHeadRatio = 0.3
   const list = Array.isArray(messages) ? messages : []
   const turns = splitTurns(list)
-  const clip = strategy === 'enhanced' ? smartTruncateText : truncateText
+  const clipRaw = strategy === 'enhanced' ? smartTruncateText : truncateText
+  const clipCache = new Map()
+  const clip = (text, maxGraphemes, headRatio) => {
+    const key = `${maxGraphemes}\u0000${headRatio}\u0000${text}`
+    let hit = clipCache.get(key)
+    if (hit !== undefined) return hit
+    hit = clipRaw(text, maxGraphemes, headRatio)
+    if (clipCache.size < 256) clipCache.set(key, hit)
+    return hit
+  }
   const prefixAnchorOpt = limits?.prefixAnchor && typeof limits.prefixAnchor === 'object' ? limits.prefixAnchor : null
   const strideTurns = clampInt(prefixAnchorOpt?.strideTurns, 1, 6, 3)
   const anchorConfigKey = prefixAnchorOpt !== null
@@ -1977,21 +1989,28 @@ export function trimMessages(messages, limits) {
         assistantOrder.push(i)
       }
     }
+    let consecutiveSkips = 0
     for (const i of assistantOrder) {
       if (users.size + assistants.size >= secondaryMaxMessages || secondaryMaxCodePoints - usedCodePoints < 4 || secondaryTokenLimit - usedTokens < 6) break
       const text = turns[i].assistant
       if (text === null) continue
       const clipped = clip(text, earlierAssistantChars, finalHeadRatio)
       const st = getMsgStats('assistant', clipped.text)
-      if (usedCodePoints + st.codePoints > secondaryMaxCodePoints) continue
-      if (usedTokens + Math.floor(st.cjk * 1.05 + st.other / 3.6) > secondaryTokenLimit) continue
+      if (usedCodePoints + st.codePoints > secondaryMaxCodePoints || usedTokens + Math.floor(st.cjk * 1.05 + st.other / 3.6) > secondaryTokenLimit) {
+        consecutiveSkips += 1
+        if (consecutiveSkips >= 4) break
+        continue
+      }
       assistants.set(i, clipped.text)
       const candidate = flatten(users, assistants)
       const measured = measureFast(candidate)
       if (!withinLimits(candidate, measured) || measured.estimatedTokens > secondaryTokenLimit || measured.codePoints > secondaryMaxCodePoints) {
         assistants.delete(i)
+        consecutiveSkips += 1
+        if (consecutiveSkips >= 4) break
         continue
       }
+      consecutiveSkips = 0
       usedCodePoints = measured.codePoints
       usedTokens = measured.estimatedTokens
       if (clipped.truncated) truncated = true
@@ -2397,6 +2416,7 @@ export function createSessionContextReader(options) {
         liveToolResults: new Map(),
         excerptPrefixAnchor: null,
         lastVerifiedTestCmd: '',
+        surfaceCache: null,
       }
       liveStates.set(session, state)
     }
@@ -2576,6 +2596,7 @@ export function createSessionContextReader(options) {
         state.statsByTurn.clear()
         state.excerptPrefixAnchor = null
         state.lastVerifiedTestCmd = ''
+        state.surfaceCache = null
       }
     }
   }
@@ -2705,21 +2726,106 @@ export function createSessionContextReader(options) {
     ) {
       return { ok: false, reason: 'no-final-assistant-text' }
     }
-    const messages = extractHumanAndAssistant(events)
-    if (messages.at(-1)?.role !== 'assistant') return { ok: false, reason: 'no-final-assistant-text' }
-    // 脱敏。
+    const redactEnabled = config?.redactSecrets !== false
+    const live = getSession(anchor.sessionId)
+    const liveStateForSurface = live !== undefined && live !== null ? getOrCreateLiveState(live) : null
+    const prevSurface = liveStateForSurface?.surfaceCache ?? null
+    const inheritedEventCount = typeof snapshot?.inheritedEventCount === 'number' ? snapshot.inheritedEventCount : 0
+    const capturedThroughSeq = typeof snapshot?.capturedThroughSeq === 'number' ? snapshot.capturedThroughSeq : 0
+    const STRUCTURAL_REWRITE_RE = /compact|revert|rewind|rollback|truncate|reset|clear|branch\//iu
+    const canReusePrefix =
+      prevSurface !== null &&
+      prevSurface.redactEnabled === redactEnabled &&
+      prevSurface.inheritedEventCount === inheritedEventCount &&
+      prevSurface.eventCount > 0 &&
+      prevSurface.eventCount <= events.length &&
+      prevSurface.capturedThroughSeq <= capturedThroughSeq &&
+      events[0] === prevSurface.firstEventRef &&
+      events[prevSurface.eventCount - 1] === prevSurface.lastEventRef &&
+      events[prevSurface.eventCount - 1]?.seq === prevSurface.lastEventSeq
+
+    let messages
+    let redacted
     let redactions = 0
-    // config.redactSecrets === false：用户在设置页确认过风险后关闭遮蔽，原样发送。
-    const redacted = config?.redactSecrets === false
-      ? messages.map((message) => ({ role: message.role, text: message.text }))
-      : messages.map((message) => {
-          const result = redactSecrets(message.text)
-          redactions += result.redactions
-          return { role: message.role, text: result.text }
-        })
+    let constraintState = null
+    if (canReusePrefix && prevSurface.eventCount === events.length) {
+      messages = prevSurface.messages
+      redacted = prevSurface.redacted
+      redactions = prevSurface.redactions
+      constraintState = {
+        restrictions: new Set(prevSurface.constraintState.restrictions),
+        allowedScopes: new Set(prevSurface.constraintState.allowedScopes),
+        userAlreadyChose: prevSurface.constraintState.userAlreadyChose,
+        lastAssistantAskedChoice: prevSurface.constraintState.lastAssistantAskedChoice,
+      }
+    } else if (
+      canReusePrefix &&
+      prevSurface.eventCount < events.length &&
+      (prevSurface.lastEventType === 'turn/end' || events[prevSurface.eventCount]?.type === 'turn/start') &&
+      !events.slice(prevSurface.eventCount).some((ev) => ev !== null && typeof ev === 'object' && typeof ev.type === 'string' && STRUCTURAL_REWRITE_RE.test(ev.type))
+    ) {
+      const deltaEvents = events.slice(prevSurface.eventCount)
+      const deltaMessages = extractHumanAndAssistant(deltaEvents)
+      const deltaRedacted = redactEnabled
+        ? deltaMessages.map((m) => {
+            const r = redactSecrets(m.text)
+            redactions += r.redactions
+            return { role: m.role, text: r.text }
+          })
+        : deltaMessages.map((m) => ({ role: m.role, text: m.text }))
+      messages = prevSurface.messages.concat(deltaMessages)
+      redacted = prevSurface.redacted.concat(deltaRedacted)
+      redactions += prevSurface.redactions
+      constraintState = {
+        restrictions: new Set(prevSurface.constraintState.restrictions),
+        allowedScopes: new Set(prevSurface.constraintState.allowedScopes),
+        userAlreadyChose: prevSurface.constraintState.userAlreadyChose,
+        lastAssistantAskedChoice: prevSurface.constraintState.lastAssistantAskedChoice,
+      }
+      for (const msg of deltaRedacted) applyConstraintMessage(constraintState, msg)
+    } else {
+      messages = extractHumanAndAssistant(events)
+      if (messages.at(-1)?.role !== 'assistant') return { ok: false, reason: 'no-final-assistant-text' }
+      redacted = !redactEnabled
+        ? messages.map((message) => ({ role: message.role, text: message.text }))
+        : messages.map((message) => {
+            const result = redactSecrets(message.text)
+            redactions += result.redactions
+            return { role: message.role, text: result.text }
+          })
+      constraintState = {
+        restrictions: new Set(),
+        allowedScopes: new Set(),
+        userAlreadyChose: false,
+        lastAssistantAskedChoice: false,
+      }
+      for (const msg of redacted) applyConstraintMessage(constraintState, msg)
+    }
+    if (messages.at(-1)?.role !== 'assistant') return { ok: false, reason: 'no-final-assistant-text' }
+    if (liveStateForSurface !== null && events.length > 0 && verified.isCurrent()) {
+      const lastEv = events[events.length - 1]
+      liveStateForSurface.surfaceCache = {
+        redactEnabled,
+        inheritedEventCount,
+        capturedThroughSeq,
+        eventCount: events.length,
+        firstEventRef: events[0],
+        lastEventRef: lastEv,
+        lastEventSeq: lastEv?.seq,
+        lastEventType: lastEv?.type ?? '',
+        messages,
+        redacted,
+        redactions,
+        constraintState: {
+          restrictions: new Set(constraintState.restrictions),
+          allowedScopes: new Set(constraintState.allowedScopes),
+          userAlreadyChose: constraintState.userAlreadyChose,
+          lastAssistantAskedChoice: constraintState.lastAssistantAskedChoice,
+        },
+      }
+    }
     // O08：回合事实摘要（工具调用/改文件/测试），不含正文；live 统计与 verifyAnchor 缓存优先，避免二次读盘。
     let stats = null
-    const live = getSession(anchor.sessionId)
     if (config?.includeTurnFacts !== false) {
       const liveState = live === undefined || live === null ? undefined : liveStates.get(live)
       const liveTurnStats = liveState?.statsByTurn.get(verified.turn)
@@ -2742,7 +2848,19 @@ export function createSessionContextReader(options) {
       }
     }
     const conversationLanguage = detectConversationLanguage(redacted)
-    const preConstraints = extractTurnConstraints(redacted, { evidenceStatus: 'readable' })
+    const lastAssistantRedacted = redacted.at(-1)?.text ?? ''
+    const assistantAskingHighImpact = isAskingHighImpactApproval(lastAssistantRedacted)
+    const assistantAskingChoice = TC_CHOICE_PROMPT_RE.test(lastAssistantRedacted)
+    const assistantAskingOrdinaryContinue = !assistantAskingHighImpact && TC_ORDINARY_CONTINUE_RE.test(lastAssistantRedacted)
+    const preConstraints = {
+      restrictions: constraintState.restrictions,
+      allowedScopes: constraintState.allowedScopes,
+      userAlreadyChose: constraintState.userAlreadyChose,
+      assistantAskingHighImpact,
+      assistantAskingChoice,
+      assistantAskingOrdinaryContinue,
+      evidenceStatus: 'readable',
+    }
     const activeRestrictionsText = formatActiveRestrictions(preConstraints.restrictions, conversationLanguage)
     const turnFactsMode = typeof readOptions?.turnFactsMode === 'string'
       ? readOptions.turnFactsMode

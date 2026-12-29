@@ -2465,7 +2465,46 @@ export function createPredictorService(options) {
       return operationError(operation, 'unknown-session', 'session is unavailable', 404)
     }
     const turn = sessionTurnIdentity(anchor)
-    if (operation === OPERATION_SESSION_STATE) return operationResult(operation, sessionState.snapshot(sessionId, turn))
+    if (operation === OPERATION_SESSION_STATE) {
+      const snap = sessionState.snapshot(sessionId, turn)
+      if (
+        body.includeCachedOffer === true &&
+        anchor !== undefined &&
+        effective.config.enabled === true &&
+        isSessionRevision(body.expectedConfigRevision) &&
+        body.expectedConfigRevision === revision &&
+        !snap.paused &&
+        snap.terminal === ''
+      ) {
+        let hit = undefined
+        const intentProbes = ['', ...PREDICT_INTENTS]
+        outerPiggyback: for (let attempt = 9; attempt >= 0; attempt -= 1) {
+          for (const intent of intentProbes) {
+            const probeKey = cacheKeyFor({ anchor, trigger: 'manual', attempt, ...(intent !== '' ? { intent } : {}) })
+            const found = cachedOffer(probeKey)
+            if (found !== undefined && found.kind === RESULT_OFFER && found.expiresAt > now()) {
+              hit = found
+              break outerPiggyback
+            }
+          }
+        }
+        if (hit === undefined) {
+          const autoKey = cacheKeyFor({ anchor, trigger: 'auto', attempt: 0 })
+          const autoHit = cachedOffer(autoKey)
+          if (autoHit !== undefined && autoHit.kind === RESULT_OFFER && autoHit.expiresAt > now()) {
+            hit = autoHit
+          }
+        }
+        if (hit !== undefined && sessionState.registerOffer(hit, sessionId, turn, snap, anchor, revision)) {
+          const freshSnap = sessionState.snapshot(sessionId, turn)
+          return operationResult(operation, {
+            ...freshSnap,
+            cachedOffer: { result: hit, configRevision: revision, sessionVersion: freshSnap },
+          })
+        }
+      }
+      return operationResult(operation, snap)
+    }
     if (typeof paused !== 'boolean' || typeof expectedHostId !== 'string' || expectedHostId.length === 0 || expectedHostId.length > 200 ||
       !isSessionRevision(expectedPauseRevision)) {
       return operationError(operation, 'bad-request', 'invalid pause state or revision', 400)
