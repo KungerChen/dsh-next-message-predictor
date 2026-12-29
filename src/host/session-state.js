@@ -258,8 +258,11 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
   /** Global monotonic sequence for the lifetime of this Host authority. */
   let sequence = 0
 
+  let lastTerminalPruneAt = 0
+
   function terminalKey(sessionId, turn) {
-    return JSON.stringify([sessionId, turn])
+    const sid = String(sessionId ?? '')
+    return `${sid.length}:${sid}:${turn}`
   }
 
   function snapshot(sessionId, turn = '') {
@@ -316,11 +319,14 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
   }
 
   function registerOffer(offer, sessionId, turn, state, anchor, configRevision) {
-    const existing = projectedOffers.get(offer.suggestionId)
-    if (existing !== undefined && existing.expiresAt > now()) return true
-    prune(projectedOffers)
-    prune(terminals)
     const timestamp = now()
+    const existing = projectedOffers.get(offer.suggestionId)
+    if (existing !== undefined && existing.expiresAt > timestamp) return true
+    prune(projectedOffers)
+    if (timestamp - lastTerminalPruneAt >= 30_000 || terminals.size >= MAX_TERMINALS) {
+      prune(terminals)
+      lastTerminalPruneAt = timestamp
+    }
     if (typeof offer.expiresAt !== 'number' || offer.expiresAt <= timestamp) return false
     const key = terminalKey(sessionId, turn)
     const previous = terminals.get(key)

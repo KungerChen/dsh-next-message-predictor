@@ -15,6 +15,67 @@ export const PROMPT_VERSION_V3 = 'nmp-p2-v3'
 export const PROMPT_VERSION_V4_SHORT = 'nmp-v4-short'
 export const PROMPT_VERSION_V4_TAIL = 'nmp-v4-tail'
 
+const LANG_EN_FUNCTION_WORDS_RE = /\b(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b/iu
+// Exclude CLI flags/paths (`-a`, `-it`, `my-feature`, `a/src/app.js`) and quoted args (`-m "fix the bug"`) when detecting bare CLI commands.
+const LANG_CLI_EN_PROSE_RE = /(?<![-/=:])\b(?:the|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b(?![-/=:])/iu
+const LANG_CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u
+const LANG_CJK_GLOBAL_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/gu
+const LANG_LATIN_WORD_RE = /[A-Za-z]{2,}/gu
+const LANG_EN_START_RE = /^[A-Za-z]{2,}\s/u
+const LANG_QUOTED_RE = /"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'/gu
+const LANG_BARE_CLI_RE = /^(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker|kubectl|gh|tsc|eslint|vitest|jest|curl|deno|psql|redis-cli|aws|ssh|rg|grep|terraform|helm|mvn|gradle|dotnet|swift|flutter|ruff|mypy|playwright)\b|go\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b|node\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b|make(?:\s+-[A-Za-z]|\s+[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)*$)[^\n]{0,100}$/u
+const LANG_CODE_FENCE_RE = /```[\s\S]*?```/gu
+const LANG_INLINE_CODE_RE = /`[^`\n]{1,200}`/gu
+const LANG_SHORT_QUOTED_CJK_RE = /['"“‘][\u3400-\u9fff]{1,6}['"”’]/gu
+const LANG_URL_RE = /https?:\/\/[^\s]+/giu
+const LANG_PATH_RE = /(?:^|[\s"'`(])(?:[A-Za-z0-9_.-]+\/){1,8}[A-Za-z0-9_.-]+/gu
+const LANG_TRACE_LINE_RE = /^\s*(?:at\s+\S+.*|File\s+"[^"]+",\s+line\s+\d+.*|Traceback\s+\(most\s+recent\s+call\s+last\):|goroutine\s+\d+.*|thread\s+'[^']+'\s+panicked\s+at.*|error\[E\d+\]:.*|(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|ValueError|KeyError|RuntimeError|Error|FAIL|Expected:|Received:)[^\n]*)$/gmu
+const LANG_CN_COLON_ERR_RE = /(?<=：)\s*(?:[A-Z][a-z]+(?:Error|Exception)|E(?:NOENT|ACCES|TIMEDOUT|CONNREFUSED|BUSY|PERM))[^\n]{0,120}/gu
+const LANG_ERR_COLON_RE = /\b[A-Z][a-z]+(?:Error|Exception)(?:\s*\[[^\]]+\])?\s*:\s*[^\n]{0,120}/gu
+const LANG_INLINE_CLI_RE = /\b(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker|kubectl|gh|tsc|eslint|vitest|jest|curl|deno|psql|redis-cli|aws|ssh|rg|grep|terraform|helm|mvn|gradle|dotnet|swift|flutter|ruff|mypy|playwright)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+(?:=[^\s\u3400-\u9fff]+)?|(?!(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|show|shows|did|does|why|how|what|here|there|when|with|from|into|that|this|but|and|not|fail|failed|fails|work|works|print|prints|return|returns|output|outputs)\b)[A-Za-z0-9_.:/@=-]+)){0,4}|\bgo\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bnode\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bmake\s+(?:-[A-Za-z]|[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)(?=\s|$))/gu
+
+function stripCodeAndPathsForLang(raw) {
+  return String(raw ?? '')
+    .replace(LANG_CODE_FENCE_RE, ' ')
+    .replace(LANG_INLINE_CODE_RE, ' ')
+    .replace(LANG_SHORT_QUOTED_CJK_RE, ' ')
+    .replace(LANG_URL_RE, ' ')
+    .replace(LANG_PATH_RE, ' ')
+    .replace(LANG_TRACE_LINE_RE, ' ')
+    .replace(LANG_CN_COLON_ERR_RE, ' ')
+    .replace(LANG_ERR_COLON_RE, ' ')
+    .replace(LANG_INLINE_CLI_RE, ' ')
+}
+
+function isBareCliMessageForLang(raw) {
+  const s = String(raw ?? '').trim()
+  if (LANG_CJK_RE.test(s)) return false
+  const unquoted = s.replace(LANG_QUOTED_RE, ' ')
+  if (LANG_CLI_EN_PROSE_RE.test(unquoted)) return false
+  return LANG_BARE_CLI_RE.test(s)
+}
+
+function classifyLangText(text) {
+  const prose = stripCodeAndPathsForLang(text)
+  const cjk = (prose.match(LANG_CJK_GLOBAL_RE) ?? []).length
+  const latin = (prose.match(LANG_LATIN_WORD_RE) ?? []).length
+  // English sentence containing short embedded unquoted CJK UI labels (e.g. "Change 确定 to 保存").
+  if (cjk > 0 && cjk <= 6 && latin >= 2 && LANG_EN_FUNCTION_WORDS_RE.test(prose) && LANG_EN_START_RE.test(prose.trim()) && latin >= Math.ceil(cjk / 2)) return 'en'
+  if (cjk >= 2 && latin < cjk * 3 && !(LANG_EN_FUNCTION_WORDS_RE.test(prose) && latin >= cjk * 2)) return 'zh'
+  if (cjk >= 1 && !LANG_EN_FUNCTION_WORDS_RE.test(prose) && latin < cjk * 6) return 'zh'
+  if (latin >= 2 && cjk === 0) return 'en'
+  if (latin >= 2 && (latin >= cjk * 3 || (LANG_EN_FUNCTION_WORDS_RE.test(prose) && latin >= cjk * 2))) return 'en'
+  if (cjk >= 1 && latin < 2) return 'zh'
+  // Fallback to raw text when message was mostly code/paths (skip bare CLI commands so earlier chat language wins).
+  if (prose !== text && !isBareCliMessageForLang(text)) {
+    const rawCjk = (text.match(LANG_CJK_GLOBAL_RE) ?? []).length
+    const rawLatin = (text.match(LANG_LATIN_WORD_RE) ?? []).length
+    if (rawCjk >= 2) return 'zh'
+    if (rawLatin >= 2 && rawCjk === 0) return 'en'
+  }
+  return ''
+}
+
 /**
  * Detect whether the user's recent conversation is predominantly non-CJK (English/Latin)
  * so fast models do not leak Chinese phrasing or framing into English chats.
@@ -23,61 +84,33 @@ export const PROMPT_VERSION_V4_TAIL = 'nmp-v4-tail'
  */
 export function detectConversationLanguage(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return 'zh'
-  const stripCodeAndPaths = (raw) => String(raw ?? '')
-    .replace(/```[\s\S]*?```/gu, ' ')
-    .replace(/`[^`\n]{1,200}`/gu, ' ')
-    .replace(/['"“‘][\u3400-\u9fff]{1,6}['"”’]/gu, ' ')
-    .replace(/https?:\/\/[^\s]+/giu, ' ')
-    .replace(/(?:^|[\s"'`(])(?:[A-Za-z0-9_.-]+\/){1,8}[A-Za-z0-9_.-]+/gu, ' ')
-    .replace(/^\s*(?:at\s+\S+.*|File\s+"[^"]+",\s+line\s+\d+.*|Traceback\s+\(most\s+recent\s+call\s+last\):|goroutine\s+\d+.*|thread\s+'[^']+'\s+panicked\s+at.*|error\[E\d+\]:.*|(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|ValueError|KeyError|RuntimeError|Error|FAIL|Expected:|Received:)[^\n]*)$/gmu, ' ')
-    .replace(/(?<=：)\s*(?:[A-Z][a-z]+(?:Error|Exception)|E(?:NOENT|ACCES|TIMEDOUT|CONNREFUSED|BUSY|PERM))[^\n]{0,120}/gu, ' ')
-    .replace(/\b[A-Z][a-z]+(?:Error|Exception)(?:\s*\[[^\]]+\])?\s*:\s*[^\n]{0,120}/gu, ' ')
-    .replace(/\b(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker|kubectl|gh|tsc|eslint|vitest|jest|curl|deno|psql|redis-cli|aws|ssh|rg|grep|terraform|helm|mvn|gradle|dotnet|swift|flutter|ruff|mypy|playwright)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+(?:=[^\s\u3400-\u9fff]+)?|(?!(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|show|shows|did|does|why|how|what|here|there|when|with|from|into|that|this|but|and|not|fail|failed|fails|work|works|print|prints|return|returns|output|outputs)\b)[A-Za-z0-9_.:/@=-]+)){0,4}|\bgo\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bnode\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bmake\s+(?:-[A-Za-z]|[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)(?=\s|$))/gu, ' ')
-  const EN_FUNCTION_WORDS_RE = /\b(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b/iu
-  // Exclude CLI flags/paths (`-a`, `-it`, `my-feature`, `a/src/app.js`) and quoted args (`-m "fix the bug"`) when detecting bare CLI commands.
-  const CLI_EN_PROSE_RE = /(?<![-/=:])\b(?:the|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b(?![-/=:])/iu
-  const isBareCliMessage = (raw) => {
-    const s = String(raw ?? '').trim()
-    if (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(s)) return false
-    const unquoted = s.replace(/"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'/gu, ' ')
-    if (CLI_EN_PROSE_RE.test(unquoted)) return false
-    return /^(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker|kubectl|gh|tsc|eslint|vitest|jest|curl|deno|psql|redis-cli|aws|ssh|rg|grep|terraform|helm|mvn|gradle|dotnet|swift|flutter|ruff|mypy|playwright)\b|go\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b|node\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b|make(?:\s+-[A-Za-z]|\s+[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)*$)[^\n]{0,100}$/u.test(s)
-  }
-  const classify = (text) => {
-    const prose = stripCodeAndPaths(text)
-    const cjk = (prose.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/gu) ?? []).length
-    const latin = (prose.match(/[A-Za-z]{2,}/gu) ?? []).length
-    // English sentence containing short embedded unquoted CJK UI labels (e.g. "Change 确定 to 保存").
-    if (cjk > 0 && cjk <= 6 && latin >= 2 && EN_FUNCTION_WORDS_RE.test(prose) && /^[A-Za-z]{2,}\s/u.test(prose.trim()) && latin >= Math.ceil(cjk / 2)) return 'en'
-    if (cjk >= 2 && latin < cjk * 3 && !(EN_FUNCTION_WORDS_RE.test(prose) && latin >= cjk * 2)) return 'zh'
-    if (cjk >= 1 && !EN_FUNCTION_WORDS_RE.test(prose) && latin < cjk * 6) return 'zh'
-    if (latin >= 2 && cjk === 0) return 'en'
-    if (latin >= 2 && (latin >= cjk * 3 || (EN_FUNCTION_WORDS_RE.test(prose) && latin >= cjk * 2))) return 'en'
-    if (cjk >= 1 && latin < 2) return 'zh'
-    // Fallback to raw text when message was mostly code/paths (skip bare CLI commands so earlier chat language wins).
-    if (prose !== text && !isBareCliMessage(text)) {
-      const rawCjk = (text.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/gu) ?? []).length
-      const rawLatin = (text.match(/[A-Za-z]{2,}/gu) ?? []).length
-      if (rawCjk >= 2) return 'zh'
-      if (rawLatin >= 2 && rawCjk === 0) return 'en'
-    }
-    return ''
-  }
   const recentUsers = []
   for (let i = messages.length - 1; i >= 0 && recentUsers.length < 2; i -= 1) {
     const m = messages[i]
     if (m?.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '') recentUsers.push(m.text.trim())
   }
-  const recentNonCli = recentUsers.filter((u) => !isBareCliMessage(u))
-  const recentVerdict = recentNonCli.length > 0 ? classify(recentNonCli.join(' ')) : ''
+  const recentNonCli = recentUsers.filter((u) => !isBareCliMessageForLang(u))
+  const recentVerdict = recentNonCli.length > 0 ? classifyLangText(recentNonCli.join(' ')) : ''
   if (recentVerdict !== '') return recentVerdict
   // Terse user follow-ups ("1", "ok", "git status"): fall back to earlier user messages, then last assistant reply.
   const allUsers = messages.filter((m) => m?.role === 'user' && typeof m.text === 'string').map((m) => m.text.trim()).filter(Boolean)
-  const allNonCli = allUsers.filter((u) => !isBareCliMessage(u))
-  const allUsersVerdict = allNonCli.length > 0 ? classify(allNonCli.join(' ')) : ''
+  const allNonCli = allUsers.filter((u) => !isBareCliMessageForLang(u))
+  const allUsersVerdict = allNonCli.length > 0 ? classifyLangText(allNonCli.join(' ')) : ''
   if (allUsersVerdict !== '') return allUsersVerdict
   const lastAssistant = messages.findLast((m) => m?.role === 'assistant' && typeof m.text === 'string')?.text ?? ''
-  return classify(lastAssistant) === 'en' ? 'en' : 'zh'
+  return classifyLangText(lastAssistant) === 'en' ? 'en' : 'zh'
+}
+
+const SYSTEM_PROMPT_CACHE = new Map()
+const SYSTEM_PROMPT_TOKENS_CACHE = new Map()
+const MAX_SYSTEM_PROMPT_CACHE = 24
+
+function systemPromptKey(options) {
+  const candidates = options !== undefined && options !== null && Number.isInteger(options.candidates) ? Math.min(5, Math.max(1, options.candidates)) : 1
+  const variant = options?.variant === 'v3' ? 'v3' : 'v4-short'
+  const maxChars = Number.isInteger(options?.maxChars) && options.maxChars > 0 ? options.maxChars : 40
+  const lang = options?.conversationLanguage === 'en' ? 'en' : 'zh'
+  return `${variant}\0${maxChars}\0${candidates}\0${lang}`
 }
 
 /**
@@ -88,6 +121,20 @@ export function detectConversationLanguage(messages) {
  *   - candidates > 1 时要求一次给出多条候选（{"suggestions":[...]}）。
  */
 export function buildSystemPrompt(options) {
+  const key = systemPromptKey(options)
+  const cached = SYSTEM_PROMPT_CACHE.get(key)
+  if (cached !== undefined) return cached
+  const result = buildSystemPromptUncached(options)
+  if (SYSTEM_PROMPT_CACHE.size >= MAX_SYSTEM_PROMPT_CACHE) {
+    const first = SYSTEM_PROMPT_CACHE.keys().next().value
+    SYSTEM_PROMPT_CACHE.delete(first)
+    SYSTEM_PROMPT_TOKENS_CACHE.delete(first)
+  }
+  SYSTEM_PROMPT_CACHE.set(key, result)
+  return result
+}
+
+function buildSystemPromptUncached(options) {
   const candidates = options !== undefined && options !== null && Number.isInteger(options.candidates) ? Math.min(5, Math.max(1, options.candidates)) : 1
   const variant = options?.variant === 'v3' ? 'v3' : 'v4-short'
   const maxChars = Number.isInteger(options?.maxChars) && options.maxChars > 0 ? options.maxChars : 40
@@ -342,16 +389,23 @@ export function buildManualSuffix(earlier, options) {
 }
 
 /**
- * 保守的 token 估算（不是精确 tokenizer）：
- * CJK 字符按约 1 token，其它字符按约 3.6 字符/token，另加少量结构开销。
- * 用于上下文预算与诊断；当宿主提供 tokenMeter 时可以更精确，此处保持无依赖。
+ * Zero-allocation CJK/other code-point counter for exact additive token estimation.
+ * Matches estimateTokens() to the exact integer without string iterator overhead.
  */
-export function estimateTokens(text) {
-  if (typeof text !== 'string' || text === '') return 0
+export function countTokenParts(text) {
+  if (typeof text !== 'string' || text === '') return { cjk: 0, other: 0 }
   let cjk = 0
   let other = 0
-  for (const char of text) {
-    const code = char.codePointAt(0)
+  const len = text.length
+  for (let i = 0; i < len; i += 1) {
+    let code = text.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000
+        i += 1
+      }
+    }
     if (
       (code >= 0x2e80 && code <= 0x9fff) ||
       (code >= 0xac00 && code <= 0xd7af) ||
@@ -364,10 +418,31 @@ export function estimateTokens(text) {
       other += 1
     }
   }
+  return { cjk, other }
+}
+
+/**
+ * 保守的 token 估算（不是精确 tokenizer）：
+ * CJK 字符按约 1 token，其它字符按约 3.6 字符/token，另加少量结构开销。
+ * 用于上下文预算与诊断；当宿主提供 tokenMeter 时可以更精确，此处保持无依赖。
+ */
+export function estimateTokens(text) {
+  if (typeof text !== 'string' || text === '') return 0
+  const { cjk, other } = countTokenParts(text)
   return Math.ceil(cjk * 1.05 + other / 3.6 + 4)
+}
+
+/** Memoized token count for buildSystemPrompt(promptOptions). */
+export function estimateSystemPromptTokens(promptOptions) {
+  const key = systemPromptKey(promptOptions)
+  const cached = SYSTEM_PROMPT_TOKENS_CACHE.get(key)
+  if (cached !== undefined) return cached
+  const tokens = estimateTokens(buildSystemPrompt(promptOptions))
+  SYSTEM_PROMPT_TOKENS_CACHE.set(key, tokens)
+  return tokens
 }
 
 /** 系统提示词 + JSON 包装的估算开销（支持指定提示词变体以匹配 N15 真实预算）。 */
 export function estimateEnvelopeTokens(input, promptOptions) {
-  return estimateTokens(buildSystemPrompt(promptOptions)) + estimateTokens(input) + 24
+  return estimateSystemPromptTokens(promptOptions) + estimateTokens(input) + 24
 }

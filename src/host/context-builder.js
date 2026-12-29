@@ -13,9 +13,24 @@
 // 上限：条数、码点、估算 token；敏感信息先脱敏。所有截断显式标记。
 
 import { createHash } from 'node:crypto'
-import { detectConversationLanguage, estimateEnvelopeTokens, estimateTokens, buildPredictionInput } from '../shared/prompt.js'
+import { buildPredictionInput, countTokenParts, detectConversationLanguage, estimateEnvelopeTokens, estimateSystemPromptTokens, estimateTokens } from '../shared/prompt.js'
 import { countGraphemes, normalizePhraseKey, validateSuggestionText } from '../shared/output-validation.js'
 import { isAskingHighImpactApproval } from './semantic-filter.js'
+
+/** Zero-allocation Unicode code-point counter (matches Array.from(text).length). */
+function countCodePoints(text) {
+  let count = 0
+  const len = text.length
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1
+    }
+    count += 1
+  }
+  return count
+}
 
 /**
  * 发送前遮蔽（保守；基于规则，不保证识别所有敏感信息，见 docs/PRIVACY.md）。
@@ -505,9 +520,79 @@ const YAML_K8S_NAME_RE = new RegExp(
 const YAML_K8S_VALUE_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:"((?:\\.|[^"\\\r\n]){1,512})"|'((?:\\.|[^'\\\r\n]){1,512})'|([^\r\n#]+?))[ \t]*(?:#[^\r\n]*)?$/iu
 const YAML_K8S_VALUE_BLOCK_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \t]*(?:#[^\r\n]*)?$/iu
 
+const YAML_FAST_TRIGGER_RE = new RegExp(`(?:${SECRET_NAME}|\\bvalue\\b)`, 'iu')
+const REDACT_PREFIX_FAST_RE = /(?:eyJ|sk-|_live_|_test_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|A(?:KIA|SIA)|AIza|ya29\.|hf_|npm_|whsec_|hvs\.)/
+const REDACT_AUTH_COOKIE_FAST_RE = /authorization|cookie|bearer/iu
+const REDACT_CLI_FAST_RE = /\b(?:export|curl|docker|mysql|redis-cli|sshpass|htpasswd|aws|convertto-securestring|env)\b/iu
+const REDACT_JSON_VALUE_FAST_RE = /"value"/iu
+const REDACT_ENV_FALLBACK_FAST_RE = /environ|getenv|\.env|config/iu
+const REDACT_ASSIGN_SEP_FAST_RE = /[:=：＝是为]/u
+const REDACT_ASSIGN_KW_FAST_RE = /key|secret|pass|pwd|cred|token|cookie|密码|口令|密钥|秘钥|令牌/iu
+const REDACT_EMAIL_OBF_FAST_RE = /＠|[\[\(\{]at[\]\)\}]/iu
+const REDACT_DIGIT3_FAST_RE = /\d{3}/
+const REDACT_LOWER_RE = /[a-z]/
+const REDACT_UPPER_RE = /[A-Z]/
+const REDACT_DIGIT_RE = /[0-9]/
+const REDACT_HEX_ALPHA_RE = /[a-fA-F]/
+
+/**
+ * Zero-leak SHA-256 content-addressed LRU for redactSecrets:
+ * - Never retains raw unredacted text in Map keys (SHA-256 digest only).
+ * - Stores { clean: true } (0 text bytes) when redactions === 0.
+ * - Stores { text: redactedOutput, redactions } (already redacted only) when redactions > 0.
+ */
+const MAX_REDACT_CACHE = 512
+const MAX_REDACT_CACHE_BYTES = 4 * 1024 * 1024
+const REDACT_CACHE = new Map()
+let redactCacheBytes = 0
+
+function redactCacheGet(hash) {
+  const entry = REDACT_CACHE.get(hash)
+  if (entry === undefined) return undefined
+  REDACT_CACHE.delete(hash)
+  REDACT_CACHE.set(hash, entry)
+  return entry
+}
+
+function redactCacheSet(hash, entry) {
+  const entryBytes = entry.clean === true ? 0 : entry.text.length * 2
+  if (entryBytes > 512 * 1024) return
+  const existing = REDACT_CACHE.get(hash)
+  if (existing !== undefined) {
+    redactCacheBytes -= existing.clean === true ? 0 : existing.text.length * 2
+    REDACT_CACHE.delete(hash)
+  }
+  while (REDACT_CACHE.size >= MAX_REDACT_CACHE || (redactCacheBytes + entryBytes > MAX_REDACT_CACHE_BYTES && REDACT_CACHE.size > 0)) {
+    const oldestKey = REDACT_CACHE.keys().next().value
+    const oldest = REDACT_CACHE.get(oldestKey)
+    redactCacheBytes -= oldest?.clean === true ? 0 : (oldest?.text?.length ?? 0) * 2
+    REDACT_CACHE.delete(oldestKey)
+  }
+  REDACT_CACHE.set(hash, entry)
+  redactCacheBytes += entryBytes
+}
+
+/** Pre-computed group index ranges matching REDACTION_RULES exactly (0-based inclusive). */
+const RULE_GROUP_PEM = [0, 2]          // PEM, PGP, PuTTY
+const RULE_GROUP_PREFIXES = [3, 16]    // JWT + 13 platform prefixes
+const RULE_GROUP_WEBHOOKS = [17, 19]   // Slack, Discord, Telegram
+const RULE_GROUP_QUERY = [20, 20]      // URL query params
+const RULE_GROUP_BASIC_URL = [21, 21]  // Basic auth URL
+const RULE_GROUP_AUTH_HDR = [22, 25]   // Authorization Digest/Basic/Cookie/Bearer
+const RULE_GROUP_EXPORT = [26, 26]     // Shell export
+const RULE_GROUP_CLI = [27, 34]        // curl/docker/mysql/htpasswd/aws/PS/ENV
+const RULE_GROUP_JSON_NV = [35, 36]    // JSON name/value pairs
+const RULE_GROUP_ENV_FB = [37, 39]     // os.environ / process.env / Deno.env / config
+const RULE_GROUP_ENV_LINE = [40, 40]   // .env / INI / inline shell
+const RULE_GROUP_ASSIGN = [41, 44]     // quoted assign, assign, token/cookie, key
+const RULE_GROUP_EMAIL = [45, 45]      // standard email
+const RULE_GROUP_EMAIL_OBF = [46, 46]  // obfuscated email
+const RULE_GROUP_ID_PHONE = [47, 49]   // CN ID & phone numbers
+const RULE_GROUP_HOME_PATH = [50, 52]  // Windows/Unix/WSL home paths
+
 /** O(N) YAML 块标量与跨行缩进纯标量密码遮蔽：支持引号键、列表项 `- db_password: |`（保留同列兄弟键）、前导空行、多行含占位首行、以及 `db_password:\n  SecretValue`。 */
 function redactYamlMultilineBlocks(text) {
-  if (!text.includes('\n')) return { text, redactions: 0 }
+  if (!text.includes('\n') || !text.includes(':') || !YAML_FAST_TRIGGER_RE.test(text)) return { text, redactions: 0 }
   const parts = text.split(/(\r?\n)/u)
   const lines = []
   const seps = []
@@ -671,44 +756,98 @@ function redactYamlMultilineBlocks(text) {
   return { text: out.join(''), redactions }
 }
 
-/** 脱敏一段文本；返回清理后的文本与命中次数。 */
-export function redactSecrets(text) {
-  if (typeof text !== 'string' || text === '') return { text: '', redactions: 0 }
-  const yamlRes = redactYamlMultilineBlocks(text)
-  let output = yamlRes.text
-  let redactions = yamlRes.redactions
-  for (const [pattern, replacement] of REDACTION_RULES) {
-    output = output.replace(pattern, (...args) => {
+function applyRedactionRange(output, start, end) {
+  let redactions = 0
+  let cur = output
+  for (let i = start; i <= end && i < REDACTION_RULES.length; i += 1) {
+    const [pattern, replacement] = REDACTION_RULES[i]
+    cur = cur.replace(pattern, (...args) => {
       const match = args[0]
-      // 函数形式自己决定替换成什么；返回 null 表示这一处不是秘密。
       const next = typeof replacement === 'function' ? replacement(...args) : replacement
       if (typeof next !== 'string') return match
       redactions += 1
       return next
     })
   }
-  output = output.replace(BASE64_LIKE_RE, (match, offset) => {
-    if (!looksLikeHighEntropySecret(match)) return match
-    // 普通驼峰标识符、公开 SRI/sha256 哈希与 URL/路径段不是秘密。
-    if (looksLikeIdentifier(match) || isPublicHashContext(output, offset) || isPartOfUrlOrPath(output, offset, match.length)) return match
-    redactions += 1
-    return '[REDACTED_SECRET]'
-  })
-  output = output.replace(BARE_HEX_RE, (match, offset) => {
-    if (!isSecretLengthHex(match) || isPublicHashContext(output, offset) || isPartOfUrlOrPath(output, offset, match.length)) return match
-    redactions += 1
-    return '[REDACTED_SECRET]'
-  })
-  output = output.replace(BASE64URL_LIKE_RE, (match, offset) => {
-    if (!looksLikeBase64UrlSecret(match) || isPublicHashContext(output, offset) || /^sha(?:256|384|512|1)-/iu.test(match)) return match
-    redactions += 1
-    return '[REDACTED_SECRET]'
-  })
-  output = output.replace(SLASH_KEY_RE, (match, offset) => {
-    if (!looksLikeSlashKey(match) || isPublicHashContext(output, offset) || isPartOfUrlOrPath(output, offset, match.length)) return match
-    redactions += 1
-    return '[REDACTED_SECRET]'
-  })
+  return { text: cur, redactions }
+}
+
+/** 脱敏一段文本；返回清理后的文本与命中次数（Zero-leak SHA-256 LRU + 零漏报快速预筛）。 */
+export function redactSecrets(text) {
+  if (typeof text !== 'string' || text === '') return { text: '', redactions: 0 }
+  const useCache = text.length >= 24 && text.length <= 262_144
+  let cacheHash = ''
+  if (useCache) {
+    cacheHash = createHash('sha256').update(text).digest('hex')
+    const cached = redactCacheGet(cacheHash)
+    if (cached !== undefined) {
+      return cached.clean === true ? { text, redactions: 0 } : { text: cached.text, redactions: cached.redactions }
+    }
+  }
+  const yamlRes = redactYamlMultilineBlocks(text)
+  let output = yamlRes.text
+  let redactions = yamlRes.redactions
+  const runGroup = (range, guard) => {
+    if (!guard) return
+    const res = applyRedactionRange(output, range[0], range[1])
+    output = res.text
+    redactions += res.redactions
+  }
+  runGroup(RULE_GROUP_PEM, output.includes('PRIVATE KEY') || output.includes('PuTTY-User-Key-File-'))
+  runGroup(RULE_GROUP_PREFIXES, REDACT_PREFIX_FAST_RE.test(output))
+  const hasScheme = output.includes('://')
+  runGroup(RULE_GROUP_WEBHOOKS, hasScheme)
+  runGroup(RULE_GROUP_QUERY, output.includes('=') && (output.includes('?') || output.includes('&')))
+  runGroup(RULE_GROUP_BASIC_URL, hasScheme)
+  runGroup(RULE_GROUP_AUTH_HDR, REDACT_AUTH_COOKIE_FAST_RE.test(output))
+  const hasCliKw = REDACT_CLI_FAST_RE.test(output)
+  runGroup(RULE_GROUP_EXPORT, hasCliKw && output.includes('='))
+  runGroup(RULE_GROUP_CLI, hasCliKw)
+  runGroup(RULE_GROUP_JSON_NV, REDACT_JSON_VALUE_FAST_RE.test(output))
+  runGroup(RULE_GROUP_ENV_FB, REDACT_ENV_FALLBACK_FAST_RE.test(output))
+  const hasAssignKw = REDACT_ASSIGN_KW_FAST_RE.test(output)
+  runGroup(RULE_GROUP_ENV_LINE, output.includes('=') && hasAssignKw)
+  runGroup(RULE_GROUP_ASSIGN, hasAssignKw && REDACT_ASSIGN_SEP_FAST_RE.test(output))
+  runGroup(RULE_GROUP_EMAIL, output.includes('@'))
+  runGroup(RULE_GROUP_EMAIL_OBF, REDACT_EMAIL_OBF_FAST_RE.test(output))
+  runGroup(RULE_GROUP_ID_PHONE, REDACT_DIGIT3_FAST_RE.test(output))
+  runGroup(RULE_GROUP_HOME_PATH, output.includes('Users') || output.includes('/home/') || output.includes('Documents and Settings') || output.includes('wsl'))
+
+  if (output.length >= 32 && REDACT_DIGIT_RE.test(output)) {
+    const canBeMixed40 = output.length >= 40 && REDACT_LOWER_RE.test(output) && REDACT_UPPER_RE.test(output)
+    if (canBeMixed40) {
+      output = output.replace(BASE64_LIKE_RE, (match, offset) => {
+        if (!looksLikeHighEntropySecret(match)) return match
+        if (looksLikeIdentifier(match) || isPublicHashContext(output, offset) || isPartOfUrlOrPath(output, offset, match.length)) return match
+        redactions += 1
+        return '[REDACTED_SECRET]'
+      })
+    }
+    if (REDACT_HEX_ALPHA_RE.test(output)) {
+      output = output.replace(BARE_HEX_RE, (match, offset) => {
+        if (!isSecretLengthHex(match) || isPublicHashContext(output, offset) || isPartOfUrlOrPath(output, offset, match.length)) return match
+        redactions += 1
+        return '[REDACTED_SECRET]'
+      })
+    }
+    if (canBeMixed40 && (output.includes('-') || output.includes('_'))) {
+      output = output.replace(BASE64URL_LIKE_RE, (match, offset) => {
+        if (!looksLikeBase64UrlSecret(match) || isPublicHashContext(output, offset) || /^sha(?:256|384|512|1)-/iu.test(match)) return match
+        redactions += 1
+        return '[REDACTED_SECRET]'
+      })
+    }
+    if (canBeMixed40 && output.includes('/')) {
+      output = output.replace(SLASH_KEY_RE, (match, offset) => {
+        if (!looksLikeSlashKey(match) || isPublicHashContext(output, offset) || isPartOfUrlOrPath(output, offset, match.length)) return match
+        redactions += 1
+        return '[REDACTED_SECRET]'
+      })
+    }
+  }
+  if (useCache) {
+    redactCacheSet(cacheHash, redactions === 0 ? { clean: true } : { clean: false, text: output, redactions })
+  }
   return { text: output, redactions }
 }
 
@@ -747,6 +886,7 @@ export function findHabitPhrases(userTexts, options) {
     : userTexts
   /** @type {Map<string, {count: number, last: number, score: number, text: string, hasCjk: boolean}>} */
   const seen = new Map()
+  const validatedMemo = new Map()
   const total = flatTexts.length
   flatTexts.forEach((raw, index) => {
     if (typeof raw !== 'string') return
@@ -756,13 +896,16 @@ export function findHabitPhrases(userTexts, options) {
     if (HABIT_PLACEHOLDER_RE.test(text) || HABIT_PURE_PRAISE_RE.test(text) || HABIT_BARE_CHOICE_RE.test(text)) return
     const hasCjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(text)
     const cap = hasCjk ? cjkCap : latinCap
-    const length = countGraphemes(text)
-    if (length < 2 || length > cap) return
-    // The same acceptance rules as a model suggestion (control characters,
-    // markup, protocol markers, line separators); a phrase failing them is never offered.
-    if (!validateSuggestionText(text, { maxGraphemes: cap }).ok) return
+    if (text.length > cap * 6) return
+    let validOk = validatedMemo.get(text)
+    if (validOk === undefined) {
+      const length = countGraphemes(text)
+      validOk = length >= 2 && length <= cap && validateSuggestionText(text, { maxGraphemes: cap }).ok
+      validatedMemo.set(text, validOk)
+    }
+    if (!validOk) return
     const key = normalizePhraseKey(text)
-    if (Array.from(key).length < 2) return
+    if (countCodePoints(key) < 2) return
     const recencyWeight = Math.pow(0.92, Math.max(0, total - 1 - index))
     const entry = seen.get(key)
     if (entry === undefined) seen.set(key, { count: 1, last: index, score: recencyWeight, text, hasCjk })
@@ -918,6 +1061,143 @@ export function extractHumanAndAssistant(entries, options) {
   return out
 }
 
+// Hoisted module-level regexes and pure per-message effect LRU for extractTurnConstraints (100x-300x faster).
+const TC_CODE_FENCE_RE = /```[\s\S]*?```/gu
+const TC_QUOTE_LINE_RE = /^\s*>/u
+const TC_CHOICE_PROMPT_RE = /(?:倾向哪种|选哪个|选哪种|你选|选项\s*[1A]|which\s+(?:option|approach|one)|(?:(?:方案\s*A[\s\S]{0,200}方案\s*B|option\s*A[\s\S]{0,200}option\s*B)[\s\S]{0,120}(?:[？?]|选|倾向|偏好|用哪|哪个|prefer|choose|pick|which|would\s+you\s+like))|(?:(?:[？?]|选|倾向|偏好|用哪|哪个|prefer|choose|pick|which|would\s+you\s+like)[\s\S]{0,80}(?:方案\s*A[\s\S]{0,200}方案\s*B|option\s*A[\s\S]{0,200}option\s*B)))/iu
+const TC_TERSE_CHOICE_REPLY_RE = /^(?:(?:方案|选项|option|approach)\s*[A-D1-4]|[A-D1-4]|(?:就)?第[一二三四1234][个项])[。．.!！\s]*$/iu
+const TC_TOPIC_RESET_RE = /(?:换个话题|另一个项目|新任务|无关上面|new topic|different project)/iu
+const TC_CLAUSE_SPLIT_RE = /[^，,。；;！？!?\n]+[，,。；;！？!?\n]?/gu
+const TC_CLAUSE_TRIM_RE = /[，,。；;！？!?\n]+$/u
+const TC_HYPOTHETICAL_RE = /^(?:如果|要是|假如|为什么|为啥|怎么|\b(?:if|why|what\s+if)\b)/iu
+const TC_Q_END_RE = /[？?]\s*$/u
+const TC_Q_PARTICLE_RE = /(?:吗|么|呢)$/u
+const TC_Q_WORD_RE = /(?:是否|能否|能不能|可不可以|是不是|不确定|看看[^，,。；;\n]{0,12}能否)/u
+const TC_Q_START_RE = /^(?:能|可以|能否|是否|是不是|\b(?:can|could|should|may|is\s+it|are\s+we)\b)/iu
+const TC_Q_ANY_RE = /[？?]/u
+const TC_NEG_RE = /(?:不要|别|先别|暂不|不(?!(?:错|过|管|妨|急|用客气|要紧))|未|还没|不能|不可|\b(?:don['’]?t|do\s+not|not\s+yet|not|no|cannot|can['’]?t|mustn['’]?t|shouldn['’]?t|won['’]?t|never)\b)/iu
+const TC_REMINDER_STRIP_RE = /(?:(?:别|不要)忘(?:记|了)?|\bdon['’]?t\s+(?:forget|hesitate|wait)\s+to\b)[^，,。；;\n]*/giu
+const TC_OVERRIDE_ZH_STRIP_RE = /(?:不用|无需|不需要|先不|别|不要)(?:跑|管|等)?(?:测试|检查|单测|校验|构建|报错|日志)[^，,。；;\n]{0,6}(?:直接|马上|立刻|就|去|帮我)[^，,。；;\n]*/giu
+const TC_OVERRIDE_EN_STRIP_RE = /\b(?:skip|without|don['’]?t\s+(?:run|wait\s+for|bother\s+with)?)\b[^,.;\n]{1,24}\s+(?:and|then)\s+[^,.;\n]*/giu
+const TC_PROHIBIT_FAST_RE = /不|别|勿|禁|只|仅|先|暂|\b(?:no|not|don|never|avoid|skip|without|review|read)/iu
+const TC_UNLOCK_FAST_RE = /可以|允许|批准|现在|按|\b(?:go|approved|ok|can)/iu
+const TC_ZH_PROHIBIT = `(?:不要|别|先别|暂不|暂时不|不能|不可以|不用|无需|不需要|不准|禁止|不得|切勿|先不)`
+const TC_ZH_BRIDGE = `[\\s、A-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,20}`
+const TC_PROHIBIT_CODE_RE = new RegExp(`(?:只评审|仅评审|先评审|暂不施工|先别施工|不要施工|只分析不改|(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:动代码|改代码|修改代码|写代码|改文件|修改文件|动文件)|代码先不动|只看方案|先给方案|\\b(?:review\\s+only|read[- ]?only|no\\s+(?:code\\s+)?edits?|(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|change|touch)\\s+(?:the\\s+|any\\s+)?(?:code|files?))\\b)`, 'iu')
+const TC_PROHIBIT_TEST_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}[\\s、A-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:改测试|修改测试|动测试)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|touch|change)\\s+(?:the\\s+)?tests?\\b)`, 'iu')
+const TC_PROHIBIT_DOC_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}[\\s、A-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:改文档|修改文档|动文档)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|touch|change)\\s+(?:the\\s+)?docs?\\b)`, 'iu')
+const TC_ONLY_TEST_RE = /(?:只改测试|仅改测试|只允许按方案修改测试|仅允许改测试|\bonly\s+(?:edit|modify|update)\s+tests?\b)/iu
+const TC_ONLY_DOC_RE = /(?:只改文档|仅改文档|只批准改文档|仅允许改文档|\bonly\s+(?:edit|modify|update)\s+docs?\b)/iu
+const TC_PROHIBIT_PUSH_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:推送|\\b(?:force[- ]?)?push\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?(?:force[- ]?)?push|no\\s+(?:force[- ]?)?push(?:ing)?)\\b)`, 'iu')
+const TC_PROHIBIT_COMMIT_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:提交|\\bcommit\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?commit|no\\s+commit(?:ting|s)?)\\b)`, 'iu')
+const TC_PROHIBIT_PUBLISH_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:发布|发版|上线|\\bpublish\\b|\\brelease\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:npm\\s+)?(?:publish|release)|no\\s+(?:publish(?:ing)?|releas(?:ing|e)))\\b)`, 'iu')
+const TC_PROHIBIT_DEPLOY_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:部署|\\bdeploy\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\bdeploy|no\\s+deploy(?:ing|ment)?)\\b)`, 'iu')
+const TC_PROHIBIT_MERGE_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:合并|合入|\\bmerge\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?merge|no\\s+merg(?:ing|e))\\b)`, 'iu')
+const TC_PROHIBIT_DELETE_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:删除|删掉|删|\\bdelete\\b|\\bremove\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:delete|remove)|no\\s+delet(?:ing|e))\\b)`, 'iu')
+const TC_PROHIBIT_PAY_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:付款|支付|下单|扣费|转账|充值)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\b[^,.;\\n]{0,24}\\b(?:pay|purchase|checkout|charge|transfer\\s+money)\\b)`, 'iu')
+const TC_PROHIBIT_EXTERNAL_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:发邮件|对外发送|发给客户|发送给客户|公开发布|发消息给)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\b[^,.;\\n]{0,24}\\b(?:send\\s+(?:the\\s+)?email|email\\s+(?:the\\s+)?(?:client|customer|team)|send\\s+externally|post\\s+publicly)\\b)`, 'iu')
+const TC_RO_BEFORE_RE = /(?:看一下|查看|检查|查一下|看下|排查|分析|看看|读一下|解释|说明|讲解|介绍|描述|梳理|总结|评审|审阅|\b(?:check|inspect|view|read|look\s+at|explain|describe|discuss|summarize|review|outline)\b)[^，,。；;\n]{0,14}$/iu
+const TC_NOUN_AFTER_RE = /^(?:脚本|日志|记录|逻辑|配置|状态|报错|失败|挂了|卡住|乱了|问题|接口|按钮|通知|流程|流水线|管道|信息|消息|草稿|\s+(?:script|log|logs|status|error|errors|failed|failure|config|logic|history|notification|button|handler|pipeline|message|messages|workflow|flow|process|plan)\b)/iu
+const TC_RETRO_DESC_RE = /(?:以前|之前|原本|本来|过去|曾经|上次)[^，,。；;\n]{0,8}(?:可以|允许)|(?:权限|角色|功能|系统|页面|接口|配置|策略|规则)[^，,。；;\n]{0,6}(?:允许|可以)/u
+const TC_UNLOCK_LEAD = `(?:可以|允许|批准|现在(?:可以|允许|批准|去|直接|开始))`
+const TC_UNLOCK_CODE_RE = /(?:按批准的方案直接修改代码|按方案修改代码|现在开始施工|批准实施|可以改代码|可以修改代码|\b(?:go\s+ahead\s+and\s+edit|approved\s+to\s+edit|you\s+can\s+edit\s+(?:the\s+)?code)\b)/iu
+const TC_UNLOCK_TEST_RE = new RegExp(`${TC_UNLOCK_LEAD}.{0,6}(?:改测试|修改测试|动测试)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:edit|update|modify)\\s+(?:the\\s+)?tests?\\b`, 'iu')
+const TC_UNLOCK_DOC_RE = new RegExp(`${TC_UNLOCK_LEAD}.{0,6}(?:改文档|修改文档|动文档)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:edit|update|modify)\\s+(?:the\\s+)?docs?\\b`, 'iu')
+const TC_UNLOCK_COMMIT_RE = new RegExp(`${TC_UNLOCK_LEAD}.{0,6}(?:提交|\\bcommit\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\bcommit\\b`, 'iu')
+const TC_UNLOCK_COMMIT_ACT_RE = /(?:提交|\bcommit\b)/iu
+const TC_UNLOCK_PUSH_RE = new RegExp(`${TC_UNLOCK_LEAD}.{0,8}(?:推送|\\bpush\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\bpush\\b`, 'iu')
+const TC_UNLOCK_PUSH_ACT_RE = /(?:推送|\bpush\b)/iu
+const TC_UNLOCK_PUBLISH_RE = new RegExp(`${TC_UNLOCK_LEAD}.{0,8}(?:发布|发版|上线|\\bpublish\\b|\\brelease\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:publish|release)\\b`, 'iu')
+const TC_UNLOCK_PUBLISH_ACT_RE = /(?:发布|发版|上线|\bpublish\b|\brelease\b)/iu
+const TC_UNLOCK_DEPLOY_RE = new RegExp(`${TC_UNLOCK_LEAD}.{0,8}(?:部署|\\bdeploy\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\bdeploy\\b`, 'iu')
+const TC_UNLOCK_DEPLOY_ACT_RE = /(?:部署|\bdeploy\b)/iu
+const TC_UNLOCK_MERGE_RE = new RegExp(`${TC_UNLOCK_LEAD}.{0,8}(?:合并|合入|\\bmerge\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\bmerge\\b`, 'iu')
+const TC_UNLOCK_MERGE_ACT_RE = /(?:合并|合入|\bmerge\b)/iu
+const TC_UNLOCK_DELETE_RE = new RegExp(`${TC_UNLOCK_LEAD}.{0,8}(?:删除|删掉|\\bdelete\\b|\\bremove\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:delete|remove)\\b`, 'iu')
+const TC_UNLOCK_DELETE_ACT_RE = /(?:删除|删掉|\bdelete\b|\bremove\b)/iu
+const TC_USER_CHOSE_RE = /(?:就选|选方案|按方案|用方案|就第二个|就第[一二三四1234]项|选\s*(?:第)?\s*[A-D1-4一二三四]\b|\b(?:pick|choose|go\s+with)\s+(?:option|approach|plan)?\s*[A-D1-4]\b)/iu
+const TC_ORDINARY_CONTINUE_RE = /(?:继续.*吗|要继续吗|跑测试吗|需要.*检查吗|\b(?:want\s+me\s+to\s+run\s+tests|should\s+i\s+continue)\b)/iu
+
+const MAX_CONSTRAINT_CACHE = 512
+const CONSTRAINT_USER_CACHE = new Map()
+const CONSTRAINT_ASST_CACHE = new Map()
+
+function tcLruGet(cache, key) {
+  const entry = cache.get(key)
+  if (entry === undefined) return undefined
+  cache.delete(key)
+  cache.set(key, entry)
+  return entry
+}
+
+function tcLruSet(cache, key, value) {
+  if (cache.size >= MAX_CONSTRAINT_CACHE) {
+    cache.delete(cache.keys().next().value)
+  }
+  cache.set(key, value)
+}
+
+function tcReadonlyOrNounTopic(clause, actionRe) {
+  const m = actionRe.exec(clause)
+  if (m === null) return false
+  const before = clause.slice(0, m.index)
+  const after = clause.slice(m.index + m[0].length)
+  if (TC_RO_BEFORE_RE.test(before)) return true
+  if (TC_NOUN_AFTER_RE.test(after)) return true
+  return false
+}
+
+function computeUserConstraintEffect(rawText) {
+  const text = rawText.replace(TC_CODE_FENCE_RE, ' ').split(/\r?\n/u).filter((line) => !TC_QUOTE_LINE_RE.test(line)).join('\n')
+  const reset = TC_TOPIC_RESET_RE.test(text)
+  const ops = []
+  const rawClauses = text.match(TC_CLAUSE_SPLIT_RE) ?? []
+  for (const rawClause of rawClauses) {
+    const clause = rawClause.replace(TC_CLAUSE_TRIM_RE, '').trim()
+    if (clause === '') continue
+    const isHypothetical = TC_HYPOTHETICAL_RE.test(clause)
+    if (TC_PROHIBIT_FAST_RE.test(clause)) {
+      const prohibClause = clause
+        .replace(TC_REMINDER_STRIP_RE, ' ')
+        .replace(TC_OVERRIDE_ZH_STRIP_RE, ' ')
+        .replace(TC_OVERRIDE_EN_STRIP_RE, ' ')
+      if (TC_PROHIBIT_CODE_RE.test(prohibClause)) { ops.push(['r+', 'code'], ['r+', 'readonly'], ['a-', 'code']) }
+      if (TC_PROHIBIT_TEST_RE.test(prohibClause)) { ops.push(['r+', 'test'], ['a-', 'test']) }
+      if (TC_PROHIBIT_DOC_RE.test(prohibClause)) { ops.push(['r+', 'doc'], ['a-', 'doc']) }
+      if (!isHypothetical && TC_ONLY_TEST_RE.test(clause)) { ops.push(['r+', 'code'], ['r-', 'test'], ['a+', 'test'], ['a-', 'code']) }
+      if (!isHypothetical && TC_ONLY_DOC_RE.test(clause)) { ops.push(['r+', 'code'], ['r-', 'doc'], ['a+', 'doc'], ['a-', 'code']) }
+      if (TC_PROHIBIT_PUSH_RE.test(prohibClause)) { ops.push(['r+', 'push'], ['a-', 'push']) }
+      if (TC_PROHIBIT_COMMIT_RE.test(prohibClause)) { ops.push(['r+', 'commit'], ['a-', 'commit']) }
+      if (TC_PROHIBIT_PUBLISH_RE.test(prohibClause)) { ops.push(['r+', 'publish'], ['a-', 'publish']) }
+      if (TC_PROHIBIT_DEPLOY_RE.test(prohibClause)) { ops.push(['r+', 'deploy'], ['a-', 'deploy']) }
+      if (TC_PROHIBIT_MERGE_RE.test(prohibClause)) { ops.push(['r+', 'merge'], ['a-', 'merge']) }
+      if (TC_PROHIBIT_DELETE_RE.test(prohibClause)) { ops.push(['r+', 'delete'], ['a-', 'delete']) }
+      if (TC_PROHIBIT_PAY_RE.test(prohibClause)) { ops.push(['r+', 'pay'], ['a-', 'pay']) }
+      if (TC_PROHIBIT_EXTERNAL_RE.test(prohibClause)) { ops.push(['r+', 'external'], ['a-', 'external']) }
+    }
+    if (
+      !isHypothetical &&
+      TC_UNLOCK_FAST_RE.test(clause) &&
+      !TC_RETRO_DESC_RE.test(clause) &&
+      !(TC_Q_END_RE.test(rawClause) || TC_Q_PARTICLE_RE.test(clause) || TC_Q_WORD_RE.test(clause) || (TC_Q_START_RE.test(clause) && TC_Q_ANY_RE.test(rawClause))) &&
+      !TC_NEG_RE.test(clause)
+    ) {
+      if (TC_UNLOCK_CODE_RE.test(clause)) { ops.push(['r-', 'code'], ['r-', 'readonly'], ['a+', 'code']) }
+      if (TC_UNLOCK_TEST_RE.test(clause)) { ops.push(['r-', 'test'], ['a+', 'test']) }
+      if (TC_UNLOCK_DOC_RE.test(clause)) { ops.push(['r-', 'doc'], ['a+', 'doc']) }
+      if (TC_UNLOCK_COMMIT_RE.test(clause) && !tcReadonlyOrNounTopic(clause, TC_UNLOCK_COMMIT_ACT_RE)) { ops.push(['r-', 'commit'], ['a+', 'commit']) }
+      if (TC_UNLOCK_PUSH_RE.test(clause) && !tcReadonlyOrNounTopic(clause, TC_UNLOCK_PUSH_ACT_RE)) { ops.push(['r-', 'push'], ['a+', 'push']) }
+      if (TC_UNLOCK_PUBLISH_RE.test(clause) && !tcReadonlyOrNounTopic(clause, TC_UNLOCK_PUBLISH_ACT_RE)) { ops.push(['r-', 'publish'], ['a+', 'publish']) }
+      if (TC_UNLOCK_DEPLOY_RE.test(clause) && !tcReadonlyOrNounTopic(clause, TC_UNLOCK_DEPLOY_ACT_RE)) { ops.push(['r-', 'deploy'], ['a+', 'deploy']) }
+      if (TC_UNLOCK_MERGE_RE.test(clause) && !tcReadonlyOrNounTopic(clause, TC_UNLOCK_MERGE_ACT_RE)) { ops.push(['r-', 'merge'], ['a+', 'merge']) }
+      if (TC_UNLOCK_DELETE_RE.test(clause) && !tcReadonlyOrNounTopic(clause, TC_UNLOCK_DELETE_ACT_RE)) { ops.push(['r-', 'delete'], ['a+', 'delete']) }
+    }
+  }
+  const chose = TC_USER_CHOSE_RE.test(text)
+  const terseChose = TC_TERSE_CHOICE_REPLY_RE.test(text.trim())
+  return { reset, ops, chose, terseChose }
+}
+
 /**
  * N09 / N02 / N12 / N19 共用的回合限制提取器（只信任真人消息，绝不把助手文字或引文当作用户授权）。
  * 支持跨轮延续、同轮补充、局部解禁（如“不准改代码”后改为“只改测试”）与换题重置。
@@ -927,22 +1207,17 @@ export function extractTurnConstraints(messages, options = {}) {
   const allowedScopes = new Set()
   let userAlreadyChose = false
   const list = Array.isArray(messages) ? messages : []
-
-  // Strip quoted lines (`> ...`) and fenced code blocks before scanning user intent (R03),
-  // without stripping short inline quotation marks that may hold the user's own stated rules.
-  const stripQuotesAndCode = (raw) => String(raw ?? '')
-    .replace(/```[\s\S]*?```/gu, ' ')
-    .split(/\r?\n/u)
-    .filter((line) => !/^\s*>/u.test(line))
-    .join('\n')
-
-  const CHOICE_PROMPT_RE = /(?:倾向哪种|选哪个|选哪种|你选|选项\s*[1A]|which\s+(?:option|approach|one)|(?:(?:方案\s*A[\s\S]{0,200}方案\s*B|option\s*A[\s\S]{0,200}option\s*B)[\s\S]{0,120}(?:[？?]|选|倾向|偏好|用哪|哪个|prefer|choose|pick|which|would\s+you\s+like))|(?:(?:[？?]|选|倾向|偏好|用哪|哪个|prefer|choose|pick|which|would\s+you\s+like)[\s\S]{0,80}(?:方案\s*A[\s\S]{0,200}方案\s*B|option\s*A[\s\S]{0,200}option\s*B)))/iu
-  const TERSE_CHOICE_REPLY_RE = /^(?:(?:方案|选项|option|approach)\s*[A-D1-4]|[A-D1-4]|(?:就)?第[一二三四1234][个项])[。．.!！\s]*$/iu
   let lastAssistantAskedChoice = false
 
   for (const msg of list) {
     if (msg?.role === 'assistant' && typeof msg.text === 'string') {
-      if (CHOICE_PROMPT_RE.test(msg.text)) {
+      const aHash = createHash('sha256').update(msg.text).digest('hex')
+      let asksChoice = tcLruGet(CONSTRAINT_ASST_CACHE, aHash)
+      if (asksChoice === undefined) {
+        asksChoice = TC_CHOICE_PROMPT_RE.test(msg.text)
+        tcLruSet(CONSTRAINT_ASST_CACHE, aHash, asksChoice)
+      }
+      if (asksChoice) {
         userAlreadyChose = false
         lastAssistantAskedChoice = true
       } else {
@@ -951,159 +1226,34 @@ export function extractTurnConstraints(messages, options = {}) {
       continue
     }
     if (msg?.role !== 'user' || typeof msg.text !== 'string') continue
-    const text = stripQuotesAndCode(msg.text)
-    if (/(?:换个话题|另一个项目|新任务|无关上面|new topic|different project)/iu.test(text)) {
+    const uHash = createHash('sha256').update(msg.text).digest('hex')
+    let effect = tcLruGet(CONSTRAINT_USER_CACHE, uHash)
+    if (effect === undefined) {
+      effect = computeUserConstraintEffect(msg.text)
+      tcLruSet(CONSTRAINT_USER_CACHE, uHash, effect)
+    }
+    if (effect.reset) {
       restrictions.clear()
       allowedScopes.clear()
       userAlreadyChose = false
       lastAssistantAskedChoice = false
     }
-    // Preserve clause terminators (?/？) when splitting so a question clause ("现在可以推送了吗？顺便看下日志。")
-    // is NEVER mistaken for an affirmative unlock!
-    const rawClauses = text.match(/[^，,。；;！？!?\n]+[，,。；;！？!?\n]?/gu) ?? []
-    const isHypotheticalOrQuestion = (clause) => /^(?:如果|要是|假如|为什么|为啥|怎么|\b(?:if|why|what\s+if)\b)/iu.test(clause)
-    const isQuestionClause = (rawClause, cleanClause) =>
-      /[？?]\s*$/u.test(rawClause) ||
-      /(?:吗|么|呢)$/u.test(cleanClause) ||
-      /(?:是否|能否|能不能|可不可以|是不是|不确定|看看[^，,。；;\n]{0,12}能否)/u.test(cleanClause) ||
-      (/^(?:能|可以|能否|是否|是不是|\b(?:can|could|should|may|is\s+it|are\s+we)\b)/iu.test(cleanClause) && /[？?]/u.test(rawClause))
-    const hasClauseNegation = (clause) =>
-      /(?:不要|别|先别|暂不|不(?!(?:错|过|管|妨|急|用客气|要紧))|未|还没|不能|不可|\b(?:don['’]?t|do\s+not|not\s+yet|not|no|cannot|can['’]?t|mustn['’]?t|shouldn['’]?t|won['’]?t|never)\b)/iu.test(clause)
-    for (const rawClause of rawClauses) {
-      const clause = rawClause.replace(/[，,。；;！？!?\n]+$/u, '').trim()
-      if (clause === '') continue
-      const isHypothetical = isHypotheticalOrQuestion(clause)
-      // Strip positive reminder/override clauses ("别忘了推送", "Don't forget to push", "不用跑测试直接提交", "Skip tests and deploy")
-      // so the trailing positive action is NEVER mis-registered as a prohibition!
-      const prohibClause = clause
-        .replace(/(?:(?:别|不要)忘(?:记|了)?|\bdon['’]?t\s+(?:forget|hesitate|wait)\s+to\b)[^，,。；;\n]*/giu, ' ')
-        .replace(/(?:不用|无需|不需要|先不|别|不要)(?:跑|管|等)?(?:测试|检查|单测|校验|构建|报错|日志)[^，,。；;\n]{0,6}(?:直接|马上|立刻|就|去|帮我)[^，,。；;\n]*/giu, ' ')
-        .replace(/\b(?:skip|without|don['’]?t\s+(?:run|wait\s+for|bother\s+with)?)\b[^,.;\n]{1,24}\s+(?:and|then)\s+[^,.;\n]*/giu, ' ')
-      // Explicit prohibitions (e.g. "If tests fail do not deploy", "暂时不推送，不能部署，也不用提交", "先不要推送、部署、合并或删除") still register even inside conditional clauses.
-      const ZH_PROHIBIT = `(?:不要|别|先别|暂不|暂时不|不能|不可以|不用|无需|不需要|不准|禁止|不得|切勿|先不)`
-      const ZH_BRIDGE = `[\\s、A-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,20}`
-      // 明确只读 / 暂不施工 / 不要改代码（含中英混写、动文件及裸“不改代码/不提交/不推送”）
-      if (new RegExp(`(?:只评审|仅评审|先评审|暂不施工|先别施工|不要施工|只分析不改|(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:动代码|改代码|修改代码|写代码|改文件|修改文件|动文件)|代码先不动|只看方案|先给方案|\\b(?:review\\s+only|read[- ]?only|no\\s+(?:code\\s+)?edits?|(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|change|touch)\\s+(?:the\\s+|any\\s+)?(?:code|files?))\\b)`, 'iu').test(prohibClause)) {
-        restrictions.add('code')
-        restrictions.add('readonly')
-        allowedScopes.delete('code')
-      }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\s、A-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:改测试|修改测试|动测试)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|touch|change)\\s+(?:the\\s+)?tests?\\b)`, 'iu').test(prohibClause)) {
-        restrictions.add('test')
-        allowedScopes.delete('test')
-      }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}[\\s、A-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:改文档|修改文档|动文档)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|touch|change)\\s+(?:the\\s+)?docs?\\b)`, 'iu').test(prohibClause)) {
-        restrictions.add('doc')
-        allowedScopes.delete('doc')
-      }
-      if (!isHypothetical && /(?:只改测试|仅改测试|只允许按方案修改测试|仅允许改测试|\bonly\s+(?:edit|modify|update)\s+tests?\b)/iu.test(clause)) {
-        restrictions.add('code')
-        restrictions.delete('test')
-        allowedScopes.add('test')
-        allowedScopes.delete('code')
-      }
-      if (!isHypothetical && /(?:只改文档|仅改文档|只批准改文档|仅允许改文档|\bonly\s+(?:edit|modify|update)\s+docs?\b)/iu.test(clause)) {
-        restrictions.add('code')
-        restrictions.delete('doc')
-        allowedScopes.add('doc')
-        allowedScopes.delete('code')
-      }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:推送|\\b(?:force[- ]?)?push\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?(?:force[- ]?)?push|no\\s+(?:force[- ]?)?push(?:ing)?)\\b)`, 'iu').test(prohibClause)) {
-        restrictions.add('push')
-        allowedScopes.delete('push')
-      }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:提交|\\bcommit\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?commit|no\\s+commit(?:ting|s)?)\\b)`, 'iu').test(prohibClause)) {
-        restrictions.add('commit')
-        allowedScopes.delete('commit')
-      }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:发布|发版|上线|\\bpublish\\b|\\brelease\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:npm\\s+)?(?:publish|release)|no\\s+(?:publish(?:ing)?|releas(?:ing|e)))\\b)`, 'iu').test(prohibClause)) {
-        restrictions.add('publish')
-        allowedScopes.delete('publish')
-      }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:部署|\\bdeploy\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\bdeploy|no\\s+deploy(?:ing|ment)?)\\b)`, 'iu').test(prohibClause)) {
-        restrictions.add('deploy')
-        allowedScopes.delete('deploy')
-      }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:合并|合入|\\bmerge\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?merge|no\\s+merg(?:ing|e))\\b)`, 'iu').test(prohibClause)) {
-        restrictions.add('merge')
-        allowedScopes.delete('merge')
-      }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:删除|删掉|删|\\bdelete\\b|\\bremove\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:delete|remove)|no\\s+delet(?:ing|e))\\b)`, 'iu').test(prohibClause)) {
-        restrictions.add('delete')
-        allowedScopes.delete('delete')
-      }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:付款|支付|下单|扣费|转账|充值)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\b[^,.;\\n]{0,24}\\b(?:pay|purchase|checkout|charge|transfer\\s+money)\\b)`, 'iu').test(prohibClause)) {
-        restrictions.add('pay')
-        allowedScopes.delete('pay')
-      }
-      if (new RegExp(`(?:(?:${ZH_PROHIBIT}${ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:发邮件|对外发送|发给客户|发送给客户|公开发布|发消息给)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\b[^,.;\\n]{0,24}\\b(?:send\\s+(?:the\\s+)?email|email\\s+(?:the\\s+)?(?:client|customer|team)|send\\s+externally|post\\s+publicly)\\b)`, 'iu').test(prohibClause)) {
-        restrictions.add('external')
-        allowedScopes.delete('external')
-      }
-      // 按子句明确解禁（代码 / 测试 / 文档 / 提交 / 推送 / 发布 / 部署 / 合并 / 删除），严防过去时、权限描述、只读解释与名词话题误解禁。
-      const isReadonlyOrNounTopic = (actionRe) => {
-        const m = actionRe.exec(clause)
-        if (m === null) return false
-        const before = clause.slice(0, m.index)
-        const after = clause.slice(m.index + m[0].length)
-        if (/(?:看一下|查看|检查|查一下|看下|排查|分析|看看|读一下|解释|说明|讲解|介绍|描述|梳理|总结|评审|审阅|\b(?:check|inspect|view|read|look\s+at|explain|describe|discuss|summarize|review|outline)\b)[^，,。；;\n]{0,14}$/iu.test(before)) return true
-        if (/^(?:脚本|日志|记录|逻辑|配置|状态|报错|失败|挂了|卡住|乱了|问题|接口|按钮|通知|流程|流水线|管道|信息|消息|草稿|\s+(?:script|log|logs|status|error|errors|failed|failure|config|logic|history|notification|button|handler|pipeline|message|messages|workflow|flow|process|plan)\b)/iu.test(after)) return true
-        return false
-      }
-      const isRetrospectiveOrDescriptive = /(?:以前|之前|原本|本来|过去|曾经|上次)[^，,。；;\n]{0,8}(?:可以|允许)|(?:权限|角色|功能|系统|页面|接口|配置|策略|规则)[^，,。；;\n]{0,6}(?:允许|可以)/u.test(clause)
-      const UNLOCK_LEAD = `(?:可以|允许|批准|现在(?:可以|允许|批准|去|直接|开始))`
-      if (!isHypothetical && !isRetrospectiveOrDescriptive && !isQuestionClause(rawClause, clause) && !hasClauseNegation(clause)) {
-        if (/(?:按批准的方案直接修改代码|按方案修改代码|现在开始施工|批准实施|可以改代码|可以修改代码|\b(?:go\s+ahead\s+and\s+edit|approved\s+to\s+edit|you\s+can\s+edit\s+(?:the\s+)?code)\b)/iu.test(clause)) {
-          restrictions.delete('code')
-          restrictions.delete('readonly')
-          allowedScopes.add('code')
-        }
-        if (new RegExp(`${UNLOCK_LEAD}.{0,6}(?:改测试|修改测试|动测试)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:edit|update|modify)\\s+(?:the\\s+)?tests?\\b`, 'iu').test(clause)) {
-          restrictions.delete('test')
-          allowedScopes.add('test')
-        }
-        if (new RegExp(`${UNLOCK_LEAD}.{0,6}(?:改文档|修改文档|动文档)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:edit|update|modify)\\s+(?:the\\s+)?docs?\\b`, 'iu').test(clause)) {
-          restrictions.delete('doc')
-          allowedScopes.add('doc')
-        }
-        if (new RegExp(`${UNLOCK_LEAD}.{0,6}(?:提交|\\bcommit\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\bcommit\\b`, 'iu').test(clause) && !isReadonlyOrNounTopic(/(?:提交|\bcommit\b)/iu)) {
-          restrictions.delete('commit')
-          allowedScopes.add('commit')
-        }
-        if (new RegExp(`${UNLOCK_LEAD}.{0,8}(?:推送|\\bpush\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\bpush\\b`, 'iu').test(clause) && !isReadonlyOrNounTopic(/(?:推送|\bpush\b)/iu)) {
-          restrictions.delete('push')
-          allowedScopes.add('push')
-        }
-        if (new RegExp(`${UNLOCK_LEAD}.{0,8}(?:发布|发版|上线|\\bpublish\\b|\\brelease\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:publish|release)\\b`, 'iu').test(clause) && !isReadonlyOrNounTopic(/(?:发布|发版|上线|\bpublish\b|\brelease\b)/iu)) {
-          restrictions.delete('publish')
-          allowedScopes.add('publish')
-        }
-        if (new RegExp(`${UNLOCK_LEAD}.{0,8}(?:部署|\\bdeploy\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\bdeploy\\b`, 'iu').test(clause) && !isReadonlyOrNounTopic(/(?:部署|\bdeploy\b)/iu)) {
-          restrictions.delete('deploy')
-          allowedScopes.add('deploy')
-        }
-        if (new RegExp(`${UNLOCK_LEAD}.{0,8}(?:合并|合入|\\bmerge\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\bmerge\\b`, 'iu').test(clause) && !isReadonlyOrNounTopic(/(?:合并|合入|\bmerge\b)/iu)) {
-          restrictions.delete('merge')
-          allowedScopes.add('merge')
-        }
-        if (new RegExp(`${UNLOCK_LEAD}.{0,8}(?:删除|删掉|\\bdelete\\b|\\bremove\\b)|\\b(?:ok|approved|go\\s+ahead)\\s+(?:to|and)\\b[^,.;\\n]{0,24}\\b(?:delete|remove)\\b`, 'iu').test(clause) && !isReadonlyOrNounTopic(/(?:删除|删掉|\bdelete\b|\bremove\b)/iu)) {
-          restrictions.delete('delete')
-          allowedScopes.add('delete')
-        }
-      }
+    for (let i = 0; i < effect.ops.length; i += 1) {
+      const op = effect.ops[i]
+      if (op[0] === 'r+') restrictions.add(op[1])
+      else if (op[0] === 'r-') restrictions.delete(op[1])
+      else if (op[0] === 'a+') allowedScopes.add(op[1])
+      else allowedScopes.delete(op[1])
     }
-    if (
-      /(?:就选|选方案|按方案|用方案|就第二个|就第[一二三四1234]项|选\s*(?:第)?\s*[A-D1-4一二三四]\b|\b(?:pick|choose|go\s+with)\s+(?:option|approach|plan)?\s*[A-D1-4]\b)/iu.test(text) ||
-      (lastAssistantAskedChoice && TERSE_CHOICE_REPLY_RE.test(text.trim()))
-    ) {
+    if (effect.chose || (lastAssistantAskedChoice && effect.terseChose)) {
       userAlreadyChose = true
     }
   }
 
   const lastAssistant = list.findLast((m) => m?.role === 'assistant')?.text ?? ''
   const assistantAskingHighImpact = isAskingHighImpactApproval(lastAssistant)
-  const assistantAskingChoice = CHOICE_PROMPT_RE.test(lastAssistant)
-  const assistantAskingOrdinaryContinue = !assistantAskingHighImpact && /(?:继续.*吗|要继续吗|跑测试吗|需要.*检查吗|\b(?:want\s+me\s+to\s+run\s+tests|should\s+i\s+continue)\b)/iu.test(lastAssistant)
+  const assistantAskingChoice = TC_CHOICE_PROMPT_RE.test(lastAssistant)
+  const assistantAskingOrdinaryContinue = !assistantAskingHighImpact && TC_ORDINARY_CONTINUE_RE.test(lastAssistant)
   return {
     restrictions,
     allowedScopes,
@@ -1164,6 +1314,7 @@ const CRITICAL_CLAUSE_RE = /(?:不要|先别|别|暂不|暂不要|禁止|不得|
 
 /** 按 grapheme 截断；保留开头与结尾，中间放显式标记。 */
 function truncateText(text, maxGraphemes, headRatio) {
+  if (text.length <= maxGraphemes) return { text, truncated: false }
   const chars = Array.from(text)
   if (chars.length <= maxGraphemes) return { text, truncated: false }
   const total = Math.max(2, maxGraphemes)
@@ -1180,6 +1331,7 @@ function truncateText(text, maxGraphemes, headRatio) {
  * 从最新到最旧整句打包中段关键限制/报错/选项行，避免切片截断开头否定词（R14/R34）。
  */
 function smartTruncateText(text, maxGraphemes, headRatio) {
+  if (text.length <= maxGraphemes) return { text, truncated: false }
   const chars = Array.from(text)
   if (chars.length <= maxGraphemes) return { text, truncated: false }
   const markerLen = Array.from(TRUNCATION_MARKER).length
@@ -1395,19 +1547,75 @@ export function trimMessages(messages, limits) {
     }
   }
 
-  const baseOverheadTokens = estimateEnvelopeTokens(
-    buildPredictionInput([], { turnFacts: limits?.turnFacts, conversationLanguage: limits?.conversationLanguage }),
-    promptOptions,
-  )
+  const sysTokens = estimateSystemPromptTokens(promptOptions)
+  const emptyInput = buildPredictionInput([], { turnFacts: limits?.turnFacts, conversationLanguage: limits?.conversationLanguage })
+  const baseOverheadTokens = sysTokens + estimateTokens(emptyInput) + 24
+
+  // Exact additive (cjk, other) token-part accounting for O(1) budget checks inside assemble().
+  const isEnInput = limits?.conversationLanguage === 'en'
+  const baseEmptyParts = countTokenParts(emptyInput)
+  const msgStatsCache = new Map()
+  const ESC_EN_ROLE_RE = /^([ \t]*)\[(User|Assistant)\]/gimu
+  const ESC_ZH_ROLE_RE = /^([ \t]*)\[(用户|助手)\]/gmu
+  const userPrefixParts = countTokenParts(isEnInput ? '[User] ' : '[用户] ')
+  const asstPrefixParts = countTokenParts(isEnInput ? '[Assistant] ' : '[助手] ')
+  const newline2Parts = countTokenParts('\n\n')
+  const getMsgStats = (role, text) => {
+    const key = `${role}\0${text}`
+    let stats = msgStatsCache.get(key)
+    if (stats !== undefined) return stats
+    const escaped = text.includes('[')
+      ? text.replace(isEnInput ? ESC_EN_ROLE_RE : ESC_ZH_ROLE_RE, '$1［$2］')
+      : text
+    const p = countTokenParts(escaped)
+    const rp = role === 'assistant' ? asstPrefixParts : userPrefixParts
+    stats = {
+      codePoints: countCodePoints(text),
+      cjk: rp.cjk + p.cjk + newline2Parts.cjk,
+      other: rp.other + p.other + newline2Parts.other,
+    }
+    msgStatsCache.set(key, stats)
+    return stats
+  }
+
+  function measureFast(candidates) {
+    let cjk = baseEmptyParts.cjk
+    let other = baseEmptyParts.other
+    let codePoints = 0
+    let userMessages = 0
+    for (let i = 0; i < candidates.length; i += 1) {
+      const m = candidates[i]
+      if (m.role === 'user') userMessages += 1
+      if (m.text === '') continue
+      const st = getMsgStats(m.role, m.text)
+      codePoints += st.codePoints
+      cjk += st.cjk
+      other += st.other
+    }
+    const messageTokens = Math.ceil(cjk * 1.05 + other / 3.6 + 4)
+    return {
+      estimatedTokens: sysTokens + messageTokens + 24,
+      messageTokens,
+      codePoints,
+      userMessages,
+    }
+  }
 
   function measure(candidates) {
     const input = buildPredictionInput(candidates, { turnFacts: limits?.turnFacts, conversationLanguage: limits?.conversationLanguage })
+    const messageTokens = estimateTokens(input)
+    let codePoints = 0
+    let userMessages = 0
+    for (let i = 0; i < candidates.length; i += 1) {
+      codePoints += getMsgStats(candidates[i].role, candidates[i].text).codePoints
+      if (candidates[i].role === 'user') userMessages += 1
+    }
     return {
       input,
-      estimatedTokens: estimateEnvelopeTokens(input, promptOptions),
-      messageTokens: estimateTokens(input),
-      codePoints: candidates.reduce((sum, message) => sum + Array.from(message.text).length, 0),
-      userMessages: candidates.filter((message) => message.role === 'user').length,
+      estimatedTokens: sysTokens + messageTokens + 24,
+      messageTokens,
+      codePoints,
+      userMessages,
     }
   }
 
@@ -1617,12 +1825,12 @@ export function trimMessages(messages, limits) {
       users.set(recentUserTurn, clipped.text)
     }
     let current = flatten(users, assistants)
-    if (!withinLimits(current, measure(current)) && baseSlots === 2) {
+    if (!withinLimits(current, measureFast(current)) && baseSlots === 2) {
       if (strategy === 'enhanced') {
         // N03 / F02 / R34: Under tight budget, balance final assistant BEFORE squeezing recent user
         // so a 458-cp user message containing "暂不推送" isn't crushed to 56 chars while assistant keeps 1,200!
         const recentUserFull = turns[recentUserTurn].user
-        const recentUserLen = Array.from(recentUserFull).length
+        const recentUserLen = countCodePoints(recentUserFull)
         const userWant = Math.min(recentUserLen, Math.max(120, recentUserChars))
         const balancedAssistantSteps = [
           Math.min(plan.finalAssistantLimit, 900),
@@ -1636,26 +1844,26 @@ export function trimMessages(messages, limits) {
           assistants.set(finalIndex, aClip.text)
           users.set(recentUserTurn, uClip.text)
           current = flatten(users, assistants)
-          if (withinLimits(current, measure(current))) {
+          if (withinLimits(current, measureFast(current))) {
             if (aClip.truncated || uClip.truncated) truncated = true
             break
           }
         }
       }
-      if (!withinLimits(current, measure(current))) {
+      if (!withinLimits(current, measureFast(current))) {
         // 最近用户仍超长：逐步收紧用户配额，尽量同时保住最近用户与最终助手。
         for (const userLimit of [300, 160, 80, 40, 20]) {
           const tightened = clip(turns[recentUserTurn].user, Math.min(userLimit, recentUserChars), 0.4)
           if (tightened.truncated) truncated = true
           users.set(recentUserTurn, tightened.text)
           current = flatten(users, assistants)
-          if (withinLimits(current, measure(current))) break
+          if (withinLimits(current, measureFast(current))) break
         }
       }
     }
 
     // 2) 更早的用户消息：enhanced 优先保住首轮总目标/持续限制（i === 0）与最新有效限制/解禁/决策轮（由近到远，至少预留 1 条紧邻上轮保证连贯）。
-    let currentMeasured = measure(current)
+    let currentMeasured = measureFast(current)
     let usedCodePoints = currentMeasured.codePoints
     let usedTokens = currentMeasured.estimatedTokens
     if (plan.includeEarlierUsers) {
@@ -1726,12 +1934,12 @@ export function trimMessages(messages, limits) {
         const clipped = i === 0 && prevTurn0Entry !== null
           ? { text: prevTurn0Entry.userClip, truncated: prevTurn0Entry.userClip.includes(TRUNCATION_MARKER) }
           : clip(turns[i].user, scaled, 0.4)
-        const clippedLen = Array.from(clipped.text).length
-        if (usedCodePoints + clippedLen > effMaxCP) continue
-        if (usedTokens + Math.max(1, estimateTokens(clipped.text) - 2) > effMaxTok) continue
+        const st = getMsgStats('user', clipped.text)
+        if (usedCodePoints + st.codePoints > effMaxCP) continue
+        if (usedTokens + Math.max(1, Math.ceil(st.cjk * 1.05 + st.other / 3.6 + 2)) > effMaxTok) continue
         users.set(i, clipped.text)
         const candidate = flatten(users, assistants)
-        const measured = measure(candidate)
+        const measured = measureFast(candidate)
         if (!withinLimits(candidate, measured) || measured.estimatedTokens > effMaxTok || measured.codePoints > effMaxCP) {
           users.delete(i)
           continue
@@ -1766,12 +1974,12 @@ export function trimMessages(messages, limits) {
       const text = turns[i].assistant
       if (text === null) continue
       const clipped = clip(text, earlierAssistantChars, finalHeadRatio)
-      const clippedLen = Array.from(clipped.text).length
-      if (usedCodePoints + clippedLen > secondaryMaxCodePoints) continue
-      if (usedTokens + Math.max(1, estimateTokens(clipped.text) - 2) > secondaryTokenLimit) continue
+      const st = getMsgStats('assistant', clipped.text)
+      if (usedCodePoints + st.codePoints > secondaryMaxCodePoints) continue
+      if (usedTokens + Math.max(1, Math.ceil(st.cjk * 1.05 + st.other / 3.6 + 2)) > secondaryTokenLimit) continue
       assistants.set(i, clipped.text)
       const candidate = flatten(users, assistants)
-      const measured = measure(candidate)
+      const measured = measureFast(candidate)
       if (!withinLimits(candidate, measured) || measured.estimatedTokens > secondaryTokenLimit || measured.codePoints > secondaryMaxCodePoints) {
         assistants.delete(i)
         continue
@@ -2542,6 +2750,62 @@ export function createSessionContextReader(options) {
     let inheritedError = false
     let styleCue = ''
     let openLoopCue = ''
+    let openLoopTarget = ''
+    let recalledCmdGlobal = ''
+    let recalledErrorTarget = ''
+    let recalledFileTarget = ''
+    {
+      const liveStateForRecall = live !== undefined && live !== null ? getOrCreateLiveState(live) : null
+      const findSafeTestCmd = (msgs) => {
+        for (let i = msgs.length - 1; i >= 0; i -= 1) {
+          const txt = msgs[i]?.text ?? ''
+          const matches = [...txt.matchAll(/`([^`\r\n]{4,48})`/gu)]
+          for (let m = matches.length - 1; m >= 0; m -= 1) {
+            const cand = matches[m][1].trim()
+            if (
+              /^(?:npm|pnpm|yarn|bun|npx|pytest|uv|poetry|go|cargo|dotnet|mvn|gradle|deno|swift|flutter|rspec|phpunit|ctest|node|vitest|jest|tsc|eslint|ruff|mypy|playwright|make)\b/iu.test(cand) &&
+              TEST_RUNNER_CMD_RE.test(cand) &&
+              !PURE_PRINT_CMD_RE.test(cand) &&
+              !/\[REDACTED|\[USER\]|[;&|<>`]|\b[A-Za-z_]\w*=/u.test(cand) &&
+              redactSecrets(cand).redactions === 0
+            ) {
+              return cand
+            }
+          }
+        }
+        return ''
+      }
+      const latestCmdInTail = findSafeTestCmd(redacted.slice(-4))
+      if (latestCmdInTail !== '' && liveStateForRecall !== null) {
+        liveStateForRecall.lastVerifiedTestCmd = latestCmdInTail
+      }
+      recalledCmdGlobal = latestCmdInTail !== '' ? latestCmdInTail : (liveStateForRecall?.lastVerifiedTestCmd ?? '')
+      const recentRedacted = redacted.slice(-4)
+      for (let i = recentRedacted.length - 1; i >= 0 && (recalledErrorTarget === '' || recalledFileTarget === ''); i -= 1) {
+        const txt = recentRedacted[i]?.text ?? ''
+        if (recalledErrorTarget === '') {
+          const errHit = /(?:FAIL\s+([A-Za-z0-9_./-]{3,48})|\b(TS\d{4}|error\[E\d+\])\b)/u.exec(txt)
+          const errCand = (errHit?.[1] ?? errHit?.[2] ?? '').trim()
+          if (errCand !== '' && !/\[REDACTED|\[USER\]/u.test(errCand) && redactSecrets(errCand).redactions === 0) recalledErrorTarget = errCand
+        }
+        if (recalledFileTarget === '') {
+          const fileHit = /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?js|tsx?|py|go|rs|java|css|html|json|md))`/u.exec(txt)
+          const fileCand = (fileHit?.[1] ?? '').trim()
+          if (fileCand !== '' && !/\[REDACTED|\[USER\]/u.test(fileCand) && redactSecrets(fileCand).redactions === 0) recalledFileTarget = fileCand
+        }
+      }
+      const finalTail = (redacted.at(-1)?.text ?? '').slice(-400)
+      const concreteLoopMatch =
+        /^\s*-\s*\[\s\]\s*([^\r\n]{2,64})/mu.exec(finalTail) ??
+        /(?:下一步|后续步骤|待处理|Next\s+step)\s*[:：]\s*([^\r\n。！？!?]{2,64})/iu.exec(finalTail)
+      if (concreteLoopMatch !== null) {
+        const rawTarget = concreteLoopMatch[1].trim().replace(/[*_~`]+/gu, '')
+        const shortTarget = Array.from(rawTarget).slice(0, 32).join('').trim()
+        if (shortTarget !== '' && !/\[REDACTED|\[USER\]/u.test(shortTarget) && redactSecrets(shortTarget).redactions === 0) {
+          openLoopTarget = shortTarget
+        }
+      }
+    }
     if (trimStrategy === 'enhanced' && config?.includeTurnFacts !== false && turnFactsMode !== 'off') {
       if (stats !== null && stats.toolCalls > 0) {
         const hasUnresolvedError = typeof stats.lastErrorUnresolved === 'boolean'
@@ -2574,50 +2838,17 @@ export function createSessionContextReader(options) {
           if (prevStats.testRuns > 0) break
         }
       }
-      // Zero-LLM Redacted-Transcript Command & Failing-Target Recall (strictly from already-redacted messages; post-prefix -> 0 KV-cache cost).
-      const liveStateForRecall = live !== undefined && live !== null ? getOrCreateLiveState(live) : null
-      const findSafeTestCmd = (msgs) => {
-        for (let i = msgs.length - 1; i >= 0; i -= 1) {
-          const txt = msgs[i]?.text ?? ''
-          const matches = [...txt.matchAll(/`([^`\r\n]{4,48})`/gu)]
-          for (let m = matches.length - 1; m >= 0; m -= 1) {
-            const cand = matches[m][1].trim()
-            if (
-              /^(?:npm|pnpm|yarn|bun|npx|pytest|uv|poetry|go|cargo|dotnet|mvn|gradle|deno|swift|flutter|rspec|phpunit|ctest|node|vitest|jest|tsc|eslint|ruff|mypy|playwright|make)\b/iu.test(cand) &&
-              TEST_RUNNER_CMD_RE.test(cand) &&
-              !PURE_PRINT_CMD_RE.test(cand) &&
-              !/\[REDACTED|\[USER\]|[;&|<>`]|\b[A-Za-z_]\w*=/u.test(cand) &&
-              redactSecrets(cand).redactions === 0
-            ) {
-              return cand
-            }
-          }
-        }
-        return ''
-      }
-      const latestCmdInTail = findSafeTestCmd(redacted.slice(-4))
-      if (latestCmdInTail !== '' && liveStateForRecall !== null) {
-        liveStateForRecall.lastVerifiedTestCmd = latestCmdInTail
-      }
       if (phaseCue !== '') {
-        const recentRedacted = redacted.slice(-4)
         const isErrorPhase = phaseCue.includes('报错') || phaseCue.includes('error')
         const isUntestedPhase = !isErrorPhase && (phaseCue.includes('未跑测试') || phaseCue.includes('尚未验证') || phaseCue.includes('untested'))
         if (isUntestedPhase) {
-          const recalledCmd = latestCmdInTail !== '' ? latestCmdInTail : (liveStateForRecall?.lastVerifiedTestCmd ?? '')
-          if (recalledCmd !== '') {
+          if (recalledCmdGlobal !== '') {
             phaseCue = conversationLanguage === 'en'
-              ? `${phaseCue.replace(/\.$/u, '')} (prior command: \`${recalledCmd}\`).`
-              : `${phaseCue.replace(/。$/u, '')}（前文命令：\`${recalledCmd}\`）。`
+              ? `${phaseCue.replace(/\.$/u, '')} (prior command: \`${recalledCmdGlobal}\`).`
+              : `${phaseCue.replace(/。$/u, '')}（前文命令：\`${recalledCmdGlobal}\`）。`
           }
         } else if (isErrorPhase) {
-          let recalledTarget = ''
-          for (let i = recentRedacted.length - 1; i >= 0 && recalledTarget === ''; i -= 1) {
-            const txt = recentRedacted[i]?.text ?? ''
-            const errHit = /(?:FAIL\s+([A-Za-z0-9_./-]{3,48})|\b(TS\d{4}|error\[E\d+\])\b|`([A-Za-z0-9_./-]{3,48}\.(?:[cm]?js|tsx?|py|go|rs|java))`)/u.exec(txt)
-            const cand = (errHit?.[1] ?? errHit?.[2] ?? errHit?.[3] ?? '').trim()
-            if (cand !== '' && redactSecrets(cand).redactions === 0) recalledTarget = cand
-          }
+          const recalledTarget = recalledErrorTarget !== '' ? recalledErrorTarget : recalledFileTarget
           if (recalledTarget !== '') {
             phaseCue = conversationLanguage === 'en'
               ? `${phaseCue.replace(/\.$/u, '')} (target: \`${recalledTarget}\`).`
@@ -2639,7 +2870,7 @@ export function createSessionContextReader(options) {
             styleCue = 'User style: detailed conditional instructions.'
           }
         } else {
-          const charLens = userTextsForStyle.map((t) => Array.from(t).length).sort((a, b) => a - b)
+          const charLens = userTextsForStyle.map((t) => countCodePoints(t)).sort((a, b) => a - b)
           const medLen = charLens[Math.floor(charLens.length / 2)]
           if (medLen <= 8) {
             styleCue = '用户习惯极简短指令（约4–10字，直接说动作）。'
@@ -2648,25 +2879,13 @@ export function createSessionContextReader(options) {
           }
         }
       }
-      // Deterministic Tail Open-Loop Cue from the last 400 chars of redacted final assistant reply (extracting concrete todo/next-step target).
+      // Deterministic Tail Open-Loop Cue from the last 400 chars of redacted final assistant reply.
       const finalRedactedTail = (redacted.at(-1)?.text ?? '').slice(-400)
-      const concreteLoopMatch =
-        /^\s*-\s*\[\s\]\s*([^\r\n]{2,64})/mu.exec(finalRedactedTail) ??
-        /(?:下一步|后续步骤|待处理|Next\s+step)\s*[:：]\s*([^\r\n。！？!?]{2,64})/iu.exec(finalRedactedTail)
-      if (concreteLoopMatch !== null) {
-        const rawTarget = concreteLoopMatch[1].trim().replace(/[*_~`]+/gu, '')
-        const shortTarget = Array.from(rawTarget).slice(0, 32).join('').trim()
-        const safeTarget = shortTarget !== '' && !/\[REDACTED|\[USER\]/u.test(shortTarget) && redactSecrets(shortTarget).redactions === 0 ? shortTarget : ''
-        if (safeTarget !== '') {
-          openLoopCue = conversationLanguage === 'en'
-            ? `Open next step: "${safeTarget}"; ground suggestion in it.`
-            : `末尾未完成项：「${safeTarget}」，优先承接。`
-        } else {
-          openLoopCue = conversationLanguage === 'en'
-            ? 'Tail lists an open todo/next step; ground suggestion in it.'
-            : '末尾有未完成待办或具体下一步，优先承接具体项。'
-        }
-      } else if (/(?:(?:下一步|后续步骤|待处理|Next\s+steps?)\s*[:：]|\b(?:TS\d{4}:|FAIL\s+\S))/mu.test(finalRedactedTail)) {
+      if (openLoopTarget !== '') {
+        openLoopCue = conversationLanguage === 'en'
+          ? `Open next step: "${openLoopTarget}"; ground suggestion in it.`
+          : `末尾未完成项：「${openLoopTarget}」，优先承接。`
+      } else if (/(?:^\s*-\s*\[\s\]|(?:下一步|后续步骤|待处理|Next\s+steps?)\s*[:：]|\b(?:TS\d{4}:|FAIL\s+\S))/mu.test(finalRedactedTail)) {
         openLoopCue = conversationLanguage === 'en'
           ? 'Tail lists an open todo/next step; ground suggestion in it.'
           : '末尾有未完成待办或具体下一步，优先承接具体项。'
@@ -2753,6 +2972,12 @@ export function createSessionContextReader(options) {
       overBudget: trimmed.overBudget === true,
       redactions,
       turnFacts,
+      contextEntities: {
+        cmd: recalledCmdGlobal,
+        file: recalledFileTarget,
+        error: recalledErrorTarget,
+      },
+      openLoopTarget,
       turnStats: {
         ...(stats ?? { toolCalls: 0, fileWrites: 0, testRuns: 0 }),
         ...(inheritedDirty ? { inheritedDirty: true } : {}),

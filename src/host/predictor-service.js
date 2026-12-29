@@ -252,9 +252,10 @@ export function createPredictorService(options) {
    * 把它们告诉模型，避免换来换去还是同一句。
    */
   const offeredTexts = boundedMap(200)
-  /** Zero-LLM speculative turn/end pre-warm cache (context + route prepare only, max 8 sessions, 10s TTL). */
+  /** Zero-LLM speculative turn/end pre-warm cache (context reused 60s for same-turn retries; prepared handle capped at 10s for OAuth freshness). */
   const MAX_PREWARM_ENTRIES = 8
-  const PREWARM_TTL_MS = 10_000
+  const PREWARM_CONTEXT_TTL_MS = 60_000
+  const PREWARM_HANDLE_TTL_MS = 10_000
   const prewarmCache = new Map()
   const prewarmInflight = new Map()
   /** RAM-only per-session soft dismissal memory ({ key, at }, 15 min TTL, max 5 per session, cleared on dispose). */
@@ -473,7 +474,7 @@ export function createPredictorService(options) {
           ? `${resolvedRoute.provider}\u0000${resolvedRoute.model}\u0000${resolvedRoute.reasoningEffort ?? ''}`
           : ''
         // Release context immediately to any waiting manual/auto request before slow route prepare finishes!
-        emitContext({ context, expiresAt: now() + PREWARM_TTL_MS })
+        emitContext({ context, expiresAt: now() + PREWARM_CONTEXT_TTL_MS })
         let preparedHandle = null
         let route = resolvedRoute.ok === true ? resolvedRoute : null
         let modelWindow = 0
@@ -513,6 +514,7 @@ export function createPredictorService(options) {
         }
         const prepResult = preparedHandle !== null ? { preparedHandle, route, modelWindow, maxOutputTokens: callConfig.maxOutputTokens } : null
         emitPrep(prepResult)
+        const tsNow = now()
         const cached = {
           sessionId,
           turnId: anchor.turnId,
@@ -524,7 +526,8 @@ export function createPredictorService(options) {
           preparedHandle,
           route,
           modelWindow,
-          expiresAt: now() + PREWARM_TTL_MS,
+          handleExpiresAt: preparedHandle !== null ? tsNow + PREWARM_HANDLE_TTL_MS : 0,
+          expiresAt: tsNow + PREWARM_CONTEXT_TTL_MS,
         }
         prewarmCache.delete(sessionId)
         prewarmCache.set(sessionId, cached)
@@ -1008,6 +1011,28 @@ export function createPredictorService(options) {
         promptOptions: basePromptOptions,
         turnFactsMode: strat.turnFactsMode,
       })
+      if (context?.ok === true && verification.isCurrent() && !invalidated()) {
+        const tsNow = now()
+        prewarmCache.delete(request.anchor.sessionId)
+        prewarmCache.set(request.anchor.sessionId, {
+          sessionId: request.anchor.sessionId,
+          turnId: request.anchor.turnId,
+          completedEventSeq: request.anchor.completedEventSeq,
+          revision,
+          strategyKey: prewarmStrategyKey,
+          maxOutputTokens: callConfig.maxOutputTokens,
+          context,
+          preparedHandle: null,
+          route: null,
+          modelWindow: 0,
+          handleExpiresAt: 0,
+          expiresAt: tsNow + PREWARM_CONTEXT_TTL_MS,
+        })
+        while (prewarmCache.size > MAX_PREWARM_ENTRIES) {
+          prewarmCache.delete(prewarmCache.keys().next().value)
+        }
+        ensureIdleSweep()
+      }
     }
     if (timeoutSignal?.aborted && !signal?.aborted) {
       abortEager()
@@ -1101,6 +1126,7 @@ export function createPredictorService(options) {
       if (
         prewarmHit !== null &&
         prewarmHit.preparedHandle?.ok === true &&
+        (prewarmHit.handleExpiresAt ?? 0) > now() &&
         prewarmHit.maxOutputTokens === callConfig.maxOutputTokens &&
         prewarmRouteMatches(prewarmHit.route)
       ) {
@@ -1611,16 +1637,23 @@ export function createPredictorService(options) {
           }
           return out
         }
-        const tail400 = finalAssistantText.slice(-400)
-        const tailEntities = extractEntities(tail400)
-        const bodyEntities = extractEntities(finalAssistantText)
-        const matchesEntity = (candLower, ent) => {
-          if (/^[a-z0-9_.-]+$/u.test(ent)) {
-            const escaped = ent.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-            return new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, 'u').test(candLower)
+        const compileEntities = (rawSet) => {
+          const compiled = []
+          for (const ent of rawSet) {
+            if (/^[a-z0-9_.-]+$/u.test(ent)) {
+              const escaped = ent.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+              compiled.push({ ent, re: new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, 'u') })
+            } else {
+              compiled.push({ ent, re: null })
+            }
           }
-          return candLower.includes(ent)
+          return compiled
         }
+        const tail400 = finalAssistantText.slice(-400)
+        const tailEntities = compileEntities(extractEntities(tail400))
+        const bodyEntities = compileEntities(extractEntities(finalAssistantText))
+        const matchesEntity = (candLower, item) =>
+          item.re !== null ? item.re.test(candLower) : candLower.includes(item.ent)
         const turnStats = context.turnStats
         const needsTest = turnStats?.inheritedDirty === true || turnStats?.dirtyAfterLastTest === true || (turnStats?.fileWrites > 0 && turnStats?.testRuns === 0)
         const hasError = turnStats?.inheritedError === true || turnStats?.lastErrorUnresolved === true

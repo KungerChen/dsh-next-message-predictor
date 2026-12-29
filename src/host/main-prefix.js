@@ -96,8 +96,40 @@ export function buildMainPrefixRequest(input) {
     return { ok: false, reason: 'prefix-ineligible:empty-derived-messages' }
   }
 
+const TOOLS_TOKEN_CACHE = new WeakMap()
+const CONTENT_TOKEN_CACHE = new WeakMap()
+
+function estimateToolsTokens(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return 0
+  const cached = TOOLS_TOKEN_CACHE.get(tools)
+  if (cached !== undefined && cached.len === tools.length) return cached.tokens
+  let tokens
+  try { tokens = estimateTokens(JSON.stringify(tools)) } catch { tokens = 200 }
+  TOOLS_TOKEN_CACHE.set(tools, { len: tools.length, tokens })
+  return tokens
+}
+
+function estimateCachedMessageContentTokens(content) {
+  if (content !== null && typeof content === 'object') {
+    const cached = CONTENT_TOKEN_CACHE.get(content)
+    const len = Array.isArray(content) ? content.length : -1
+    if (cached !== undefined && cached.len === len) return cached.tokens
+    const tokens = estimateMessageContentTokens(content)
+    CONTENT_TOKEN_CACHE.set(content, { len, tokens })
+    return tokens
+  }
+  return estimateMessageContentTokens(content)
+}
+
+function findLastAssistant(derived) {
+  for (let i = derived.length - 1; i >= 0; i -= 1) {
+    if (derived[i]?.role === 'assistant') return derived[i]
+  }
+  return undefined
+}
+
   // Extract parent route from requestContext or final assistant message source
-  const lastAssistant = [...derived].reverse().find((m) => m?.role === 'assistant')
+  const lastAssistant = findLastAssistant(derived)
   const parentRoute = reqContext?.provider && reqContext?.model
     ? { provider: reqContext.provider, model: reqContext.model, endpoint: reqContext.endpoint }
     : lastAssistant?.source?.provider && lastAssistant?.source?.model
@@ -195,10 +227,10 @@ export function buildMainPrefixRequest(input) {
   // Cold-cache input estimate: system + tools + derived message text + tail prompt (no JSON wrapper bloat).
   let estimatedInputTokens = 24 + systemTokens + estimateTokens(tailText)
   if (Array.isArray(tools) && tools.length > 0) {
-    try { estimatedInputTokens += estimateTokens(JSON.stringify(tools)) } catch { estimatedInputTokens += 200 }
+    estimatedInputTokens += estimateToolsTokens(tools)
   }
   for (const msg of derived) {
-    estimatedInputTokens += estimateMessageContentTokens(msg.content)
+    estimatedInputTokens += estimateCachedMessageContentTokens(msg.content)
   }
 
   if (maxPrefixTokens !== undefined && (!Number.isFinite(maxPrefixTokens) || maxPrefixTokens <= 0)) {

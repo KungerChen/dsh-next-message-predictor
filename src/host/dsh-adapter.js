@@ -355,6 +355,8 @@ async function readBoundedText(request, limit) {
       /* already cancelled */
     }
   }
+  if (chunks.length === 0) return { text: '', size: 0 }
+  if (chunks.length === 1) return { text: UTF8_DECODER.decode(chunks[0]), size }
   const combined = new Uint8Array(size)
   let offset = 0
   for (const chunk of chunks) {

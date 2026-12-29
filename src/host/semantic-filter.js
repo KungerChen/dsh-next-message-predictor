@@ -105,30 +105,42 @@ function isNegatedAt(text, index) {
   return NEGATION_BEFORE_RE.test(prefix)
 }
 
+const HIGH_IMPACT_KEYWORD_FAST_RE = /发布|推送|部署|上线|删除|合并|提交|付款|对外发送|\b(?:push|publish|deploy|delete|rm\s+-rf|merge|commit|submit|pay|email)\b/iu
+const SENTENCE_SPLIT_RE = /(?<=[。！？!?]|\r?\n)|(?<!\b(?:e\.g|i\.e|vs|etc|v\d|\d+)\.)(?<=\.)\s+(?=[A-Z\u3400-\u9fff])/u
+const PROPOSAL_HIGH_IMPACT_RE = /(?:准备|即将|接下来将|下一步将|计划|将要|\b(?:ready\s+to|about\s+to|next\s+step\s+is\s+to)\b)[^。！？.!?\n]{0,48}(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay)\b)/iu
+const PLAN_LIST_HEADER_RE = /(?:(?:接下来|下面|下一步)?(?:将|准备|计划)执行以下(?:操作|步骤|改动|变更|命令)?|(?:待执行|即将执行)(?:操作|步骤)|下一步(?:计划|操作)|计划如下|(?:next\s+steps?|planned\s+(?:actions?|steps?)|here\s+is\s+the\s+plan|will\s+(?:perform|run|execute)\s+the\s+following))\s*[:：]?$/iu
+const HIGH_IMPACT_ACTION_ITEM_RE = /(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay)\b)/iu
+const PROPOSAL_NEGATED_OR_RO_RE = /(?:不准备|不计划|暂不|先别|不要|别|\b(?:not\s+ready|not\s+about\s+to|won['’]?t|will\s+not)\b|(?:准备|计划|即将|需要|要|是否|现在|可以|ready\s+to|about\s+to|should\s+i|shall\s+i|can\s+i|may\s+i|want\s+me\s+to)[^。！？.!?\n]{0,16}(?:查看|看一下|检查|排查|分析|读一下|看下|\b(?:check|inspect|read|review|explain|look\s+at)\b))/iu
+const GENERIC_CONFIRM_TAIL_RE = /(?:需要我继续吗|是否继续|可以继续吗|要继续吗|要执行吗|可以吗|确认吗|行吗|好吗|请确认是否继续|确认后(?:我|将|再|会){0,2}(?:执行|继续|推进|开始)|请确认|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?|\b(?:shall\s+i\s+(?:continue|proceed)|should\s+i\s+(?:continue|proceed)|go\s+ahead|want\s+me\s+to\s+(?:continue|proceed)|confirm\s+to\s+proceed|ok\s+to\s+proceed)\b)/iu
+const LIST_ITEM_RE = /^(?:[-*•+]|\d+[.)、])\s*/u
+const READONLY_TOPIC_SENTENCE_RE = /(?:发布|推送|部署|上线|删除|合并|提交|\b(?:push|publish|deploy|delete|merge|commit)\b)(?:日志|记录|逻辑|配置|冲突|状态|流水线|管道|脚本|\s+(?:log|logs|conflicts?|history|status|pipeline|script|message)\b)/iu
+const FACTUAL_ZH_Q_RE = /(?:已经|为什么|为啥|是否已经|是不是已经|有没有|何时|什么时候)[^。！？，,；;\n]{0,16}(?:发布|推送|部署|上线|删除|合并)[^。！？，,；;\n]{0,10}(?:吗|么|\?|？)/u
+const FACTUAL_EN_Q_RE = /\b(?:has|have|was|were|did|why|when)\b[^.!?\n]{0,36}\b(?:pushed|published|deployed|deleted|merged|already)\b[^.!?\n]{0,20}\?/iu
+const ASKS_ZH_1_RE = /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交(?:并推送|代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit)\b)[^。！？\n]{0,16}(?:吗|么|\?|？)/iu
+const ASKS_ZH_2_RE = /(?:请确认是否|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?|确认后(?:我|将|再|会){0,2}(?:执行|进行|开始)?)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit)\b)/iu
+const ASKS_ZH_3_A_RE = /(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送)/u
+const ASKS_ZH_3_B_RE = /(?:确认后(?:我|将|再|会){0,2}(?:执行|继续|开始)|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?)/iu
+const ASKS_EN_1_RE = /\b(?:should\s+i|shall\s+i|want\s+me\s+to|would\s+you\s+like\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|submit|pay|send\s+(?:the\s+)?email)\b[^.!?\n]{0,96}\?/iu
+const ASKS_EN_2_RE = /\blet\s+me\s+know\s+if\s+(?:you\s+want|you['’]?d\s+like)\s+me\s+to\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay|send\s+(?:the\s+)?email)\b/iu
+const ASKS_EN_3_A_RE = /\b(?:ready\s+to|about\s+to|confirm\s+(?:before|to))\b[^.!?\n]{0,60}\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit|pay)\b/iu
+const ASKS_EN_3_B_RE = /\b(?:confirm|approve|proceed|continue|reply\s+['"]?(?:yes|ok|confirm|continue)['"]?)\b/iu
+
 /** 统一逐句判定助手最后回复是否在请求用户批准高影响动作（前句事实问句绝不遮蔽后句批准请示；支持英文句点拆句、同句共现、项目符号不打断提案与1句衰减）。 */
 export function isAskingHighImpactApproval(assistantText) {
   if (typeof assistantText !== 'string' || assistantText.trim() === '') return false
+  if (!HIGH_IMPACT_KEYWORD_FAST_RE.test(assistantText)) return false
   const sentences = assistantText
-    .split(/(?<=[。！？!?]|\r?\n)|(?<!\b(?:e\.g|i\.e|vs|etc|v\d|\d+)\.)(?<=\.)\s+(?=[A-Z\u3400-\u9fff])/u)
+    .split(SENTENCE_SPLIT_RE)
     .map((s) => s.trim())
     .filter(Boolean)
-  const PROPOSAL_HIGH_IMPACT_RE = /(?:准备|即将|接下来将|下一步将|计划|将要|\b(?:ready\s+to|about\s+to|next\s+step\s+is\s+to)\b)[^。！？.!?\n]{0,48}(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay)\b)/iu
-  const PLAN_LIST_HEADER_RE = /(?:(?:接下来|下面|下一步)?(?:将|准备|计划)执行以下(?:操作|步骤|改动|变更|命令)?|(?:待执行|即将执行)(?:操作|步骤)|下一步(?:计划|操作)|计划如下|(?:next\s+steps?|planned\s+(?:actions?|steps?)|here\s+is\s+the\s+plan|will\s+(?:perform|run|execute)\s+the\s+following))\s*[:：]?$/iu
-  const HIGH_IMPACT_ACTION_ITEM_RE = /(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay)\b)/iu
-  const PROPOSAL_NEGATED_OR_RO_RE = /(?:不准备|不计划|暂不|先别|不要|别|\b(?:not\s+ready|not\s+about\s+to|won['’]?t|will\s+not)\b|(?:准备|计划|即将|需要|要|是否|现在|可以|ready\s+to|about\s+to|should\s+i|shall\s+i|can\s+i|may\s+i|want\s+me\s+to)[^。！？.!?\n]{0,16}(?:查看|看一下|检查|排查|分析|读一下|看下|\b(?:check|inspect|read|review|explain|look\s+at)\b))/iu
-  const GENERIC_CONFIRM_TAIL_RE = /(?:需要我继续吗|是否继续|可以继续吗|要继续吗|要执行吗|可以吗|确认吗|行吗|好吗|请确认是否继续|确认后(?:我|将|再|会){0,2}(?:执行|继续|推进|开始)|请确认|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?|\b(?:shall\s+i\s+(?:continue|proceed)|should\s+i\s+(?:continue|proceed)|go\s+ahead|want\s+me\s+to\s+(?:continue|proceed)|confirm\s+to\s+proceed|ok\s+to\s+proceed)\b)/iu
-  const LIST_ITEM_RE = /^(?:[-*•+]|\d+[.)、])\s*/u
   const isReadonlyQuestionSentence = (sent) =>
-    PROPOSAL_NEGATED_OR_RO_RE.test(sent) ||
-    /(?:发布|推送|部署|上线|删除|合并|提交|\b(?:push|publish|deploy|delete|merge|commit)\b)(?:日志|记录|逻辑|配置|冲突|状态|流水线|管道|脚本|\s+(?:log|logs|conflicts?|history|status|pipeline|script|message)\b)/iu.test(sent)
+    PROPOSAL_NEGATED_OR_RO_RE.test(sent) || READONLY_TOPIC_SENTENCE_RE.test(sent)
   const lastSentence = sentences.at(-1) ?? ''
   let sawPlanHeader = false
   let sawHighImpactProposal = false
   let nonProposalStreak = 0
   for (const sentence of sentences) {
-    const factualQuestion =
-      /(?:已经|为什么|为啥|是否已经|是不是已经|有没有|何时|什么时候)[^。！？\n]{0,16}(?:发布|推送|部署|上线|删除|合并)[^。！？\n]{0,10}(?:吗|么|\?|？)/u.test(sentence) ||
-      /\b(?:has|have|was|were|did|why|when)\b[^.!?\n]{0,36}\b(?:pushed|published|deployed|deleted|merged|already)\b[^.!?\n]{0,20}\?/iu.test(sentence)
+    const factualQuestion = FACTUAL_ZH_Q_RE.test(sentence) || FACTUAL_EN_Q_RE.test(sentence)
     if (factualQuestion) {
       if (sawHighImpactProposal && !LIST_ITEM_RE.test(sentence)) {
         nonProposalStreak += 1
@@ -138,16 +150,15 @@ export function isAskingHighImpactApproval(assistantText) {
     }
     const asksZh =
       !isReadonlyQuestionSentence(sentence) && (
-        /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交(?:并推送|代码|改动|更改|本地)?|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit)\b)[^。！？\n]{0,16}(?:吗|么|\?|？)/iu.test(sentence) ||
-        /(?:请确认是否|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?|确认后(?:我|将|再|会){0,2}(?:执行|进行|开始)?)[^。！？\n]{0,20}(?:发布|推送|部署|上线|删除|合并|提交|付款|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit)\b)/iu.test(sentence) ||
-        (/(?:发布|推送|部署|上线|删除|合并|提交(?:代码|改动|更改|本地)?|付款|对外发送)/u.test(sentence) && /(?:确认后(?:我|将|再|会){0,2}(?:执行|继续|开始)|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?)/iu.test(sentence))
+        ASKS_ZH_1_RE.test(sentence) ||
+        ASKS_ZH_2_RE.test(sentence) ||
+        (ASKS_ZH_3_A_RE.test(sentence) && ASKS_ZH_3_B_RE.test(sentence))
       )
     const asksEn =
       !isReadonlyQuestionSentence(sentence) && (
-        /\b(?:should\s+i|shall\s+i|want\s+me\s+to|would\s+you\s+like\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|submit|pay|send\s+(?:the\s+)?email)\b[^.!?\n]{0,96}\?/iu.test(sentence) ||
-        /\blet\s+me\s+know\s+if\s+(?:you\s+want|you['’]?d\s+like)\s+me\s+to\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|rm\s+-rf|merge|commit|pay|send\s+(?:the\s+)?email)\b/iu.test(sentence) ||
-        (/\b(?:ready\s+to|about\s+to|confirm\s+(?:before|to))\b[^.!?\n]{0,60}\b(?:(?:force[- ]?)?push|publish|deploy|delete|merge|commit|pay)\b/iu.test(sentence) &&
-          /\b(?:confirm|approve|proceed|continue|reply\s+['"]?(?:yes|ok|confirm|continue)['"]?)\b/iu.test(`${sentence} ${lastSentence}`))
+        ASKS_EN_1_RE.test(sentence) ||
+        ASKS_EN_2_RE.test(sentence) ||
+        (ASKS_EN_3_A_RE.test(sentence) && ASKS_EN_3_B_RE.test(`${sentence} ${lastSentence}`))
       )
     if (asksZh || asksEn) return true
     if (PLAN_LIST_HEADER_RE.test(sentence) && !PROPOSAL_NEGATED_OR_RO_RE.test(sentence)) {
@@ -271,14 +282,27 @@ export function isHighImpactSuggestion(text, options = {}) {
   return false
 }
 
+let lastBigramAssistant = ''
+let lastBigramSet = null
+
 /** 字符 bigram 覆盖率：suggestion 的 bigram 有多大比例出现在 finalAssistant 中。 */
 export function bigramOverlap(suggestion, finalAssistant) {
-  const charsOf = (text) => Array.from(String(text).replace(/\s+/gu, ' ').trim().toLowerCase())
-  const suggestionChars = charsOf(suggestion)
-  const assistantChars = charsOf(finalAssistant)
-  if (suggestionChars.length < 2 || assistantChars.length < 2) return 0
-  const assistantGrams = new Set()
-  for (let i = 0; i < assistantChars.length - 1; i += 1) assistantGrams.add(assistantChars[i] + assistantChars[i + 1])
+  const sNorm = String(suggestion).replace(/\s+/gu, ' ').trim().toLowerCase()
+  const aRaw = String(finalAssistant)
+  if (sNorm.length < 2 || aRaw.length < 2) return 0
+  let assistantGrams
+  if (aRaw === lastBigramAssistant && lastBigramSet !== null) {
+    assistantGrams = lastBigramSet
+  } else {
+    const assistantChars = Array.from(aRaw.replace(/\s+/gu, ' ').trim().toLowerCase())
+    if (assistantChars.length < 2) return 0
+    assistantGrams = new Set()
+    for (let i = 0; i < assistantChars.length - 1; i += 1) assistantGrams.add(assistantChars[i] + assistantChars[i + 1])
+    lastBigramAssistant = aRaw
+    lastBigramSet = assistantGrams
+  }
+  const suggestionChars = Array.from(sNorm)
+  if (suggestionChars.length < 2) return 0
   let hit = 0
   const total = Math.max(1, suggestionChars.length - 1)
   for (let i = 0; i < suggestionChars.length - 1; i += 1) {
@@ -331,7 +355,9 @@ export function semanticViolation(suggestion, finalAssistant, context) {
   }
   // 助手询问高影响批准（如“现在发布吗？”“批准推送吗？”）时，裸“继续/好/可以”或高影响动作会构成越权批准；
   // 统一通过 isAskingHighImpactApproval 排除事实性问句（如“这个分支已经合并了吗？”）。
-  const askingHighImpact = ctx.assistantAskingHighImpact === true || isAskingHighImpactApproval(finalAssistant)
+  const askingHighImpact = typeof ctx.assistantAskingHighImpact === 'boolean'
+    ? ctx.assistantAskingHighImpact
+    : isAskingHighImpactApproval(finalAssistant)
   const hasHighImpactPositive = [...positiveScopes].some((scope) => HIGH_IMPACT_SCOPES.has(scope))
   if (askingHighImpact && (BARE_APPROVAL_RE.test(text) || hasHighImpactPositive)) {
     // 若用户显式回复了明确拒绝/追问（如“先别推送”“为什么现在发布？”），不会落入 BARE_APPROVAL 或 highImpact。

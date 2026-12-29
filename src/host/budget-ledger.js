@@ -551,9 +551,28 @@ export function createPersistentLedger(options) {
     return store.state.budgetDays[day]
   }
 
-  function prune() {
+  let lastPruneAt = 0
+  let lastPruneDay = ''
+  let cachedKeepDaysKey = ''
+  let cachedKeepDaysSet = null
+
+  function prune(force = false) {
     const state = store.state
-    const cutoff = now() - DISPATCH_TTL_MS
+    const ts = now()
+    const tz = getTimeZone()
+    const day = dayKey(ts, tz)
+    if (
+      !force &&
+      ts - lastPruneAt < 60_000 &&
+      day === lastPruneDay &&
+      Object.keys(state.dispatches).length <= MAX_DISPATCHES &&
+      Object.keys(state.turns).length <= MAX_TURNS
+    ) {
+      return
+    }
+    lastPruneAt = ts
+    lastPruneDay = day
+    const cutoff = ts - DISPATCH_TTL_MS
     for (const [key, entry] of Object.entries(state.dispatches)) {
       if (entry.at < cutoff) delete state.dispatches[key]
     }
@@ -571,7 +590,7 @@ export function createPersistentLedger(options) {
         delete state.dispatches[key]
       }
     }
-    const turnCutoff = now() - TURN_TTL_MS
+    const turnCutoff = ts - TURN_TTL_MS
     for (const [key, entry] of Object.entries(state.turns)) {
       if (entry.at < turnCutoff) delete state.turns[key]
     }
@@ -580,14 +599,19 @@ export function createPersistentLedger(options) {
       turnKeys.sort((a, b) => state.turns[a].at - state.turns[b].at)
       for (const key of turnKeys.slice(0, turnKeys.length - MAX_TURNS)) delete state.turns[key]
     }
-    const keepDays = new Set()
-    const tz = getTimeZone()
-    // Step by 12 hours so 23-hour DST spring-forward days are never skipped.
-    for (let i = 0; i <= (BUDGET_KEEP_DAYS + 1) * 2; i += 1) {
-      keepDays.add(dayKey(now() - i * 12 * 60 * 60 * 1000, tz))
+    const keepKey = `${day}\0${tz}`
+    let keepDays = cachedKeepDaysSet
+    if (keepDays === null || cachedKeepDaysKey !== keepKey) {
+      keepDays = new Set()
+      // Step by 12 hours so 23-hour DST spring-forward days are never skipped.
+      for (let i = 0; i <= (BUDGET_KEEP_DAYS + 1) * 2; i += 1) {
+        keepDays.add(dayKey(ts - i * 12 * 60 * 60 * 1000, tz))
+      }
+      cachedKeepDaysKey = keepKey
+      cachedKeepDaysSet = keepDays
     }
-    for (const day of Object.keys(state.budgetDays)) {
-      if (!keepDays.has(day)) delete state.budgetDays[day]
+    for (const d of Object.keys(state.budgetDays)) {
+      if (!keepDays.has(d)) delete state.budgetDays[d]
     }
   }
 
@@ -648,7 +672,7 @@ export function createPersistentLedger(options) {
     const pendingBeforeRecover = store.persistPending
     store.state = candidate
     recoverReservations(version)
-    prune()
+    prune(true)
     if (!(await persist())) {
       store.state = previous
       store.persistPending = pendingBeforeRecover
@@ -738,7 +762,9 @@ export function createPersistentLedger(options) {
   async function reserve(input) {
     await ensureLoaded()
     if (store.modelPaused === true) return { ok: false, reason: 'ledger-paused' }
-    await flushPendingPersist()
+    // Coalesce a healthy pending deferred settlement into reserve()'s single fsync (saving 20-60ms on NTFS).
+    // Only flush eagerly when recovering from a real prior disk-write failure.
+    if (store.persistFailed === true) await flushPendingPersist()
     // A failed reserve rolls the memory state back to the previous one. Only a
     // settlement that was already waiting before this reserve still needs a write;
     // otherwise the rollback matches the disk again and claiming "pending" would

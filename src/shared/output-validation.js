@@ -11,9 +11,12 @@ const GRAPHEME_SEGMENTER =
     ? new Intl.Segmenter('zh', { granularity: 'grapheme' })
     : null
 
+const SIMPLE_GRAPHEME_RE = /^[\u0020-\u007E\u3000-\u30FF\u3400-\u9FFF\uAC00-\uD7A3\uFF00-\uFFEF]*$/u
+
 /** Count user-visible grapheme clusters (never split emoji or CJK extensions). */
 export function countGraphemes(text) {
   if (typeof text !== 'string' || text === '') return 0
+  if (SIMPLE_GRAPHEME_RE.test(text)) return text.length
   if (GRAPHEME_SEGMENTER !== null) {
     let count = 0
     for (const _ of GRAPHEME_SEGMENTER.segment(text)) count += 1
@@ -192,7 +195,7 @@ export function validateSuggestionText(raw, options) {
   // A long payload is rejected, never truncated: truncation can cut a negation,
   // an object, or a qualifier out of the candidate.
   if (countGraphemes(text) > maxGraphemes) return { ok: false, reason: 'too-long' }
-  if (utf8ByteLength(text) > 4096) {
+  if (text.length > 1024 && utf8ByteLength(text) > 4096) {
     return { ok: false, reason: 'too-many-bytes' }
   }
   return { ok: true, text }

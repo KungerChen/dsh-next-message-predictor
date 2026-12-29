@@ -542,7 +542,10 @@ export function createResultsLog(options) {
   function append(record) {
     store.queue = store.queue
       .then(async () => {
-        await mkdir(dir, { recursive: true })
+        if (!store.dirReady) {
+          await mkdir(dir, { recursive: true })
+          store.dirReady = true
+        }
         const ts = now()
         const writtenObj = { t: ts, ...record }
         const line = `${JSON.stringify(writtenObj)}\n`
@@ -554,7 +557,18 @@ export function createResultsLog(options) {
           return
         }
         // Full 465ms exponential backoff on transient Windows file locks (AV scan / concurrent reader).
-        await appendFileWithRetry(filePath, line, 'utf8')
+        try {
+          await appendFileWithRetry(filePath, line, 'utf8')
+        } catch (err) {
+          if (err?.code === 'ENOENT') {
+            store.dirReady = false
+            await mkdir(dir, { recursive: true })
+            store.dirReady = true
+            await appendFileWithRetry(filePath, line, 'utf8')
+          } else {
+            throw err
+          }
+        }
         store.bytes = Math.max(0, store.bytes) + lineBytes
         store.writeCount += 1
         if (store.agg !== null) {
