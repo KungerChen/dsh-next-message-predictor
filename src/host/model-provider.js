@@ -250,8 +250,11 @@ export function createModelProvider(deps) {
     //         3=after ':' expect value start, 4=reading value, 5=after value expect '}' (reject ',')
     let rootState = 0
     let rootKeyBuf = ''
+    let rootKeyHasEsc = false
     let rootKeyIsMulti = false
     let rootValStart = ''
+    let rootArrayDepth = 0
+    let fenceWsPos = -1
     const allowMulti = call.allowMulti === true
     const checkStreamValidity = () => {
       if (text.length > MAX_STREAM_CHARS) return 'output-response-too-large'
@@ -275,10 +278,10 @@ export function createModelProvider(deps) {
             return 'output-invalid-json'
           }
           let afterPos = scanPos + nl + 1
+          fenceWsPos = afterPos
           while (afterPos < text.length && /\s/u.test(text[afterPos])) afterPos += 1
-          if (afterPos >= text.length) {
-            return afterPos - (scanPos + nl + 1) > 128 ? 'output-invalid-json' : ''
-          }
+          if (afterPos - fenceWsPos > 128) return 'output-invalid-json'
+          if (afterPos >= text.length) return ''
           if (text[afterPos] !== '{') {
             return text.length - afterPos >= 8 ? 'output-invalid-json' : ''
           }
@@ -301,6 +304,7 @@ export function createModelProvider(deps) {
             if (scanEsc) {
               scanEsc = false
               if (scanDepth === 1 && rootState === 1) {
+                rootKeyHasEsc = true
                 if (rootKeyBuf.length >= 32) return 'output-unexpected-fields'
                 rootKeyBuf += ch
               }
@@ -309,15 +313,20 @@ export function createModelProvider(deps) {
             } else if (ch === '"') {
               scanInStr = false
               if (scanDepth === 1 && rootState === 1) {
-                if (rootKeyBuf === 'suggestion') {
+                if (rootKeyHasEsc) {
+                  // Defer unicode-escaped root keys (e.g. "\u0073uggestion") to JSON.parse after stream ends.
+                  rootKeyIsMulti = allowMulti
+                  rootState = 2
+                } else if (rootKeyBuf === 'suggestion') {
                   rootKeyIsMulti = false
+                  rootState = 2
                 } else if (allowMulti && rootKeyBuf === 'suggestions') {
                   rootKeyIsMulti = true
+                  rootState = 2
                 } else {
                   return 'output-unexpected-fields'
                 }
-                rootState = 2
-              } else if (scanDepth === 1 && rootState === 4 && rootValStart === '"') {
+              } else if (scanDepth === 1 && rootState === 4 && rootValStart === '"' && rootArrayDepth === 0) {
                 rootState = 5
               }
             } else if (scanDepth === 1 && rootState === 1) {
@@ -327,8 +336,7 @@ export function createModelProvider(deps) {
           } else if (scanDepth === 1) {
             if (rootState === 0) {
               if (/\s/u.test(ch)) continue
-              if (ch === '"') { scanInStr = true; rootKeyBuf = ''; rootState = 1 }
-              else if (ch === '{') { scanDepth += 1 }
+              if (ch === '"') { scanInStr = true; rootKeyBuf = ''; rootKeyHasEsc = false; rootState = 1 }
               else if (ch === '}') { scanDepth = 0; scanClosedAt = scanPos; scanPos += 1; break }
               else return 'output-invalid-json'
             } else if (rootState === 2) {
@@ -337,10 +345,17 @@ export function createModelProvider(deps) {
               else return 'output-invalid-json'
             } else if (rootState === 3) {
               if (/\s/u.test(ch)) continue
-              if (rootKeyIsMulti) {
+              if (rootKeyHasEsc) {
+                rootValStart = ch
+                rootState = 4
+                rootArrayDepth = ch === '[' ? 1 : 0
+                if (ch === '"') scanInStr = true
+                else if (ch === '{') scanDepth += 1
+              } else if (rootKeyIsMulti) {
                 if (ch === '[' || ch === 'n') {
                   rootValStart = ch
                   rootState = 4
+                  rootArrayDepth = ch === '[' ? 1 : 0
                 } else {
                   return 'output-suggestion-not-string'
                 }
@@ -355,17 +370,28 @@ export function createModelProvider(deps) {
               }
             } else if (rootState === 4) {
               if (ch === '}') {
+                if (rootValStart === '[' && rootArrayDepth > 0) return 'output-invalid-json'
                 // Closing brace ends scalar null value cleanly (never early-abort {"suggestion":null} before finish/usage).
                 scanDepth = 0
                 scanClosedAt = scanPos
                 scanPos += 1
                 break
               }
-              if (rootValStart === '[' && ch === ']') {
-                rootState = 5
+              if (rootValStart === '[') {
+                if (ch === '[') {
+                  rootArrayDepth += 1
+                } else if (ch === ']') {
+                  rootArrayDepth -= 1
+                  if (rootArrayDepth === 0) rootState = 5
+                } else if (ch === '"') {
+                  scanInStr = true
+                } else if (ch === '{') {
+                  scanDepth += 1
+                }
               } else if (rootValStart === 'n') {
                 if (ch === ',') return 'output-unexpected-fields'
                 if (/\s/u.test(ch)) rootState = 5
+                else if (!/[ul]/u.test(ch)) return 'output-invalid-json'
               } else if (ch === '"') {
                 scanInStr = true
               } else if (ch === '{') {

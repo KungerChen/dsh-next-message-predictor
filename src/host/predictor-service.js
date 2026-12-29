@@ -258,6 +258,26 @@ export function createPredictorService(options) {
   const anchorIndexKey = (anchor) => `${anchor.sessionId}\u0000${anchor.branchEpoch}\u0000${anchor.turnId}\u0000${anchor.completedEventSeq}`
   /** H5: Lightweight per-session habit-phrase cache (cleared on invalidateSession / config change / dispose). */
   const habitCacheBySession = boundedMap(32)
+  /** Rolling per-route latency ring (max 9 samples per provider\0model\0effort) to skip provisional flash on fast routes (<450ms). */
+  const routeLatencyRing = boundedMap(16)
+  const recordRouteLatency = (routeObj, effort, ms) => {
+    if (!Number.isFinite(ms) || ms < 0) return
+    const key = `${routeObj?.provider ?? ''}\u0000${routeObj?.model ?? ''}\u0000${effort ?? ''}`
+    let ring = routeLatencyRing.get(key)
+    if (ring === undefined) {
+      ring = []
+      routeLatencyRing.set(key, ring)
+    }
+    ring.push(ms)
+    if (ring.length > 9) ring.shift()
+  }
+  const isCurrentRouteFast = () => {
+    const key = `${lastRoute?.provider ?? ''}\u0000${lastRoute?.model ?? ''}\u0000${lastRoute?.reasoningEffort ?? ''}`
+    const ring = routeLatencyRing.get(key)
+    if (ring === undefined || ring.length < 3) return false
+    const sorted = [...ring].sort((a, b) => a - b)
+    return sorted[sorted.length >> 1] < 450
+  }
   const indexCacheKey = (cacheKey, trigger) => {
     const parts = cacheKey.split('\u0000')
     if (parts.length < 4) return
@@ -595,6 +615,7 @@ export function createPredictorService(options) {
         const tsNow = now()
         const cached = {
           sessionId,
+          branchEpoch: anchor.branchEpoch,
           turnId: anchor.turnId,
           completedEventSeq: anchor.completedEventSeq,
           revision: rev,
@@ -681,7 +702,8 @@ export function createPredictorService(options) {
 
   function cacheOffer(cacheKey, offer, trigger = '') {
     resultCache.set(cacheKey, offer)
-    const inferredTrigger = trigger !== '' ? trigger : (cacheKey.includes('\u0000auto\u0000') ? 'auto' : 'manual')
+    const keyParts = cacheKey.split('\u0000')
+    const inferredTrigger = trigger !== '' ? trigger : (keyParts[4] === 'auto' ? 'auto' : 'manual')
     indexCacheKey(cacheKey, inferredTrigger)
     if (resultCache.size > MAX_RESULT_CACHE) {
       const oldest = resultCache.keys().next().value
@@ -713,19 +735,39 @@ export function createPredictorService(options) {
     if (resultCache.size === 0 || anchor == null) return undefined
     const bucket = cachedKeysByAnchor.get(anchorIndexKey(anchor))
     if (bucket === undefined) return undefined
-    const pauseRev = snap?.pauseRevision ?? 0
-    const turnRev = snap?.turnRevision ?? 0
+    const pauseRev = String(snap?.pauseRevision ?? 0)
+    const turnRev = String(snap?.turnRevision ?? 0)
+    const revStr = String(revision)
+    const curMode = providerMode(effective.config)
+    const curStrat = activeStrategy(effective.config)
+    const curMp = curStrat.mainPrefixEnabled ? 'mp1' : 'mp0'
+    const keyMatchesCurrent = (key) => {
+      const parts = key.split('\u0000')
+      const len = parts.length
+      if (len < 16) return false
+      return (
+        parts[len - 2] === turnRev &&
+        parts[len - 3] === pauseRev &&
+        parts[len - 4] === curMode &&
+        parts[len - 5] === curMp &&
+        parts[len - 6] === String(curStrat.turnFactsMode) &&
+        parts[len - 7] === String(curStrat.trimStrategy) &&
+        parts[len - 8] === String(curStrat.maxPromptChars) &&
+        parts[len - 9] === String(curStrat.promptVariant) &&
+        parts[len - 10] === PROMPT_VERSION &&
+        parts[len - 11] === revStr
+      )
+    }
     let bestManual = undefined
     let bestManualAttempt = -1
     for (const key of bucket.manualKeys) {
       const found = cachedOffer(key)
       if (found === undefined || found.kind !== RESULT_OFFER || found.expiresAt <= now()) continue
-      // Verify sessionVersion revision suffix matches if present in key, and pick highest manual attempt.
-      const expectedCheck = `\u0000${pauseRev}\u0000${turnRev}\u0000`
-      if (!key.includes(expectedCheck)) continue
-      const attemptMatch = /\u0000r(\d)\u0000/u.exec(key)
-      const attemptNum = attemptMatch !== null ? Number(attemptMatch[1]) : 0
-      if (attemptNum >= bestManualAttempt) {
+      if (!keyMatchesCurrent(key)) continue
+      const parts = key.split('\u0000')
+      const attemptPart = parts[5] ?? ''
+      const attemptNum = attemptPart.length === 2 && attemptPart[0] === 'r' ? Number(attemptPart[1]) : 0
+      if (Number.isInteger(attemptNum) && attemptNum >= bestManualAttempt) {
         bestManualAttempt = attemptNum
         bestManual = found
       }
@@ -733,11 +775,8 @@ export function createPredictorService(options) {
     if (bestManual !== undefined) return { offer: bestManual, trigger: 'manual' }
     if (allowAuto && bucket.autoKey !== '') {
       const autoFound = cachedOffer(bucket.autoKey)
-      if (autoFound !== undefined && autoFound.kind === RESULT_OFFER && autoFound.expiresAt > now()) {
-        const expectedCheck = `\u0000${pauseRev}\u0000${turnRev}\u0000`
-        if (bucket.autoKey.includes(expectedCheck)) {
-          return { offer: autoFound, trigger: 'auto' }
-        }
+      if (autoFound !== undefined && autoFound.kind === RESULT_OFFER && autoFound.expiresAt > now() && keyMatchesCurrent(bucket.autoKey)) {
+        return { offer: autoFound, trigger: 'auto' }
       }
     }
     return undefined
@@ -852,26 +891,35 @@ export function createPredictorService(options) {
     if (config.habitSuggestions === true) {
       let habits = []
       if (Array.isArray(fullMessages)) {
-        // H5: cache habit extraction per session across same-length/same-boundary message arrays.
+        // H5: cache habit extraction per session across branchEpoch + rolling FNV-1a over ALL user messages.
         const msgCount = fullMessages.length
-        let firstUserText = ''
-        let lastUserText = ''
+        const branchEpoch = request.anchor?.branchEpoch ?? ''
+        let userHash = 0x811c9dc5
+        let userCount = 0
         for (let i = 0; i < msgCount; i += 1) {
           const m = fullMessages[i]
           if (m?.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '') {
-            if (firstUserText === '') firstUserText = m.text
-            lastUserText = m.text
+            userCount += 1
+            const t = m.text
+            for (let j = 0; j < t.length; j += 1) {
+              userHash ^= t.charCodeAt(j)
+              userHash = Math.imul(userHash, 0x01000193)
+            }
+            userHash ^= 0xff
+            userHash = Math.imul(userHash, 0x01000193)
           }
         }
+        const userDigest = userHash >>> 0
         const cachedH = typeof sid === 'string' && sid !== '' ? habitCacheBySession.get(sid) : undefined
         if (
           cachedH !== undefined &&
+          cachedH.branchEpoch === branchEpoch &&
           cachedH.msgCount === msgCount &&
+          cachedH.userCount === userCount &&
+          cachedH.userDigest === userDigest &&
           cachedH.minCount === config.habitMinCount &&
           cachedH.maxGraphemes === config.maxSuggestionGraphemes &&
-          cachedH.lang === (ctx.conversationLanguage ?? '') &&
-          cachedH.firstUserText === firstUserText &&
-          cachedH.lastUserText === lastUserText
+          cachedH.lang === (ctx.conversationLanguage ?? '')
         ) {
           habits = cachedH.habits
         } else {
@@ -885,12 +933,13 @@ export function createPredictorService(options) {
           })
           if (typeof sid === 'string' && sid !== '') {
             habitCacheBySession.set(sid, {
+              branchEpoch,
               msgCount,
+              userCount,
+              userDigest,
               minCount: config.habitMinCount,
               maxGraphemes: config.maxSuggestionGraphemes,
               lang: ctx.conversationLanguage ?? '',
-              firstUserText,
-              lastUserText,
               habits,
             })
           }
@@ -926,11 +975,16 @@ export function createPredictorService(options) {
     }
     const rawPinned = Array.isArray(config.pinnedPhrases) ? config.pinnedPhrases : []
     // Expand dynamic context-variable macros (`{cmd}`, `{file}`, `{error}`), silently skipping unresolved macros.
+    // Macro-expanded phrases incorporate model/turn context entities, so tag them SOURCE_CONTEXT (strictly zero-send).
     const expandedPinned = []
+    const macroExpandedTexts = new Set()
     for (const rawPhrase of rawPinned) {
       if (typeof rawPhrase !== 'string') continue
       const expanded = expandPinnedMacro(rawPhrase, ctx.contextEntities)
-      if (expanded !== '') expandedPinned.push(expanded)
+      if (expanded !== '') {
+        expandedPinned.push(expanded)
+        if (expanded !== rawPhrase) macroExpandedTexts.add(expanded)
+      }
     }
     // Language-, workflow-, affinity-, and dismissal-aware pinned phrase reranking (preserves user order in Chinese chats so English CLI pins like `npm run check` stay in place).
     const lang = ctx.conversationLanguage === 'en' ? 'en' : ctx.conversationLanguage === 'zh' ? 'zh' : ''
@@ -950,7 +1004,7 @@ export function createPredictorService(options) {
           .sort((a, b) => b.score - a.score || a.idx - b.idx)
           .map((entry) => entry.text)
       : expandedPinned
-    for (const text of rankedPinned) add(text, SOURCE_PINNED)
+    for (const text of rankedPinned) add(text, macroExpandedTexts.has(text) ? SOURCE_CONTEXT : SOURCE_PINNED)
     // Zero-latency contextual instant follow-ups fill remaining slots behind explicit user habits & pins
     // (and lead automatically when the user has no pins/habits); strictly gated on evidenceStatus === 'readable'.
     if (out.length < LOCAL_PHRASES_MAX && ctx.evidenceStatus === 'readable') {
@@ -1197,6 +1251,7 @@ export function createPredictorService(options) {
         prewarmCache.delete(request.anchor.sessionId)
         prewarmCache.set(request.anchor.sessionId, {
           sessionId: request.anchor.sessionId,
+          branchEpoch: request.anchor.branchEpoch,
           turnId: request.anchor.turnId,
           completedEventSeq: request.anchor.completedEventSeq,
           revision,
@@ -1661,6 +1716,7 @@ export function createPredictorService(options) {
     })
     if (outcome.kind === 'raw') {
       lastRoute = { ...route, reasoningEffort: outcome.effort }
+      recordRouteLatency(route, outcome.effort, elapsedMs)
       diagnostics.record('model-finished', {
         finish: outcome.finishKind,
         elapsedMs,
@@ -2606,8 +2662,11 @@ export function createPredictorService(options) {
     if (adapter.sendClaimAvailable?.() !== true) return refuse('send-unavailable')
     const offer = sessionState.sendableOffer(suggestionId, sessionId, sessionVersion, expectedConfigRevision)
     if (offer === null) return refuse('session-state-changed')
-    const claimedIndex = Number.isInteger(body.index) ? body.index : 0
-    if (offer.fallback === true || body.source === SOURCE_CONTEXT || offer.sources?.[claimedIndex] === SOURCE_CONTEXT) {
+    if (!Number.isInteger(body.index) && body.index !== undefined) return refuse('send-unavailable')
+    const claimedIndex = body.index === undefined ? 0 : body.index
+    if (claimedIndex < 0) return refuse('send-unavailable')
+    if (!Array.isArray(offer.sources) || claimedIndex >= offer.sources.length) return refuse('send-unavailable')
+    if (offer.fallback === true || body.source === SOURCE_CONTEXT || offer.sources[claimedIndex] === SOURCE_CONTEXT) {
       return refuse('send-unavailable')
     }
     const readState = () => adapter.readSessionState(sessionId, signal ?? new AbortController().signal)
@@ -2717,15 +2776,19 @@ export function createPredictorService(options) {
     }
     if (hit === undefined || !verification.isCurrent?.() || disposed || requestRevision !== revision) {
       // Zero-wait advisory provisional preview from prewarmCache (0 LLM, 0 registerOffer, 0 ledger, 0 stats).
+      // Adaptive gate: skip provisional preview on fast routes (median < 450ms across >= 3 samples) to avoid flicker.
       const prewarm = prewarmCache.get(sessionId)
       if (
         !disposed &&
         requestRevision === revision &&
         effective.config.enabled === true &&
         effective.config.manualOnly !== true &&
+        autoAllowed &&
+        !isCurrentRouteFast() &&
         !latestSnap.paused &&
         latestSnap.terminal === '' &&
         prewarm !== undefined &&
+        prewarm.branchEpoch === anchor.branchEpoch &&
         prewarm.turnId === anchor.turnId &&
         prewarm.completedEventSeq === anchor.completedEventSeq &&
         prewarm.revision === revision &&
@@ -3140,6 +3203,7 @@ export function createPredictorService(options) {
     resultCache.clear()
     cachedKeysByAnchor.clear()
     habitCacheBySession.clear()
+    routeLatencyRing.clear()
     offeredTexts.clear()
     requestMemory.clear()
     offerMetaById.clear()

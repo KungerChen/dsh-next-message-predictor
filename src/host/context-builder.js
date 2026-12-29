@@ -15,7 +15,7 @@
 import { createHash } from 'node:crypto'
 import { buildPredictionInput, countTokenParts, detectConversationLanguage, estimateEnvelopeTokens, estimateSystemPromptTokens, estimateTokens } from '../shared/prompt.js'
 import { countGraphemes, normalizePhraseKey, validateSuggestionText } from '../shared/output-validation.js'
-import { isAskingHighImpactApproval } from './semantic-filter.js'
+import { isAskingHighImpactApproval, isHighImpactSuggestion } from './semantic-filter.js'
 
 /** Zero-allocation Unicode code-point counter (matches Array.from(text).length). */
 function countCodePoints(text) {
@@ -515,11 +515,26 @@ const YAML_SECRET_PLAIN_HEADER_RE = new RegExp(
   'iu',
 )
 const YAML_K8S_NAME_RE = new RegExp(
-  `^([ \\t]*(?:-[ \\t]+)?)["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["']?[ \\t]*(?:#[^\\r\\n]*)?$`,
+  `^([ \\t]*(?:-[ \\t]+)?)["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*(?:#[^\\r\\n]*)?$`,
   'iu',
 )
 const YAML_K8S_VALUE_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:"((?:\\.|[^"\\\r\n]){1,512})"|'((?:\\.|[^'\\\r\n]){1,512})'|([^\r\n#]+?))[ \t]*(?:#[^\r\n]*)?$/iu
 const YAML_K8S_VALUE_BLOCK_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \t]*(?:#[^\r\n]*)?$/iu
+const SAFE_CMD_CHARS_RE = /^[A-Za-z0-9_.:/@ -]+$/u
+export const ABSOLUTE_PATH_RE = /^(?:[\\/~]|[A-Za-z]:[\\/])/u
+export const SAFE_TEST_CMD_ALLOW_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::[a-z0-9_-]+)?(?:\s|$)|npx\s+(?:(?:jest|vitest|mocha|tsc|eslint)(?:\s|$)|playwright\s+test(?:\s|$))|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright\s+test)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/iu
+export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod)(?![a-z0-9])|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix)(?:=|\s|$)/iu
+const PLACEHOLDER_VALUE_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
+export function isSafeCmdEntity(value) {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (trimmed === '' || trimmed.length > 64) return false
+  if (PLACEHOLDER_VALUE_RE.test(trimmed)) return false
+  if (trimmed.includes('..') || ABSOLUTE_PATH_RE.test(trimmed) || !SAFE_CMD_CHARS_RE.test(trimmed)) return false
+  if (!SAFE_TEST_CMD_ALLOW_RE.test(trimmed) || UNSAFE_CMD_SUBCMD_RE.test(trimmed)) return false
+  if (isHighImpactSuggestion(trimmed)) return false
+  return redactSecrets(trimmed).redactions === 0
+}
 
 const YAML_FAST_TRIGGER_RE = new RegExp(`(?:${SECRET_NAME}|\\bvalue\\b)`, 'iu')
 const REDACT_PREFIX_FAST_RE = /(?:eyJ|sk-|_live_|_test_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|A(?:KIA|SIA)|AIza|ya29\.|hf_|npm_|whsec_|hvs\.)/
@@ -704,14 +719,16 @@ function redactYamlMultilineBlocks(text) {
         }
       }
     }
-    // K8s YAML env pair: `- name: DB_PASSWORD` + `  value: "my#secret"` / `  value: |` (plus reversed `value:` then `name:`).
+    // K8s YAML env pair: `- name: DB_PASSWORD` + `  value: "my#secret"` / `  value: |` (skipping blank/comment lines; plain indented scalar; plus reversed `value:` then `name:`).
     const k8sNameMatch = YAML_K8S_NAME_RE.exec(line)
     if (k8sNameMatch !== null && !SECRET_METADATA_SUFFIX_RE.test(k8sNameMatch[2]) && i + 1 < lines.length) {
-      const nextLine = lines[i + 1]
+      let nextIdx = i + 1
+      while (nextIdx < lines.length && /^[ \t]*(?:#.*)?$/u.test(lines[nextIdx])) nextIdx += 1
+      const nextLine = nextIdx < lines.length ? lines[nextIdx] : ''
       const valBlockMatch = YAML_K8S_VALUE_BLOCK_RE.exec(nextLine)
       if (valBlockMatch !== null) {
         const valIndent = valBlockMatch[1].length
-        let j = i + 2
+        let j = nextIdx + 1
         let lastContentIdx = -1
         let firstNonBlank = null
         let nonBlankCount = 0
@@ -727,7 +744,7 @@ function redactYamlMultilineBlocks(text) {
         }
         if (lastContentIdx >= 0 && firstNonBlank !== null && !(nonBlankCount === 1 && (firstNonBlank === '[REDACTED]' || NOT_A_SECRET_VALUE.test(firstNonBlank)))) {
           redactions += 1
-          out.push(line + seps[i])
+          for (let k = i; k < nextIdx; k += 1) out.push(lines[k] + seps[k])
           out.push(`${valBlockMatch[1]}value: [REDACTED]${seps[lastContentIdx]}`)
           i = lastContentIdx + 1
           continue
@@ -738,23 +755,25 @@ function redactYamlMultilineBlocks(text) {
         const rawVal = (valMatch[2] ?? valMatch[3] ?? valMatch[4] ?? '').trim()
         if (rawVal.length >= 4 && rawVal !== '[REDACTED]' && !NOT_A_SECRET_VALUE.test(rawVal)) {
           redactions += 1
-          out.push(line + seps[i])
-          out.push(`${valMatch[1]}value: [REDACTED]${seps[i + 1]}`)
-          i += 2
+          for (let k = i; k < nextIdx; k += 1) out.push(lines[k] + seps[k])
+          out.push(`${valMatch[1]}value: [REDACTED]${seps[nextIdx]}`)
+          i = nextIdx + 1
           continue
         }
       }
     }
     const revValMatch = YAML_K8S_VALUE_RE.exec(line)
     if (revValMatch !== null && i + 1 < lines.length) {
-      const nextNameMatch = YAML_K8S_NAME_RE.exec(lines[i + 1])
+      let nextIdx = i + 1
+      while (nextIdx < lines.length && /^[ \t]*(?:#.*)?$/u.test(lines[nextIdx])) nextIdx += 1
+      const nextNameMatch = nextIdx < lines.length ? YAML_K8S_NAME_RE.exec(lines[nextIdx]) : null
       if (nextNameMatch !== null && !SECRET_METADATA_SUFFIX_RE.test(nextNameMatch[2])) {
         const rawVal = (revValMatch[2] ?? revValMatch[3] ?? revValMatch[4] ?? '').trim()
         if (rawVal.length >= 4 && rawVal !== '[REDACTED]' && !NOT_A_SECRET_VALUE.test(rawVal)) {
           redactions += 1
           out.push(`${revValMatch[1]}value: [REDACTED]${seps[i]}`)
-          out.push(lines[i + 1] + seps[i + 1])
-          i += 2
+          for (let k = i + 1; k <= nextIdx; k += 1) out.push(lines[k] + seps[k])
+          i = nextIdx + 1
           continue
         }
       }
@@ -1076,7 +1095,7 @@ const TC_QUOTE_LINE_RE = /^\s*>/u
 const TC_CHOICE_PROMPT_RE = /(?:倾向哪种|选哪个|选哪种|你选|选项\s*[1A]|which\s+(?:option|approach|one)|(?:(?:方案\s*A[\s\S]{0,200}方案\s*B|option\s*A[\s\S]{0,200}option\s*B)[\s\S]{0,120}(?:[？?]|选|倾向|偏好|用哪|哪个|prefer|choose|pick|which|would\s+you\s+like))|(?:(?:[？?]|选|倾向|偏好|用哪|哪个|prefer|choose|pick|which|would\s+you\s+like)[\s\S]{0,80}(?:方案\s*A[\s\S]{0,200}方案\s*B|option\s*A[\s\S]{0,200}option\s*B)))/iu
 const TC_TERSE_CHOICE_REPLY_RE = /^(?:(?:方案|选项|option|approach)\s*[A-D1-4]|[A-D1-4]|(?:就)?第[一二三四1234][个项])[。．.!！\s]*$/iu
 const TC_TOPIC_RESET_RE = /(?:^|[，,。；;！？!?\n]\s*)(?:(?:现在|咱们|我们)?换个话题|开启新任务|切到另一个项目|\b(?:let['’]?s\s+)?(?:switch\s+to\s+a\s+)?new\s+topic\b|\bstart\s+a\s+different\s+project\b)/iu
-const TC_REPORTED_SPEECH_RE = /^(?:你说|你刚才说|你提到|他(?:刚才)?说|她(?:刚才)?说|他们说|别人说|同事说|助手说|之前说|\b(?:you\s+said|you\s+mentioned|assistant\s+said|he\s+said|she\s+said|they\s+said|someone\s+said)\b)/iu
+const TC_REPORTED_SPEECH_RE = /^(?:你说|你刚才说|你之前说|你提到|他(?:刚才|之前)?说|她(?:刚才|之前)?说|他们说|别人说|同事说|助手说|之前说|对方说|文档(?:里)?说|\b(?:you\s+said|you\s+mentioned|assistant\s+said|he\s+said|she\s+said|they\s+said|someone\s+said|colleague\s+said|docs?\s+say)\b)/iu
 const TC_CLAUSE_SPLIT_RE = /[^，,。；;！？!?\n]+[，,。；;！？!?\n]?/gu
 const TC_CLAUSE_TRIM_RE = /[，,。；;！？!?\n]+$/u
 const TC_HYPOTHETICAL_RE = /^(?:如果|要是|假如|为什么|为啥|怎么|\b(?:if|why|what\s+if)\b)/iu
@@ -2463,6 +2482,7 @@ export function createSessionContextReader(options) {
         liveToolResults: new Map(),
         excerptPrefixAnchor: null,
         lastVerifiedTestCmd: '',
+        lastVerifiedTestCmdTurn: -1,
         lastVerifiedFileTarget: '',
         lastVerifiedFileTurn: -1,
         lastVerifiedErrorTarget: '',
@@ -2647,6 +2667,7 @@ export function createSessionContextReader(options) {
         state.statsByTurn.clear()
         state.excerptPrefixAnchor = null
         state.lastVerifiedTestCmd = ''
+        state.lastVerifiedTestCmdTurn = -1
         state.lastVerifiedFileTarget = ''
         state.lastVerifiedFileTurn = -1
         state.lastVerifiedErrorTarget = ''
@@ -2925,6 +2946,22 @@ export function createSessionContextReader(options) {
       for (const msg of redacted) applyConstraintMessage(constraintState, msg)
     }
     if (redacted.at(-1)?.role !== 'assistant') return { ok: false, reason: 'no-final-assistant-text' }
+    const hasRecentTopicReset = (() => {
+      for (let i = redacted.length - 1; i >= 0; i -= 1) {
+        if (redacted[i]?.role === 'user') {
+          return TC_TOPIC_RESET_RE.test(redacted[i].text ?? '')
+        }
+      }
+      return false
+    })()
+    if (liveStateForSurface !== null && ((!canReusePrefix && prevSurface !== null) || hasRecentTopicReset)) {
+      liveStateForSurface.lastVerifiedTestCmd = ''
+      liveStateForSurface.lastVerifiedTestCmdTurn = -1
+      liveStateForSurface.lastVerifiedFileTarget = ''
+      liveStateForSurface.lastVerifiedFileTurn = -1
+      liveStateForSurface.lastVerifiedErrorTarget = ''
+      liveStateForSurface.lastVerifiedErrorTurn = -1
+    }
     if (liveStateForSurface !== null && events.length > 0 && verified.isCurrent()) {
       const lastEv = events[events.length - 1]
       const bounds = computeTurnBounds(events)
@@ -3006,61 +3043,81 @@ export function createSessionContextReader(options) {
     let recalledFileTarget = ''
     {
       const liveStateForRecall = live !== undefined && live !== null ? getOrCreateLiveState(live) : null
-      const SAFE_TEST_CMD_ANCHORED_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::[a-z0-9_-]+)?(?:\s|$)|npx\s+(?:jest|vitest|mocha|tsc|eslint|playwright)(?:\s|$)|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/iu
-      const UNSAFE_CMD_SUBCMD_RE = /\b(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec)\b|(?:^|\s)(?:-e|--eval)(?:\s|$)/iu
       const findSafeTestCmd = (msgs) => {
         for (let i = msgs.length - 1; i >= 0; i -= 1) {
           const txt = msgs[i]?.text ?? ''
           const matches = [...txt.matchAll(/`([^`\r\n]{4,48})`/gu)]
           for (let m = matches.length - 1; m >= 0; m -= 1) {
             const cand = matches[m][1].trim()
-            if (
-              SAFE_TEST_CMD_ANCHORED_RE.test(cand) &&
-              !UNSAFE_CMD_SUBCMD_RE.test(cand) &&
-              !PURE_PRINT_CMD_RE.test(cand) &&
-              /^[A-Za-z0-9_.:/@ -]+$/u.test(cand) &&
-              !cand.includes('..') &&
-              redactSecrets(cand).redactions === 0
-            ) {
+            if (!PURE_PRINT_CMD_RE.test(cand) && isSafeCmdEntity(cand)) {
               return cand
             }
           }
         }
         return ''
       }
+      const curTurnNum = Number.isInteger(verified?.turn) ? verified.turn : -1
       const latestCmdInTail = findSafeTestCmd(redacted.slice(-4))
-      if (latestCmdInTail !== '' && liveStateForRecall !== null) {
-        liveStateForRecall.lastVerifiedTestCmd = latestCmdInTail
+      if (latestCmdInTail !== '') {
+        if (liveStateForRecall !== null && verified.isCurrent()) {
+          liveStateForRecall.lastVerifiedTestCmd = latestCmdInTail
+          liveStateForRecall.lastVerifiedTestCmdTurn = curTurnNum
+        }
+        recalledCmdGlobal = latestCmdInTail
+      } else if (
+        liveStateForRecall?.lastVerifiedTestCmd &&
+        curTurnNum >= 0 &&
+        liveStateForRecall.lastVerifiedTestCmdTurn >= 0 &&
+        curTurnNum >= liveStateForRecall.lastVerifiedTestCmdTurn
+      ) {
+        recalledCmdGlobal = liveStateForRecall.lastVerifiedTestCmd
       }
-      recalledCmdGlobal = latestCmdInTail !== '' ? latestCmdInTail : (liveStateForRecall?.lastVerifiedTestCmd ?? '')
       const recentRedacted = redacted.slice(-4)
       for (let i = recentRedacted.length - 1; i >= 0 && (recalledErrorTarget === '' || recalledFileTarget === ''); i -= 1) {
         const txt = recentRedacted[i]?.text ?? ''
         if (recalledErrorTarget === '') {
-          const errHit = /(?:FAIL(?:ED)?\s+([A-Za-z0-9_./:-]{3,56})|\b(TS\d{4}|error\[E\d+\]|(?:Type|Reference|Syntax|Range|Assertion|Value|Key|Attribute|Import|ModuleNotFound)Error|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ERR_MODULE_NOT_FOUND|HTTP\s+[45]\d{2})\b)/u.exec(txt)
+          const errHit = /(?:FAIL(?:ED)?\s+([A-Za-z0-9_./:-]{3,56})|\b(TS\d{4}|error\[E\d+\]|(?:Type|Reference|Syntax|Range|Assertion|Value|Key|Attribute|Import|ModuleNotFound|Timeout|Permission|FileNotFound|ZeroDivision|Runtime|JSONDecode)Error|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ETIMEDOUT|EPERM|EBUSY|EPIPE|ERR_ASSERTION|ERR_MODULE_NOT_FOUND|HTTP\s+[45]\d{2}|panic:)\b)/u.exec(txt)
           const errCand = (errHit?.[1] ?? errHit?.[2] ?? '').trim()
-          if (errCand !== '' && !errCand.includes('..') && !/^(?:[\\/~]|[A-Za-z]:[\\/])/u.test(errCand) && !/\[REDACTED|\[USER\]/u.test(errCand) && redactSecrets(errCand).redactions === 0) recalledErrorTarget = errCand
+          if (
+            errCand !== '' &&
+            !errCand.includes('..') &&
+            !(errCand.includes(':') && !errCand.startsWith('panic:')) &&
+            !/(?:\.env|secret|credential|apikey|api_key|token|passwd|password)/iu.test(errCand) &&
+            !ABSOLUTE_PATH_RE.test(errCand) &&
+            !PLACEHOLDER_VALUE_RE.test(errCand) &&
+            redactSecrets(errCand).redactions === 0
+          ) recalledErrorTarget = errCand
         }
         if (recalledFileTarget === '') {
           const fileHit =
             /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))`/u.exec(txt) ??
-            /(?:^|[\s"'`(])((?:src|lib|test|tests|app|packages|scripts|tools)\/[A-Za-z0-9_./-]{2,60}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))\b/u.exec(txt)
+            /(?:^|[\s"'`(])((?:src|lib|test|tests|app|packages|scripts|tools|docs|config|cmd|internal|pkg|e2e)\/[A-Za-z0-9_./-]{2,60}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))\b/u.exec(txt)
           const fileCand = (fileHit?.[1] ?? '').trim()
-          if (fileCand !== '' && !fileCand.includes('..') && !/^(?:[\\/~]|[A-Za-z]:[\\/])/u.test(fileCand) && !/\[REDACTED|\[USER\]/u.test(fileCand) && redactSecrets(fileCand).redactions === 0) recalledFileTarget = fileCand
+          if (
+            fileCand !== '' &&
+            !fileCand.includes('..') &&
+            !/(?:\.env|secret|credential|id_rsa|\.pem$|\.key$)/iu.test(fileCand) &&
+            !ABSOLUTE_PATH_RE.test(fileCand) &&
+            !PLACEHOLDER_VALUE_RE.test(fileCand) &&
+            redactSecrets(fileCand).redactions === 0
+          ) recalledFileTarget = fileCand
         }
       }
-      // 2-turn RAM carryover on liveStates for recalled file & error entities.
-      const curTurnNum = Number.isInteger(verified?.turn) ? verified.turn : -1
+      // 2-turn RAM carryover on liveStates for recalled file & error entities (guarded by verified.isCurrent()).
       if (liveStateForRecall !== null && curTurnNum >= 0) {
         if (recalledFileTarget !== '') {
-          liveStateForRecall.lastVerifiedFileTarget = recalledFileTarget
-          liveStateForRecall.lastVerifiedFileTurn = curTurnNum
+          if (verified.isCurrent()) {
+            liveStateForRecall.lastVerifiedFileTarget = recalledFileTarget
+            liveStateForRecall.lastVerifiedFileTurn = curTurnNum
+          }
         } else if (liveStateForRecall.lastVerifiedFileTarget && curTurnNum - liveStateForRecall.lastVerifiedFileTurn <= 2 && curTurnNum >= liveStateForRecall.lastVerifiedFileTurn) {
           recalledFileTarget = liveStateForRecall.lastVerifiedFileTarget
         }
         if (recalledErrorTarget !== '') {
-          liveStateForRecall.lastVerifiedErrorTarget = recalledErrorTarget
-          liveStateForRecall.lastVerifiedErrorTurn = curTurnNum
+          if (verified.isCurrent()) {
+            liveStateForRecall.lastVerifiedErrorTarget = recalledErrorTarget
+            liveStateForRecall.lastVerifiedErrorTurn = curTurnNum
+          }
         } else if (liveStateForRecall.lastVerifiedErrorTarget && curTurnNum - liveStateForRecall.lastVerifiedErrorTurn <= 2 && curTurnNum >= liveStateForRecall.lastVerifiedErrorTurn) {
           recalledErrorTarget = liveStateForRecall.lastVerifiedErrorTarget
         }

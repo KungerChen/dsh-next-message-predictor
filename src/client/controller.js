@@ -243,7 +243,7 @@ export function createClientRuntime(options) {
         parsed !== null && typeof parsed === 'object' &&
         Number.isInteger(parsed.count) && parsed.count >= 0 &&
         Number.isInteger(parsed.max) && parsed.max > 0 &&
-        typeof parsed.expiresAt === 'number' && parsed.expiresAt > now()
+        typeof parsed.expiresAt === 'number' && parsed.expiresAt > now() && parsed.expiresAt <= now() + 10_000
       ) {
         setNotice({ kind: 'pin-feedback', reason: 'pinned-ok', count: parsed.count, max: parsed.max, sessionId: '', at: now() })
       }
@@ -1014,6 +1014,9 @@ export function createClientRuntime(options) {
         localBuild: clientBuildId ? nmpLocalBuildStatus(value.localBuild, clientBuildId) : null,
       }
       const prev = configStore.getSnapshot()
+      if (nextState.revision !== prev.revision) {
+        provisionalByAnchor.clear()
+      }
       if (nextState.config.habitMinCount !== prev.config.habitMinCount || nextState.config.habitSuggestions !== true) {
         sessionHabitsBySession.clear()
       }
@@ -1248,15 +1251,18 @@ export function createClientRuntime(options) {
   function invalidateSessionWork(sessionId, wholeSession, state) {
     clearNotice()
     clearManualFallback(true)
+    const activeTurnKey = latestEnv !== null ? turnKeyOf(latestEnv) : ''
     if (wholeSession) {
       completionArm = null
       pendingBySession.delete(sessionId)
       for (const pk of provisionalByAnchor.keys()) {
         if (pk.startsWith(`${sessionId}\u0000`)) provisionalByAnchor.delete(pk)
       }
+    } else if (activeTurnKey !== '' && latestEnv !== null) {
+      const pKey = anchorIdentityKey(latestEnv)
+      if (pKey !== '') provisionalByAnchor.delete(pKey)
     }
     offersBySession.delete(sessionId)
-    const activeTurnKey = latestEnv !== null ? turnKeyOf(latestEnv) : ''
     for (const [key, cached] of suspendedOffers) {
       if (cached.record.sessionId === sessionId && (wholeSession || (activeTurnKey !== '' && key === activeTurnKey))) suspendedOffers.delete(key)
     }
@@ -1293,6 +1299,7 @@ export function createClientRuntime(options) {
       provisionalOffer.text !== '' &&
       Array.isArray(provisionalOffer.local) &&
       provisionalOffer.local.length > 0 &&
+      provisionalOffer.local.every((e) => e !== null && typeof e === 'object' && typeof e.text === 'string' && e.text !== '' && e.source === SOURCE_CONTEXT) &&
       provisionalOffer.configRevision === configStore.getSnapshot().revision &&
       provisionalOffer.expiresAt > now() &&
       latestEnv !== null &&
@@ -1601,8 +1608,15 @@ export function createClientRuntime(options) {
     const requestedRevision = configStore.getSnapshot().revision
     const anchor = anchorFor(env)
     const provKey = trigger === 'auto' ? anchorIdentityKey(env) : ''
-    const provHit = provKey !== '' ? provisionalByAnchor.get(provKey) : undefined
-    if (provHit !== undefined && provHit.expiresAt > now() && provHit.configRevision === requestedRevision && Array.isArray(provHit.local) && provHit.local.length > 0) {
+    const provHit = provKey !== '' && !invalidatedAnchors.has(provKey) && configStore.getSnapshot().config.manualOnly !== true ? provisionalByAnchor.get(provKey) : undefined
+    if (
+      provHit !== undefined &&
+      provHit.expiresAt > now() &&
+      provHit.configRevision === requestedRevision &&
+      (!provHit.sessionVersion || !sessionVersion || sameSessionVersion(provHit.sessionVersion, sessionVersion)) &&
+      Array.isArray(provHit.local) &&
+      provHit.local.length > 0
+    ) {
       const provCandidates = provHit.local.map((e) => e.text).filter((t) => typeof t === 'string' && t !== '')
       const provSources = provHit.local.map(() => SOURCE_CONTEXT)
       if (provCandidates.length > 0) {
@@ -1698,6 +1712,11 @@ export function createClientRuntime(options) {
         timer?.unref?.()
         return
       }
+      const curErr = assistStore.getSnapshot()
+      if (curErr.status === 'offered' && curErr.provisional === true && curErr.turnKey === tkey) {
+        setAssist({ upgrading: false })
+        return
+      }
       endWithoutOffer({ ...INITIAL_ASSIST, status: 'failed', reason: 'transport', error: textOf(error), sessionId: env.sessionId })
       return
     }
@@ -1763,12 +1782,14 @@ export function createClientRuntime(options) {
       if (curState.status === 'offered' && curState.provisional === true && curState.turnKey === tkey && isProvisionalLocked()) {
         // Keep the locked provisional choice visible; stash the real model offer for switch-back/resume.
         setAssist({ upgrading: false })
+        const stashedRing = offerRing(result)
         offersBySession.delete(env.sessionId)
         offersBySession.set(env.sessionId, {
           record: {
             text: result.text,
-            candidates: offerRing(result).map((e) => e.text),
-            sources: offerRing(result).map((e) => e.source),
+            candidates: stashedRing.map((e) => e.text),
+            sources: stashedRing.map((e) => e.source),
+            originalIndices: stashedRing.map((_, idx) => idx),
             candidateIndex: 0,
             suggestionId: result.suggestionId,
             expiresAt: result.expiresAt,
@@ -1809,7 +1830,7 @@ export function createClientRuntime(options) {
         return
       }
       const curAbs = assistStore.getSnapshot()
-      if (curAbs.status === 'offered' && curAbs.provisional === true && isProvisionalLocked()) {
+      if (curAbs.status === 'offered' && curAbs.provisional === true && curAbs.turnKey === tkey && isProvisionalLocked()) {
         setAssist({ upgrading: false })
         return
       }
@@ -2042,6 +2063,7 @@ export function createClientRuntime(options) {
       boundSessionId = env.sessionId
       lastSessionId = env.sessionId
       dismissedLocalPinTurn = ''
+    provisionalInteractionLocked = false
       clearManualFallback(true)
       // 记下来等着恢复的建议还没有结束，不上报“已关闭”。
       clearWork('closed', remembered ? undefined : 'closed')
@@ -2056,6 +2078,7 @@ export function createClientRuntime(options) {
     }
     if (env.running === true) {
       dismissedLocalPinTurn = ''
+    provisionalInteractionLocked = false
       if (completionArm === null || completionArm.idleAt !== null) {
         completionArm = { turnIdAtArm: env.turnId, idleAt: null, configRevision: configState.revision }
       }
@@ -2200,6 +2223,7 @@ export function createClientRuntime(options) {
       const currentState = assistStore.getSnapshot()
       if (semanticEmpty(env)) {
         dismissedLocalPinTurn = ''
+    provisionalInteractionLocked = false
         // Keep an explicit Turn-0 manual starter-prompt ring alive while draft stays empty & revision/session valid.
         if (
           currentState.status === 'offered' &&
@@ -2408,6 +2432,7 @@ export function createClientRuntime(options) {
     // Draft is now semantically empty: reset local-pin dismissal and clear any active local-pin
     // BEFORE suspendedOffers restoration so local-pin NEVER promotes to an empty-composer offer!
     dismissedLocalPinTurn = ''
+    provisionalInteractionLocked = false
     if (assistStore.getSnapshot().suggestionId.startsWith('local-pin:')) {
       clearTimer()
       clearOffer('idle')
@@ -3019,6 +3044,12 @@ export function createClientRuntime(options) {
     if (typeof offer?.suggestionId === 'string' && offer.suggestionId.startsWith('local-provisional:')) {
       // Mid-flight accept of provisional preview: cancel upstream LLM immediately (saves tokens) and emit zero model-metric RPCs.
       abortInflight()
+      const stashed = offersBySession.get(offer.sessionId)
+      if (stashed?.record?.suggestionId && !isLocalOnlyId(stashed.record.suggestionId) && stashed.record.turnKey === offer.turnKey) {
+        offersBySession.delete(offer.sessionId)
+        reportOutcome(stashed.record.suggestionId, stashed.record.sessionId, 'closed')
+      }
+      provisionalInteractionLocked = false
       addBounded(acceptedTurns, offer.turnKey)
       suspendedOffers.delete(offer.turnKey)
       clearTimer()
@@ -3336,6 +3367,7 @@ export function createClientRuntime(options) {
     offersBySession.clear()
     suspendedOffers.clear()
     provisionalByAnchor.clear()
+    provisionalInteractionLocked = false
     runningSessions.clear()
     cachePeekedAnchors.clear()
     backgroundRequestedAnchors.clear()
@@ -3362,6 +3394,7 @@ export function createClientRuntime(options) {
     const remembered = saveDepartingView(latestEnv, state)
     latestEnv = null
     dismissedLocalPinTurn = ''
+    provisionalInteractionLocked = false
     noteComposing(false)
     const lastDisplay = displayStore.getSnapshot()
     if (lastDisplay.reason !== '' || lastDisplay.shown) displayStore.set({ detached: true })

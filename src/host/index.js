@@ -269,6 +269,7 @@ export function apply(ctx, rawConfig) {
       prewarmTimers.clear()
       service.dispose()
       void ledger.flush().catch(() => {})
+      void resultsLog.flush().catch(() => {})
     },
     'next-message-predictor: service',
   )

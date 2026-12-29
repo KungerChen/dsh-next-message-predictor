@@ -177,6 +177,9 @@ function newResultsStore() {
     /** O(1) incremental rolling summary state hydrated on first clean scan and updated live on append. */
     agg: null,
     queue: Promise.resolve(),
+    pendingBatch: [],
+    batchScheduled: false,
+    dirReady: false,
     lastCleanup: 0,
     initialized: false,
     /** 轮换故障恢复后清除；实际丢失的记录时段另由 gaps 保留。 */
@@ -206,6 +209,9 @@ function normalizeResultsStore(store) {
   if (store.inflightSummary === undefined) store.inflightSummary = null
   if (store.agg === undefined) store.agg = null
   if (store.queue == null || typeof store.queue.then !== 'function') store.queue = Promise.resolve()
+  if (!Array.isArray(store.pendingBatch)) store.pendingBatch = []
+  if (typeof store.batchScheduled !== 'boolean') store.batchScheduled = false
+  if (typeof store.dirReady !== 'boolean') store.dirReady = false
   if (typeof store.lastCleanup !== 'number') store.lastCleanup = 0
   if (typeof store.initialized !== 'boolean') store.initialized = false
   if (typeof store.rotateFailed !== 'boolean') store.rotateFailed = false
@@ -544,13 +550,15 @@ export function createResultsLog(options) {
     store.pendingBatch.push({ ts: now(), record })
     if (store.batchScheduled) return store.queue
     store.batchScheduled = true
-    store.queue = store.queue
-      .then(async () => {
-        store.batchScheduled = false
+    const drainBatch = async () => {
+      try {
         while (store.pendingBatch.length > 0) {
           if (!store.dirReady) {
             await mkdir(dir, { recursive: true })
             store.dirReady = true
+          }
+          if (!store.initialized) {
+            await initialize()
           }
           // Accumulate a safe micro-batch up to the remaining room before maxBytes so normal
           // 3-4 event bursts hit disk in 1 syscall without jumping past rotation boundaries.
@@ -558,22 +566,31 @@ export function createResultsLog(options) {
           const room = Math.max(1, maxBytes - currentUsed)
           const entries = []
           let combinedBytes = 0
-          while (store.pendingBatch.length > 0) {
-            const { ts, record: rec } = store.pendingBatch[0]
-            const obj = { t: ts, ...rec }
-            const line = `${JSON.stringify(obj)}\n`
+          let head = 0
+          while (head < store.pendingBatch.length) {
+            const { ts, record: rec } = store.pendingBatch[head]
+            let obj
+            let line
+            try {
+              obj = { t: ts, ...rec }
+              line = `${JSON.stringify(obj)}\n`
+            } catch (serErr) {
+              logger(`[next-message-predictor] results serialize failed: ${serErr instanceof Error ? serErr.message : String(serErr)}`)
+              head += 1
+              continue
+            }
             const bytes = Buffer.byteLength(line)
             if (entries.length > 0 && combinedBytes + bytes > room) break
-            store.pendingBatch.shift()
+            head += 1
             entries.push({ ts, obj, line, bytes })
             combinedBytes += bytes
           }
-          if (entries.length === 0) break
+          if (head > 0) store.pendingBatch.splice(0, head)
+          if (entries.length === 0) continue
           const combinedLine = entries.length === 1 ? entries[0].line : entries.map((e) => e.line).join('')
           await rotateIfNeeded(combinedBytes)
           if (store.recordingStateError || store.recordingStatePending || store.bytes + combinedBytes > maxBytes * 2 || store.pausedSince !== null) {
             store.agg = null
-            store.pendingBatch.length = 0
             if (!store.recordingStateError) await noteRecordingGap()
             return
           }
@@ -586,6 +603,8 @@ export function createResultsLog(options) {
               store.dirReady = true
               await appendFileWithRetry(filePath, combinedLine, 'utf8')
             } else {
+              // Restore entries so transient write failures don't silently drop concurrently queued records.
+              store.pendingBatch.unshift(...entries.map((e) => ({ ts: e.ts, record: e.obj })))
               throw err
             }
           }
@@ -606,14 +625,19 @@ export function createResultsLog(options) {
           }
         }
         if (store.activeReaders === 0) await cleanupOldFiles()
-      })
-      .catch(async (error) => {
-        store.batchScheduled = false
-        store.pendingBatch.length = 0
+      } catch (error) {
         store.agg = null
         logger(`[next-message-predictor] results append failed: ${error instanceof Error ? error.message : String(error)}`)
         await noteRecordingGap()
-      })
+      } finally {
+        store.batchScheduled = false
+        if (store.pendingBatch.length > 0 && !store.recordingStateError && !store.recordingStatePending && store.pausedSince === null) {
+          store.batchScheduled = true
+          store.queue = store.queue.then(drainBatch)
+        }
+      }
+    }
+    store.queue = store.queue.then(drainBatch)
     return store.queue
   }
 

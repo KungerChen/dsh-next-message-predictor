@@ -7,25 +7,12 @@
 
 import { validateSuggestionText } from '../shared/output-validation.js'
 import { classifyDisplayDecision, extractPositiveActionScopes, isHighImpactSuggestion } from './semantic-filter.js'
-import { redactSecrets } from './context-builder.js'
+import { ABSOLUTE_PATH_RE, SAFE_TEST_CMD_ALLOW_RE, UNSAFE_CMD_SUBCMD_RE, isSafeCmdEntity, redactSecrets } from './context-builder.js'
+
+export { ABSOLUTE_PATH_RE, SAFE_TEST_CMD_ALLOW_RE, UNSAFE_CMD_SUBCMD_RE, isSafeCmdEntity }
 
 const PLACEHOLDER_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
 const MACRO_TOKEN_RE = /\{(cmd|file|error)\}/gu
-const SAFE_CMD_CHARS_RE = /^[A-Za-z0-9_.:/@ -]+$/u
-const ABSOLUTE_PATH_RE = /^(?:[\\/~]|[A-Za-z]:[\\/])/u
-const SAFE_TEST_CMD_ALLOW_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::[a-z0-9_-]+)?(?:\s|$)|npx\s+(?:jest|vitest|mocha|tsc|eslint|playwright)(?:\s|$)|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/iu
-const UNSAFE_CMD_SUBCMD_RE = /\b(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec)\b|(?:^|\s)(?:-e|--eval)(?:\s|$)/iu
-
-function isSafeCmdEntity(value) {
-  if (typeof value !== 'string') return false
-  const trimmed = value.trim()
-  if (trimmed === '' || trimmed.length > 64) return false
-  if (PLACEHOLDER_RE.test(trimmed)) return false
-  if (trimmed.includes('..') || !SAFE_CMD_CHARS_RE.test(trimmed)) return false
-  if (!SAFE_TEST_CMD_ALLOW_RE.test(trimmed) || UNSAFE_CMD_SUBCMD_RE.test(trimmed)) return false
-  if (isHighImpactSuggestion(trimmed)) return false
-  return redactSecrets(trimmed).redactions === 0
-}
 
 function isSafePathOrErrorEntity(value) {
   if (typeof value !== 'string') return false
@@ -127,7 +114,7 @@ export function buildInstantCandidates(input) {
 
   // 2) Files edited without verification test run (docs-only edit uses doc-check suggestion).
   const assistantTextEarly = typeof finalAssistantText === 'string' ? finalAssistantText : ''
-  const isDocsOnlyEdit = needsTest && entities.file !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(entities.file) && (!turnStats || turnStats.fileWrites <= 1)
+  const isDocsOnlyEdit = needsTest && entities.file !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(entities.file) && (!turnStats || turnStats.fileWrites <= 1) && (assistantTextEarly.trim() === '' || /(?:更新|修改|编辑|整理|写入|补全|updated|edited|modified|wrote|revised)/iu.test(assistantTextEarly))
   if (isDocsOnlyEdit) {
     rawProposals.push(lang === 'en' ? 'Check doc links and examples' : '检查一下文档链接和示例是否一致')
   } else if (needsTest) {
@@ -139,17 +126,18 @@ export function buildInstantCandidates(input) {
   }
 
   // 2b) Green tests / verified pass -> read-only git diff review + optional edge-case tests.
-  const hasPassCue = (turnStats?.structured?.exitZero ?? 0) > 0 || /(?:all\s+tests?\s+pass(?:ed)?|\d+\/\d+\s+pass|全部通过|测试通过)/iu.test(assistantTextEarly)
+  const hasPassCue = (turnStats?.structured?.exitZero ?? 0) > 0 && !/(?:fail(?:ed|ing)?|error|失败|报错)/iu.test(assistantTextEarly)
+    || /\b(?:all\s+tests?\s+pass(?:ed)?|(\d+)\/\1\s+pass(?:ed)?)\b|全部通过|测试(?:已|全部)?通过/iu.test(assistantTextEarly)
   if (turnStats && turnStats.testRuns > 0 && !needsTest && !hasError && hasPassCue) {
     rawProposals.push(lang === 'en' ? 'Review the git diff' : '先看一下 git diff')
-    if (!codeRestricted) {
+    if (!codeRestricted && !restrictions.has('test')) {
       rawProposals.push(lang === 'en' ? 'Add edge-case tests' : '补充边界测试用例')
     }
   }
 
   // 2c) Code review / audit findings -> fix by priority (when code edits allowed).
-  const hasAuditFindings = /(?:^|\n)\s*[-*•]?\s*(?:\*{0,2})?(?:P0|P1|严重风险|缺陷|漏洞|bug|issue|warning)\b/iu.test(assistantTextEarly)
-  if ((!turnStats || turnStats.fileWrites === 0) && !codeRestricted && hasAuditFindings && ctx.assistantAskingHighImpact !== true) {
+  const hasAuditFindings = /(?:^|\n)\s*[-*•]?\s*(?:\*{0,2})?(?:P0|P1|严重风险|缺陷|漏洞|(?<![A-Za-z])(?:bug|issue|warning)(?![A-Za-z]))/iu.test(assistantTextEarly)
+  if ((!turnStats || turnStats.fileWrites === 0) && !codeRestricted && !hasError && !(ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true) && hasAuditFindings && ctx.assistantAskingHighImpact !== true) {
     rawProposals.push(lang === 'en' ? 'Fix these issues by priority' : '按优先级逐项修复这些问题')
   }
 

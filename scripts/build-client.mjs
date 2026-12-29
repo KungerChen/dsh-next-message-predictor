@@ -193,14 +193,15 @@ function compactJsChunk(source) {
     }
     return false
   }
-
-  while (i < n) {
-    const ch = source[i]
-    const next = i + 1 < n ? source[i + 1] : ''
+  const srcNorm = source.includes('\r') ? source.replace(/\r\n?/g, '\n') : source
+  const nLen = srcNorm.length
+  while (i < nLen) {
+    const ch = srcNorm[i]
+    const next = i + 1 < nLen ? srcNorm[i + 1] : ''
     if (mode === 'sq' || mode === 'dq') {
       const quote = mode === 'sq' ? "'" : '"'
       out += ch
-      if (ch === '\\' && i + 1 < n) {
+      if (ch === '\\' && i + 1 < nLen) {
         out += next
         i += 2
         continue
@@ -213,7 +214,7 @@ function compactJsChunk(source) {
       continue
     }
     if (mode === 'tpl') {
-      if (ch === '\\' && i + 1 < n) {
+      if (ch === '\\' && i + 1 < nLen) {
         out += ch + next
         i += 2
         continue
@@ -244,7 +245,7 @@ function compactJsChunk(source) {
         continue
       }
       out += ch
-      if (ch === '\\' && i + 1 < n && next !== '\n') {
+      if (ch === '\\' && i + 1 < nLen && next !== '\n') {
         out += next
         i += 2
         continue
@@ -355,8 +356,8 @@ function compactJsChunk(source) {
     }
     if (/[\p{ID_Start}$_]/u.test(ch)) {
       let j = i + 1
-      while (j < n && /[\p{ID_Continue}$_\u200C\u200D]/u.test(source[j])) j += 1
-      const word = source.slice(i, j)
+      while (j < nLen && /[\p{ID_Continue}$_\u200C\u200D]/u.test(srcNorm[j])) j += 1
+      const word = srcNorm.slice(i, j)
       const isKw = !afterDot && REGEX_PRECEDING_KEYWORDS.has(word)
       flushSep(ch, isKw ? 'keyword' : 'ident')
       out += word
@@ -366,8 +367,8 @@ function compactJsChunk(source) {
     }
     if (/[0-9]/u.test(ch)) {
       let j = i + 1
-      while (j < n && /[0-9A-Za-z_.]/.test(source[j])) j += 1
-      const num = source.slice(i, j)
+      while (j < nLen && /[0-9A-Za-z_.]/.test(srcNorm[j])) j += 1
+      const num = srcNorm.slice(i, j)
       flushSep(ch, 'number')
       out += num
       recordToken(num, 'number')
@@ -387,7 +388,8 @@ function compactJsChunk(source) {
     } else if (ch === ']') {
       recordToken(ch, 'closeExpr')
     } else if (ch === '{') {
-      braceStack.push(isExprOpeningBrace())
+      const isFuncExprBody = lastTokenKind === 'controlClose' && braceStack.length > 0 && braceStack[braceStack.length - 1]
+      braceStack.push(isFuncExprBody || isExprOpeningBrace())
       recordToken(ch, 'punct')
     } else if (ch === '}') {
       const isExprBrace = braceStack.length > 0 ? braceStack.pop() : false

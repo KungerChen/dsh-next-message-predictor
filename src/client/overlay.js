@@ -29,7 +29,7 @@ import {
   readEditorWritable,
   selectChatTurnKey,
 } from './dom.js'
-import { DEFAULT_PREDICT_SHORTCUT, eventMatchesShortcut, formatDeckShortcut, formatPartialShortcut, formatShortcut, isAltGraphEvent, nmpPrefixMatches, parseShortcut, pinnedPhraseProblem } from '../shared/config.js'
+import { DEFAULT_PREDICT_SHORTCUT, PINNED_PHRASE_MAX_GRAPHEMES, eventMatchesShortcut, formatDeckShortcut, formatPartialShortcut, formatShortcut, isAltGraphEvent, nmpPrefixMatches, parseShortcut, pinnedPhraseProblem } from '../shared/config.js'
 import { nmpLookupCode } from './labels.js'
 import { SEND_CLAIM_TIMEOUT_MS } from '../shared/protocol.js'
 import { nmpPrepareComposerUndo } from './editor-history.js'
@@ -2356,16 +2356,7 @@ export function createOverlayComponent(react, runtime, t) {
                 }
                 return
               }
-              if (event.key === 'Delete' || event.key === 'Backspace') {
-            const cur = visibleRef.current
-            if (cur && (typeof cur.matchedPrefix !== 'string' || cur.matchedPrefix === '') && nmpReadPlainInputText(input) === '' && rows.includes(cur.candidateIndex)) {
-              event.preventDefault()
-              event.stopPropagation()
-              if (runtime.dismissCandidate?.(cur.candidateIndex)) syncVisibleRefFromStore()
-              return
-            }
-          }
-          if (event.key === 'Enter' || event.key === 'Tab') {
+              if (event.key === 'Enter' || event.key === 'Tab') {
                 event.preventDefault()
                 event.stopPropagation()
                 if (rows.length === 0) return
@@ -2590,7 +2581,7 @@ export function createOverlayComponent(react, runtime, t) {
             : notice.reason === 'already-pinned'
               ? t('ghost.pinDuplicate')
               : notice.reason === 'too-long'
-                ? t('reason.invalid-config')
+                ? t('settings.pinnedErrorLong').split('{n}').join(String(PINNED_PHRASE_MAX_GRAPHEMES))
                 : t('reason.invalid-config'))
         : null,
       notice.kind === 'send-feedback' && notice.sessionId === sessionId

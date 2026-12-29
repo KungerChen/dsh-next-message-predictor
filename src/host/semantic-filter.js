@@ -207,10 +207,12 @@ export function extractPositiveActionScopes(text) {
     if (clause === '') continue
     const endsQuestion = /[？?]\s*$/u.test(clause)
     if (endsQuestion) {
-      const isFactualQuestion = /(?:已经|为什么|为啥|是否已经|是不是已经|有没有|何时|什么时候|\b(?:why|when|has|have|was|were|did)\b)/iu.test(clause)
+      const hasActionWord = /(?:推送|推到远端|推上去|发布|发版|上线|部署|删除|删了|删掉|清空|合并|合入|提交|付款|转账|发邮件|对外发送|改代码|修改代码|修一下|修复|\b(?:push|force\s+push|publish|deploy|delete|drop|wipe|purge|merge|commit|pay|purchase|transfer|email)\b)/iu.test(clause)
+      const isPurePastDiagnostic = /^(?:为什么|为啥|为何|什么时候|何时|\b(?:why|when)\b)/iu.test(clause) || (/(?:是否已经|是不是已经|有没有|已经.*了[吗？?]|\b(?:has|have|was|were|did)\s+(?:it|this|that|the|we|you|they)\b)/iu.test(clause) && !/(?:帮我|请|直接|\band\s+(?:push|publish|deploy|delete|drop|merge|commit|pay|transfer|email)\b|并(?:推送|发布|部署|删除|删掉|合并|提交|转账|发邮件))/iu.test(clause))
       const isPoliteRequestQuestion =
-        (!isFactualQuestion && /(?:直接|帮我|请先|请直接|吧[？?]$|^(?:能|可以|能否|麻烦|请)[^？?]{0,24}(?:推送|发布|部署|上线|删除|合并|提交|付款|改代码|修改代码|\b(?:push|publish|deploy|delete|merge|commit)\b)|^\b(?:can|could|would|will|shall|should)\s+(?:you|we|i)\b|^\b(?:please|how\s+about|mind)\b|^(?:(?:ok|ready|want|shall\s+we)\s+to\s+)?(?:push|deploy|publish|merge|delete|commit|pay)\b[^?]{0,32}\?$)/iu.test(clause)) ||
-        (!isFactualQuestion && /(?:推送|推到远端|推上去|发布|发版|上线|部署|删除|删掉|合并|合入|提交|改代码|修改代码|修一下|修复)[^？?]{0,28}(?:行吗|好吗|可以吗|吗)[？?]$/u.test(clause))
+        (!isPurePastDiagnostic && /(?:直接|帮我|请先|请直接|吧[？?]$|^(?:能|可以|能否|麻烦|请)[^？?]{0,24}(?:推送|发布|部署|上线|删除|删了|删掉|清空|合并|提交|付款|转账|发邮件|对外发送|改代码|修改代码|\b(?:push|publish|deploy|delete|drop|merge|commit|pay|purchase|transfer|email)\b)|^\b(?:can|could|would|will|shall|should)\s+(?:you|we|i)\b|^\b(?:please|how\s+about|mind)\b|^(?:(?:ok|ready|want|shall\s+we)\s+to\s+)?(?:force\s+push|push|deploy|publish|merge|delete|drop|wipe|commit|pay|purchase|transfer|email)\b[^?]{0,36}\?$)/iu.test(clause)) ||
+        (!isPurePastDiagnostic && hasActionWord && /(?:行吗|好吗|可以吗|吗)[？?]$/u.test(clause)) ||
+        (hasActionWord && !isPurePastDiagnostic)
       if (!isPoliteRequestQuestion) continue
     }
     activeClauses.push(clause)
