@@ -113,6 +113,7 @@ export async function writeJsonAtomic(file, value) {
   try {
     if (!ensuredDirs.has(dir)) {
       await mkdir(dir, { recursive: true })
+      if (ensuredDirs.size >= 64) ensuredDirs.clear()
       ensuredDirs.add(dir)
     }
     try {

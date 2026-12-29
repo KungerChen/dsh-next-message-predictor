@@ -516,4 +516,6 @@ export const NMP_LOCALE_KO = {
   "settings.sourceHabit": "습관",
   "settings.sourcePinned": "고정",
   "settings.sourceContext": "컨텍스트",
+  "settings.triggerBreakdown": "트리거 내역",
+  "settings.copyFailed": "복사 실패",
 }

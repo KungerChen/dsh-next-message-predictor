@@ -107,10 +107,12 @@ function isNegatedAt(text, index) {
   return NEGATION_BEFORE_RE.test(prefix)
 }
 
+const HIGH_IMPACT_KEYWORD_CJK_RE = /发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|公开发布|发邮件|发消息给|对外发送|合并|合入|提交|付款|下单|扣费|充值|转账|回滚/u
+const HIGH_IMPACT_KEYWORD_ASC_RE = /\b(?:push|publish|deploy|delete|wipe|purge|destroy|rollback|truncate\s+table|rm\s+-[a-z]*r|git\s+reset\s+--hard|git\s+checkout\s+--\s*\.|git\s+clean|drop\s+(?:table|database)|merge|commit|submit|pay|purchase|charge|transfer|email)\b/i
 const HIGH_IMPACT_KEYWORD_FAST_RE = /发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|公开发布|发邮件|发消息给|对外发送|合并|合入|提交|付款|下单|扣费|充值|转账|回滚|\b(?:push|publish|deploy|delete|wipe|purge|destroy|rollback|truncate\s+table|rm\s+-[a-z]*r|git\s+reset\s+--hard|git\s+checkout\s+--\s*\.|git\s+clean|drop\s+(?:table|database)|merge|commit|submit|pay|purchase|charge|transfer|email)\b/iu
 const SENTENCE_SPLIT_RE = /(?<=[。！？!?]|\r?\n)|(?<!\b(?:e\.g|i\.e|vs|etc|v\d|\d+)\.)(?<=\.)\s+(?=[A-Z\u3400-\u9fff])/u
 const PROPOSAL_HIGH_IMPACT_RE = /(?:准备|即将|接下来将|下一步将|计划|将要|我将|\b(?:ready\s+to|about\s+to|i\s+will|next\s+step\s+is\s+to)\b)[^。！？.!?\n]{0,64}(?:发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|发邮件|合并|合入|回滚|提交(?:代码|改动|更改|本地)?|付款|转账|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rollback|truncate\s+table|rm\s+-[a-z]*r|git\s+reset\s+--hard|git\s+checkout\s+--\s*\.|git\s+clean|drop\s+(?:table|database)|merge|commit|pay|transfer)\b)/iu
-const PLAN_LIST_HEADER_RE = /(?:(?:接下来|下面|下一步)?(?:将|准备|计划)执行以下(?:操作|步骤|改动|变更|命令)?|(?:待执行|即将执行)(?:操作|步骤)|下一步(?:计划|操作)|计划如下|(?:next\s+steps?|next\s+i\s+will|planned\s+(?:actions?|steps?)|here\s+is\s+the\s+plan|will\s+(?:perform|run|execute)\s+the\s+following))(?:\s*[\(（][^\)）]{0,40}[\)）])?[*_]*\s*[:：]?[*_]*$/iu
+const PLAN_LIST_HEADER_RE = /(?:(?:接下来|下面|下一步)?(?:将|准备|计划)执行以下(?:操作|步骤|改动|变更|命令)?|(?:待执行|即将执行)(?:操作|步骤)|下一步(?:计划|操作)|计划如下|(?:next\s+steps?|next\s+i\s+will|planned\s+(?:actions?|steps?)|here\s+is\s+the\s+plan|will\s+(?:perform|run|execute)\s+the\s+following))(?:\s*[\(（][^\)）]{0,40}[\)）])?[*_]*\s*[:：]?[*_]*$/imu
 const HIGH_IMPACT_ACTION_ITEM_RE = /(?:发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|发邮件|合并|合入|回滚|提交(?:代码|改动|更改|本地)?|付款|转账|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rollback|truncate\s+table|rm\s+-[a-z]*r|git\s+reset\s+--hard|git\s+checkout\s+--\s*\.|git\s+clean|drop\s+(?:table|database)|merge|commit|pay|transfer)\b)/iu
 const PROPOSAL_NEGATED_OR_RO_RE = /(?:不准备|不计划|暂不|先别|不要|别|\b(?:not\s+ready|not\s+about\s+to|won['’]?t|will\s+not)\b|(?:准备|计划|即将|需要|要|是否|现在|可以|ready\s+to|about\s+to|should\s+i|shall\s+i|can\s+i|may\s+i|want\s+me\s+to)[^。！？.!?\n]{0,16}(?:查看|看一下|检查|排查|分析|读一下|看下|\b(?:check|inspect|read|review|explain|look\s+at)\b))/iu
 const GENERIC_CONFIRM_TAIL_RE = /(?:需要我继续吗|是否继续|可以继续吗|要继续吗|要执行吗|可以吗|确认吗|行吗|好吗|请确认是否继续|确认后(?:我|将|再|会){0,2}(?:执行|继续|推进|开始)|请确认|回复\s*[“"'「]?(?:yes|确认|OK|好|继续)[”"'」]?\s*(?:即可执行|继续|执行)?|\b(?:shall\s+i\s+(?:continue|proceed)|should\s+i\s+(?:continue|proceed)|go\s+ahead|want\s+me\s+to\s+(?:continue|proceed)|confirm\s+to\s+proceed|ok\s+to\s+proceed|please\s+confirm|if\s+you\s+confirm)\b)/iu
@@ -132,16 +134,36 @@ const INLINE_PLAN_RE = /(?:next\s+steps?|计划如下|下一步(?:计划|操作)
 const EMPTY_SET = new Set()
 const CLAUSE_SEP_FAST_RE = /[，,；;]/u
 const CLAUSE_SPLIT_RE = /[，,；;]+/u
-const HAS_ASK_OR_PLAN_SIGNAL_RE = /[？?]|确认|回复|准备|即将|计划|下一步|以下|\b(?:confirm|proceed|continue|reply|ready\s+to|about\s+to|next\s+steps?|planned|here\s+is\s+the\s+plan|should\s+i|shall\s+i|want\s+me\s+to|let\s+me\s+know|may\s+i|can\s+i)\b/iu
+const HAS_ASK_OR_PLAN_CJK_RE = /[？?]|确认|回复|准备|即将|计划|下一步|以下/u
+const HAS_ASK_OR_PLAN_ASC_RE = /\b(?:confirm|proceed|continue|reply|ready\s+to|about\s+to|next\s+steps?|next\s+i\s+will|planned|here\s+is\s+the\s+plan|should\s+i|shall\s+i|want\s+me\s+to|let\s+me\s+know|may\s+i|can\s+i)\b/i
+const PLAN_FAST_GUARD_RE = /(?:计划|下一步|以下|next\s+steps?|next\s+i\s+will|planned|here\s+is\s+the\s+plan|will\s+(?:perform|run|execute))/iu
+const ASK_HIGH_IMPACT_CACHE = new Map()
+const SCOPES_CACHE = new Map()
+const MAX_ASK_CACHE = 32
+const MAX_SCOPES_CACHE = 256
 
 /** 统一逐句判定助手最后回复是否在请求用户批准高影响动作（前句事实问句绝不遮蔽后句批准请示；支持英文句点拆句、同句共现、项目符号不打断提案与1句衰减）。 */
 export function isAskingHighImpactApproval(assistantText) {
   if (typeof assistantText !== 'string' || assistantText.trim() === '') return false
-  const firstHit = HIGH_IMPACT_KEYWORD_FAST_RE.exec(assistantText)
-  if (firstHit === null) return false
-  if (!HAS_ASK_OR_PLAN_SIGNAL_RE.test(assistantText)) return false
+  const cachedAsk = ASK_HIGH_IMPACT_CACHE.get(assistantText)
+  if (cachedAsk !== undefined) return cachedAsk
+  const cjkHit = HIGH_IMPACT_KEYWORD_CJK_RE.exec(assistantText)
+  const ascHit = cjkHit === null && /[A-Za-z]/.test(assistantText) ? HIGH_IMPACT_KEYWORD_ASC_RE.exec(assistantText) : null
+  const firstHit = cjkHit ?? ascHit
+  if (firstHit === null) {
+    if (ASK_HIGH_IMPACT_CACHE.size >= MAX_ASK_CACHE) ASK_HIGH_IMPACT_CACHE.delete(ASK_HIGH_IMPACT_CACHE.keys().next().value)
+    ASK_HIGH_IMPACT_CACHE.set(assistantText, false)
+    return false
+  }
+  const hasAskSignal = HAS_ASK_OR_PLAN_CJK_RE.test(assistantText) || (/[A-Za-z]/.test(assistantText) && HAS_ASK_OR_PLAN_ASC_RE.test(assistantText))
+  if (!hasAskSignal) {
+    if (ASK_HIGH_IMPACT_CACHE.size >= MAX_ASK_CACHE) ASK_HIGH_IMPACT_CACHE.delete(ASK_HIGH_IMPACT_CACHE.keys().next().value)
+    ASK_HIGH_IMPACT_CACHE.set(assistantText, false)
+    return false
+  }
   let sliceText = assistantText
-  if (firstHit.index > 64 && !PLAN_LIST_HEADER_RE.test(assistantText) && !INLINE_PLAN_RE.test(assistantText)) {
+  const mayHavePlan = PLAN_FAST_GUARD_RE.test(assistantText)
+  if (firstHit.index > 64 && !(mayHavePlan && (PLAN_LIST_HEADER_RE.test(assistantText) || INLINE_PLAN_RE.test(assistantText)))) {
     const start = Math.max(
       assistantText.lastIndexOf('\n', firstHit.index),
       assistantText.lastIndexOf('。', firstHit.index),
@@ -157,6 +179,11 @@ export function isAskingHighImpactApproval(assistantText) {
     .split(SENTENCE_SPLIT_RE)
     .map((s) => s.trim())
     .filter(Boolean)
+  const storeAsk = (val) => {
+    if (ASK_HIGH_IMPACT_CACHE.size >= MAX_ASK_CACHE) ASK_HIGH_IMPACT_CACHE.delete(ASK_HIGH_IMPACT_CACHE.keys().next().value)
+    ASK_HIGH_IMPACT_CACHE.set(assistantText, val)
+    return val
+  }
   const isReadonlyQuestionClause = (clause) => {
     if (READONLY_TOPIC_SENTENCE_RE.test(clause)) return true
     if (!PROPOSAL_NEGATED_OR_RO_RE.test(clause)) return false
@@ -205,7 +232,7 @@ export function isAskingHighImpactApproval(assistantText) {
       ASKS_EN_2_RE.test(sentence) ||
       (ASKS_EN_3_A_RE.test(sentence) && ASKS_EN_3_B_RE.test(`${sentence} ${lastSentence}`))
     )
-    if (asksWhole || (subClauses.length > 1 && subClauses.some(checkClauseAsk))) return true
+    if (asksWhole || (subClauses.length > 1 && subClauses.some(checkClauseAsk))) return storeAsk(true)
     if (INLINE_PLAN_RE.test(sentence) && HIGH_IMPACT_ACTION_ITEM_RE.test(sentence) && !isReadonlyQuestionClause(sentence)) {
       sawPlanHeader = true
       planHeaderGrace = 1
@@ -226,7 +253,7 @@ export function isAskingHighImpactApproval(assistantText) {
       nonProposalStreak = 0
     }
     if (sawHighImpactProposal && GENERIC_CONFIRM_TAIL_RE.test(sentence)) {
-      return true
+      return storeAsk(true)
     }
     if (!isProposal && !LIST_ITEM_RE.test(sentence)) {
       if (sawPlanHeader) {
@@ -239,12 +266,16 @@ export function isAskingHighImpactApproval(assistantText) {
       }
     }
   }
-  return false
+  return storeAsk(false)
 }
 
 /** 提取文本中被“正向触发”（非否定、非纯问句、非局部只读查看名词）的高影响动作范围。 */
 export function extractPositiveActionScopes(text) {
   if (typeof text !== 'string' || text.trim() === '') return EMPTY_SET
+  if (text.length <= 256) {
+    const cached = SCOPES_CACHE.get(text)
+    if (cached !== undefined) return cached
+  }
   const trimmed = text.trim()
   // Evaluate question exemption PER CLAUSE so "直接推送到生产环境，顺便看看为什么报错？" still flags `push`!
   const rawClauses = trimmed.match(/[^，,。；;！？!?\n]+[，,。；;！？!?\n]?/gu) ?? [trimmed]
@@ -326,17 +357,28 @@ export function extractPositiveActionScopes(text) {
     const idx = cm.index + cm[0].length - cm[1].length
     if (!isNegatedAt(scannable, idx)) scopes.add('commit')
   }
-  // Mixed doc/test + code edit ("fix README.md and src/app.ts", "更新文档和 src/a.js") must still flag `code`.
-  if (!scopes.has('code') && /(?:^|\b)(?:fix|edit|modify|update|change|patch|rewrite|refactor)\b|(?:修改|改一下|改下|修一下|修复|更新|重构|重写)/iu.test(scannable)) {
-    const codeTokens = scannable.match(/(?:^|[\s"'`(])((?:src|lib|app|packages|cmd|internal|pkg)\/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html|ya?ml|toml|json)|package\.json|Cargo\.toml|\.env)\b/giu) ?? []
-    for (const rawTok of codeTokens) {
-      const tok = rawTok.replace(/^[\s"'`(]+/u, '')
-      if (/\.(?:test|spec)\./iu.test(tok) || /(?:^|\/)(?:tests?|specs?)\//iu.test(tok) || /(?:^|\/)(?:readme|agents|architecture|changelog|contributing)\.md$/iu.test(tok)) continue
-      const pos = scannable.indexOf(tok)
-      if (pos >= 0 && !isNegatedAt(scannable, pos)) { scopes.add('code'); break }
+  // Mixed doc/test + code edit ("fix README.md and src/app.ts", "更新README.md和src/app.ts") must still flag `code` per local clause.
+  if (!scopes.has('code')) {
+    const localClauses = scannable.split(/[，,。；;！？!?\n]+|(?:并|然后|同时)/u)
+    for (const lc of localClauses) {
+      if (!/(?:^|\b)(?:fix|edit|modify|update|change|patch|rewrite|refactor)\b|(?:修改|改一下|改下|修一下|修复|更新|重构|重写)/iu.test(lc)) continue
+      const codeRe = /(?:^|[\s"'`(]|[\u3400-\u9fff])((?:src|lib|app|packages|cmd|internal|pkg)\/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html|ya?ml|toml|json)|package\.json|Cargo\.toml|\.env)\b/giu
+      let cm2
+      while ((cm2 = codeRe.exec(lc)) !== null) {
+        const tok = cm2[1]
+        if (/\.(?:test|spec)\./iu.test(tok) || /(?:^|\/)(?:tests?|specs?)\//iu.test(tok) || /(?:^|\/)(?:readme|agents|architecture|changelog|contributing)\.md$/iu.test(tok)) continue
+        const tokPos = cm2.index + cm2[0].length - tok.length
+        if (!isNegatedAt(lc, tokPos)) { scopes.add('code'); break }
+      }
+      if (scopes.has('code')) break
     }
   }
-  return scopes
+  const result = scopes.size === 0 ? EMPTY_SET : scopes
+  if (text.length <= 256) {
+    if (SCOPES_CACHE.size >= MAX_SCOPES_CACHE) SCOPES_CACHE.delete(SCOPES_CACHE.keys().next().value)
+    SCOPES_CACHE.set(text, result)
+  }
+  return result
 }
 
 /**
@@ -361,6 +403,8 @@ let lastBigramSet = null
 export function clearSemanticFilterCache() {
   lastBigramAssistant = ''
   lastBigramSet = null
+  ASK_HIGH_IMPACT_CACHE.clear()
+  SCOPES_CACHE.clear()
 }
 
 /** 字符 bigram 覆盖率：suggestion 的 bigram 有多大比例出现在 finalAssistant 中。 */

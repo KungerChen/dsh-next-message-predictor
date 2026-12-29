@@ -35,22 +35,25 @@ const LANG_ERR_COLON_RE = /\b[A-Z][a-z]+(?:Error|Exception)(?:\s*\[[^\]]+\])?\s*
 const LANG_INLINE_CLI_RE = /\b(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker|kubectl|gh|tsc|eslint|vitest|jest|curl|deno|psql|redis-cli|aws|ssh|rg|grep|terraform|helm|mvn|gradle|dotnet|swift|flutter|ruff|mypy|playwright)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+(?:=[^\s\u3400-\u9fff]+)?|(?!(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|show|shows|did|does|why|how|what|here|there|when|with|from|into|that|this|but|and|not|fail|failed|fails|work|works|print|prints|return|returns|output|outputs)\b)[A-Za-z0-9_.:/@=-]+)){0,4}|\bgo\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bnode\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bmake\s+(?:-[A-Za-z]|[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)(?=\s|$))/gu
 
 function stripCodeAndPathsForLang(raw) {
-  return String(raw ?? '')
-    .replace(LANG_CODE_FENCE_RE, ' ')
-    .replace(LANG_INLINE_CODE_RE, ' ')
-    .replace(LANG_SHORT_QUOTED_CJK_RE, ' ')
-    .replace(LANG_URL_RE, ' ')
-    .replace(LANG_PATH_RE, ' ')
-    .replace(LANG_TRACE_LINE_RE, ' ')
-    .replace(LANG_CN_COLON_ERR_RE, ' ')
-    .replace(LANG_ERR_COLON_RE, ' ')
-    .replace(LANG_INLINE_CLI_RE, ' ')
+  let s = String(raw ?? '')
+  if (s === '') return ''
+  if (s.includes('```')) s = s.replace(LANG_CODE_FENCE_RE, ' ')
+  if (s.includes('`')) s = s.replace(LANG_INLINE_CODE_RE, ' ')
+  if (/[\u3400-\u9fff]/.test(s) && /['"“‘]/.test(s)) s = s.replace(LANG_SHORT_QUOTED_CJK_RE, ' ')
+  if (s.includes('http')) s = s.replace(LANG_URL_RE, ' ')
+  if (s.includes('/')) s = s.replace(LANG_PATH_RE, ' ')
+  if (s.includes('\n') || s.includes('Error') || s.includes('FAIL') || s.includes('at ') || s.includes('File ')) s = s.replace(LANG_TRACE_LINE_RE, ' ')
+  if (s.includes('：')) s = s.replace(LANG_CN_COLON_ERR_RE, ' ')
+  if (s.includes(':') && (s.includes('Error') || s.includes('Exception'))) s = s.replace(LANG_ERR_COLON_RE, ' ')
+  if (/[A-Za-z]/.test(s)) s = s.replace(LANG_INLINE_CLI_RE, ' ')
+  return s
 }
 
 function isBareCliMessageForLang(raw) {
   const s = String(raw ?? '').trim()
+  if (s.length < 4) return false
   if (LANG_CJK_RE.test(s)) return false
-  const unquoted = s.replace(LANG_QUOTED_RE, ' ')
+  const unquoted = s.includes('"') || s.includes("'") ? s.replace(LANG_QUOTED_RE, ' ') : s
   if (LANG_CLI_EN_PROSE_RE.test(unquoted)) return false
   return LANG_BARE_CLI_RE.test(s)
 }
@@ -352,7 +355,10 @@ export function buildPredictionInput(messages, options) {
       const role = message.role === 'assistant' ? 'Assistant' : 'User'
       const raw = typeof message.text === 'string' ? message.text : ''
       if (raw === '') continue
-      const text = raw.replace(/^([ \t]*)\[(User|Assistant|用户|助手)\]/gimu, '$1［$2］').replace(/^([ \t]*)(Turn facts|回合事实)/gimu, '$1〔$2〕')
+      const text = raw
+        .replace(/^([ \t\u200B-\u200F\uFEFF]*)\[(User|Assistant|System|Developer|Tool|用户|助手|系统)\]/gimu, '$1［$2］')
+        .replace(/^([ \t\u200B-\u200F\uFEFF]*)(Turn facts|回合事实|Note:|补充：)/gimu, '$1〔$2〕')
+        .replace(/<\/?next_user_message_prediction>/giu, '［nmp-tag］')
       lines.push(`[${role}] ${text}`)
       lines.push('')
     }
@@ -372,7 +378,10 @@ export function buildPredictionInput(messages, options) {
     const raw = typeof message.text === 'string' ? message.text : ''
     if (raw === '') continue
     // 消息正文里行首的“[用户]”“[助手]”改成全角括号：正文不能冒充另一位说话人。
-    const text = raw.replace(/^([ \t]*)\[(用户|助手|User|Assistant)\]/gimu, '$1［$2］').replace(/^([ \t]*)(Turn facts|回合事实)/gimu, '$1〔$2〕')
+    const text = raw
+      .replace(/^([ \t\u200B-\u200F\uFEFF]*)\[(用户|助手|系统|User|Assistant|System|Developer|Tool)\]/gimu, '$1［$2］')
+      .replace(/^([ \t\u200B-\u200F\uFEFF]*)(Turn facts|回合事实|Note:|补充：)/gimu, '$1〔$2〕')
+      .replace(/<\/?next_user_message_prediction>/giu, '［nmp-tag］')
     lines.push(`[${role}] ${text}`)
     lines.push('')
   }

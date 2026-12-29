@@ -17,7 +17,7 @@ const MACRO_TOKEN_RE = /\{(cmd|file|error)\}/gu
 const SAFE_ENTITY_FILE_RE = /^[A-Za-z0-9_./-]+$/u
 const SAFE_ENTITY_ERR_RE = /^[A-Za-z0-9_.:/-]+$/u
 const SENSITIVE_ENTITY_RE = /(?:\.env|secret|cred(?:ential|s)?|pass(?:wd|word|phrase)?|pwd|api[_-]?key|token|(?:^|[\\/])auth\.(?:json|ya?ml|toml|env|ini)|oauth|jwt|cookie|private(?:[_-]key|\.(?:json|ya?ml|pem|key))|id_(?:rsa|dsa|ecdsa|ed25519)|npmrc|pypirc|netrc|htpasswd|kubeconfig|service[-_]?account|keystore|vault|tfstate|tfvars|\.(?:pem|key|p12|pfx|jks)(?:\.|$))/iu
-const OPEN_LOOP_DANGEROUS_RE = /(?:^|[\s;|&])(?:rm\s+-[a-z]+|curl|wget|bash|sh|pwsh|powershell|chmod|chown|sudo|python3?|node|cmd\s+\/c|env\s+[A-Za-z_]|xargs|source|export)(?:[\s;|&]|$)/iu
+const OPEN_LOOP_DANGEROUS_RE = /(?:^|[\s;|&])(?:rm\s+-[a-z]+|curl|wget|bash|sh|pwsh|powershell|chmod|chown|sudo|python3?|node|cmd(?:\.exe)?\s+\/c|iex|npx|bun|deno|eval|perl|ruby|php|remove-item|ssh|scp|certutil|env\s+[A-Za-z_]|xargs|source|export)(?:[\s;|&]|$)/iu
 
 function isSafePathOrErrorEntity(value, kind = 'error') {
   if (typeof value !== 'string') return false
@@ -104,8 +104,11 @@ export function buildInstantCandidates(input) {
 
   const rawProposals = []
 
-  // 1) Unresolved error / non-zero exit (respects readonly/no-code restrictions).
+  // 1) Unresolved error / non-zero exit (class-specific type/lint/build/test, respects readonly/no-code restrictions).
   const assistantTextEarly = typeof finalAssistantText === 'string' ? finalAssistantText : ''
+  const errClass = typeof entities.errorClass === 'string' && entities.errorClass !== ''
+    ? entities.errorClass
+    : (typeof rawEntities?.errorClass === 'string' ? rawEntities.errorClass : '')
   if (
     /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(assistantTextEarly) &&
     !/(?:\bno\s+(?:merge\s+)?conflicts?\b|\bno\s+<<<<<<<\b|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(assistantTextEarly)
@@ -120,16 +123,25 @@ export function buildInstantCandidates(input) {
     if (entities.error) {
       if (codeRestricted) {
         rawProposals.push(lang === 'en' ? `Investigate the \`${entities.error}\` error` : `排查 \`${entities.error}\` 的报错原因`)
+      } else if (errClass === 'type') {
+        rawProposals.push(lang === 'en' ? `Fix the \`${entities.error}\` type error` : `修复 \`${entities.error}\` 类型报错`)
+      } else if (errClass === 'test') {
+        rawProposals.push(lang === 'en' ? `Debug the failing test \`${entities.error}\`` : `排查失败测试 \`${entities.error}\``)
       } else {
         rawProposals.push(lang === 'en' ? `Fix the \`${entities.error}\` failure` : `修复 \`${entities.error}\` 报错`)
       }
+    } else if (errClass === 'lint') {
+      rawProposals.push(lang === 'en' ? (codeRestricted ? 'Analyze the lint errors' : 'Fix the lint errors') : (codeRestricted ? '排查 lint 报错原因' : '修复 lint 报错'))
+    } else if (errClass === 'build') {
+      rawProposals.push(lang === 'en' ? (codeRestricted ? 'Analyze the build error' : 'Fix the build error') : (codeRestricted ? '排查构建报错原因' : '修复构建报错'))
     } else {
       rawProposals.push(lang === 'en' ? (codeRestricted ? 'Analyze the root cause of this error' : 'Check and fix the failing error') : (codeRestricted ? '排查这个报错的原因' : '检查并修复这个报错'))
     }
   }
 
-  // 2) Files edited without verification test run (docs-only edit uses doc-check suggestion).
-  const isDocsOnlyEdit = needsTest && entities.file !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(entities.file) && (!turnStats || turnStats.fileWrites <= 1) && (assistantTextEarly.trim() === '' || /(?:更新|修改|编辑|整理|写入|补全|updated|edited|modified|wrote|revised)/iu.test(assistantTextEarly))
+  // 2) Files edited without verification test run (docs-only edits, including multiple .md files, use doc-check suggestion).
+  const hasNonDocCodeMention = /(?:^|[\s`"'(])(?:src|lib|app|packages|cmd|internal|pkg)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|vue|svelte|c|cpp|h|rb|php|swift|kt)\b/iu.test(assistantTextEarly)
+  const isDocsOnlyEdit = needsTest && entities.file !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(entities.file) && !hasNonDocCodeMention && (assistantTextEarly.trim() === '' || /(?:更新|修改|编辑|整理|写入|补全|updated|edited|modified|wrote|revised)/iu.test(assistantTextEarly))
   if (isDocsOnlyEdit) {
     rawProposals.push(lang === 'en' ? 'Check doc links and examples' : '检查一下文档链接和示例是否一致')
   } else if (needsTest) {
@@ -158,9 +170,11 @@ export function buildInstantCandidates(input) {
     }
   }
 
-  // 2c) Code review / audit findings -> fix by priority (when code edits allowed).
+  // 2c) Code review / audit findings -> fix by priority (with negation guards so "0 warnings"/"no bugs found" stay silent).
   if ((!turnStats || turnStats.fileWrites === 0) && !codeRestricted && !hasError && !(ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true) && ctx.assistantAskingHighImpact !== true) {
-    const hasAuditFindings = /(?:^|\n)\s*[-*•]?\s*(?:\*{0,2})?(?:P0|P1|严重风险|缺陷|漏洞|(?<![A-Za-z])(?:bug|issue|warning)(?![A-Za-z]))/iu.test(assistantTextEarly)
+    const hasAuditFindings =
+      /(?:^|\n)\s*[-*•]?\s*(?:\*{0,2})?(?:P0|P1|严重风险|缺陷|漏洞|(?<![A-Za-z])(?:bug|issue|warning)(?![A-Za-z]))/iu.test(assistantTextEarly) &&
+      !/(?:\b(?:0|no)\s+(?:bugs?|issues?|warnings?|errors?)\b|\b(?:bugs?|issues?|warnings?)\s*:\s*none\b|无(?:严重风险|缺陷|漏洞|问题|警告)|没有(?:发现)?(?:缺陷|漏洞|问题|bug))/iu.test(assistantTextEarly)
     if (hasAuditFindings) rawProposals.push(lang === 'en' ? 'Fix these issues by priority' : '按优先级逐项修复这些问题')
   }
 

@@ -477,10 +477,13 @@ function escapeTemplateLiteral(s) {
     .replace(/\r/g, '\\r')
 }
 
-// V4 UTF-8-byte-aware LZ77 codec: 123-char safe continuation alphabet (\x00..127) + optional CJK len=1 SHORT2 + 15 SHORT2 + 12 SHORT3 + FULL + LONG4.
+// V5 NUL-free UTF-8-byte-aware LZ77 codec: 122-char safe continuation alphabet (1..127, ZERO \x00!) + optional CJK len=1 SHORT2 + 40 SHORT2 + 20 SHORT3 global-rarest ASCII leads + FULL + LONG4.
+const LZ_SHORT2_CODES = [2,4,5,6,7,8,9,11,12,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,33,38,42,60,62,88,89,91,93,94,95,126,127]
+const LZ_SHORT3_CODES = [35,37,39,43,48,50,51,52,53,54,55,56,57,61,63,64,71,74,81,124]
+const LZ_SPECIAL_SET = new Set([1, 3, ...LZ_SHORT2_CODES, ...LZ_SHORT3_CODES])
 const LZ_ALPHA = (() => {
   let s = ''
-  for (let c = 0; c <= 127; c += 1) {
+  for (let c = 1; c <= 127; c += 1) {
     if (c === 10 || c === 13 || c === 36 || c === 92 || c === 96) continue
     s += String.fromCharCode(c)
   }
@@ -489,7 +492,7 @@ const LZ_ALPHA = (() => {
 const LZ_PRINT = (() => {
   let s = ''
   for (let c = 32; c < 127; c += 1) {
-    if (c === 36 || c === 92 || c === 96) continue
+    if (c === 36 || c === 92 || c === 96 || LZ_SPECIAL_SET.has(c)) continue
     s += String.fromCharCode(c)
   }
   return s
@@ -497,16 +500,13 @@ const LZ_PRINT = (() => {
 const LZ_BASE = LZ_ALPHA.length // 122
 const LZ_MARK_FULL = '\x01'
 const LZ_MARK_LONG4 = '\x03'
-const LZ_SHORT2_CODES = [0x04, 0x05, 0x06, 0x07, 0x08, 0x0b, 0x0c, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15]
-const LZ_SHORT3_CODES = [0x02, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x7f]
 const LZ_SHORT2_CHARS = LZ_SHORT2_CODES.map((c) => String.fromCharCode(c))
 const LZ_SHORT3_CHARS = LZ_SHORT3_CODES.map((c) => String.fromCharCode(c))
-const LZ_SPECIAL_SET = new Set([1, 3, ...LZ_SHORT2_CODES, ...LZ_SHORT3_CODES])
-const LZ_SHORT2_MAX_DIST = Math.floor((LZ_SHORT2_CODES.length * LZ_BASE) / 4) // 457
+const LZ_SHORT2_MAX_DIST = Math.floor((LZ_SHORT2_CODES.length * LZ_BASE) / 4) // 1220
 const LZ_SHORT2_MAX_LEN = 5
-const LZ_SHORT3_MAX_DIST = Math.floor((LZ_SHORT3_CODES.length * LZ_BASE * LZ_BASE) / 17) // 10506
+const LZ_SHORT3_MAX_DIST = Math.floor((LZ_SHORT3_CODES.length * LZ_BASE * LZ_BASE) / 17) // 17510
 const LZ_SHORT3_MAX_LEN = 18
-const LZ_FULL_MAX_DIST = Math.floor((LZ_PRINT.length * LZ_BASE * LZ_BASE) / 17) // 80554
+const LZ_FULL_MAX_DIST = Math.floor((LZ_PRINT.length * LZ_BASE * LZ_BASE) / 17) // 52531
 const LZ_LONG4_MAX_DIST = Math.floor((LZ_BASE * LZ_BASE * LZ_BASE) / 72) // 25219
 const LZ_LONG4_MAX_LEN = 90
 
@@ -985,9 +985,137 @@ function applyMicroOptimizations(chunksList, rawDecls) {
     if (new RegExp(`(?<!\\.)\\.${name}\\b|[{,]\\s*${name}\\s*:|(?<!\\$)\\{\\s*${name}\\s*[,}]`).test(allCode)) continue
     renameMap.set(name, nextShort())
   }
+  // Conservative unique-name local shortener: shorten local const/let/var/function names (len >= 10)
+  // declared strictly once outside skipped chunks, never used as property access/key/shorthand/destructure/param/accessor.
+  let codeOnly = ''
+  transformCodeOutsideStrings(allCode, (c) => { codeOnly += c + '""'; return c })
+  const allSkippedCode = chunksList.filter((c) => isSkippedChunk(c)).join('\n')
+  const localDeclCounts = new Map()
+  for (const m of codeOnly.matchAll(/\b(?:const|let|var|function\*?)\s+([a-z][a-zA-Z0-9_]{9,})\b/g)) {
+    const nm = m[1]
+    localDeclCounts.set(nm, (localDeclCounts.get(nm) ?? 0) + 1)
+  }
+  const freqCounts = new Map()
+  for (const m of codeOnly.matchAll(/\b([a-z][a-zA-Z0-9_]{9,})\b/g)) {
+    const nm = m[1]
+    if (localDeclCounts.get(nm) === 1) freqCounts.set(nm, (freqCounts.get(nm) ?? 0) + 1)
+  }
+  const PROP_KEY_SET = new Set()
+  for (const m of codeOnly.matchAll(/\.([a-z][a-zA-Z0-9_]{9,})\b|[{,]\s*([a-z][a-zA-Z0-9_]{9,})\s*:|(?<!\$)\{\s*([a-z][a-zA-Z0-9_]{9,})\s*[,}=]|\bcatch\s*\(\s*([a-z][a-zA-Z0-9_]{9,})\b|\b(?:get|set)\s+([a-z][a-zA-Z0-9_]{9,})\s*\(/g)) {
+    for (let g = 1; g <= 5; g += 1) if (m[g]) PROP_KEY_SET.add(m[g])
+  }
+  // Exclude any name appearing in a function/arrow parameter list.
+  for (const m of codeOnly.matchAll(/(?:\bfunction\s*[\w$]*|\)\s*=>|\b[A-Za-z_$][\w$]*)\s*\(([^()]{1,240})\)\s*(?:\{|=>)/g)) {
+    for (const pm of m[1].matchAll(/\b([a-z][a-zA-Z0-9_]{9,})\b/g)) PROP_KEY_SET.add(pm[1])
+  }
+  // Also exclude any name appearing inside a destructuring pattern right after `=` or `:` or `[,{]`.
+  for (const name of localDeclCounts.keys()) {
+    if (localDeclCounts.get(name) !== 1 || renameMap.has(name) || SAFE_SKIP_NAMES.has(name) || TYPE_HELPER_GLOBALS.has(name) || PROP_KEY_SET.has(name)) continue
+    if (!SAFE_SHORTEN_RE.test(name)) continue
+    if (new RegExp(`\\b${name}\\b`).test(allSkippedCode)) continue
+    if (new RegExp(`[,{]\\s*${name}\\s*(?:[,}=]|$)`).test(codeOnly)) continue
+    if ((freqCounts.get(name) ?? 0) >= 2) renameMap.set(name, nextShort())
+  }
   const identRe = renameMap.size > 0
     ? new RegExp(`\\b(${[...renameMap.keys()].sort((a, b) => b.length - a.length).join('|')})\\b`, 'g')
     : null
+// String-aware typeof rewrite (runs on code tokens + exact quoted type literal only, skipping strings/template text/regex).
+function replaceTypeofChecks(src) {
+  const TYPE_FN = { string: '_is', function: '_if', object: '_io', number: '_in', boolean: '_ib' }
+  const TYPEOF_RE = /^typeof ([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)(===|!==)'(string|function|object|number|boolean)'/
+  let out = ''
+  let i = 0
+  const n = src.length
+  let mode = 'code'
+  const tplBraces = []
+  let regexInClass = false
+  let lastCh = ''
+  let lastWord = ''
+  while (i < n) {
+    const ch = src[i]
+    const next = i + 1 < n ? src[i + 1] : ''
+    if (mode === 'code') {
+      if (ch === 't' && src.startsWith('typeof ', i) && lastCh !== '.' && !(lastWord !== '' && /[\p{ID_Continue}$_]/u.test(lastCh))) {
+        const m = TYPEOF_RE.exec(src.slice(i, i + 96))
+        if (m !== null) {
+          const expr = m[1]
+          const op = m[2]
+          const typ = m[3]
+          const afterCh = src[i + m[0].length] ?? ''
+          if (!TYPE_HELPER_GLOBALS.has(expr.split('.')[0]) && afterCh !== '*') {
+            out += `${op === '!==' ? '!' : ''}${TYPE_FN[typ]}(${expr})`
+            lastCh = ')'
+            lastWord = ''
+            i += m[0].length
+            continue
+          }
+        }
+      }
+      if (ch === "'" || ch === '"' || ch === '`' || (ch === '/' && (lastCh === '' || '(,=:[!&|?;{}~^+-*%<>'.includes(lastCh) || REGEX_PRECEDING_KEYWORDS.has(lastWord)))) {
+        out += ch
+        if (ch === "'") mode = 'sq'
+        else if (ch === '"') mode = 'dq'
+        else if (ch === '`') mode = 'tpl'
+        else { mode = 'regex'; regexInClass = false }
+        i += 1
+        continue
+      }
+      if (tplBraces.length > 0) {
+        if (ch === '{') tplBraces[tplBraces.length - 1] += 1
+        else if (ch === '}') {
+          tplBraces[tplBraces.length - 1] -= 1
+          if (tplBraces[tplBraces.length - 1] === 0) {
+            tplBraces.pop()
+            out += ch
+            mode = 'tpl'
+            i += 1
+            continue
+          }
+        }
+      }
+      if (/[\p{ID_Start}$_]/u.test(ch)) {
+        let j = i + 1
+        while (j < n && /[\p{ID_Continue}$_]/u.test(src[j])) j += 1
+        lastWord = src.slice(i, j)
+        lastCh = lastWord[lastWord.length - 1]
+        out += lastWord
+        i = j
+        continue
+      }
+      out += ch
+      if (ch !== ' ' && ch !== '\t' && ch !== '\n') { lastCh = ch; lastWord = '' }
+      i += 1
+      continue
+    }
+    if (mode === 'sq' || mode === 'dq') {
+      const q = mode === 'sq' ? "'" : '"'
+      out += ch
+      if (ch === '\\' && i + 1 < n) { out += next; i += 2; continue }
+      if (ch === q || ch === '\n') { mode = 'code'; lastCh = q; lastWord = '' }
+      i += 1
+      continue
+    }
+    if (mode === 'tpl') {
+      if (ch === '\\' && i + 1 < n) { out += ch + next; i += 2; continue }
+      if (ch === '$' && next === '{') { out += '${'; tplBraces.push(1); mode = 'code'; lastCh = '('; lastWord = ''; i += 2; continue }
+      out += ch
+      if (ch === '`') { mode = 'code'; lastCh = '`'; lastWord = '' }
+      i += 1
+      continue
+    }
+    if (mode === 'regex') {
+      out += ch
+      if (ch === '\\' && i + 1 < n && next !== '\n') { out += next; i += 2; continue }
+      if (ch === '[') regexInClass = true
+      else if (ch === ']') regexInClass = false
+      else if ((ch === '/' && !regexInClass) || ch === '\n') { mode = 'code'; lastCh = '/'; lastWord = ''; regexInClass = false }
+      i += 1
+      continue
+    }
+  }
+  return out
+}
+
   const applyTypeAndRename = (code) => {
     let s = code.replace(/\bArray\.isArray\(/g, '_iA(')
     s = s.replace(/\bNumber\.isFinite\(/g, '_nf(')
@@ -996,22 +1124,19 @@ function applyMicroOptimizations(chunksList, rawDecls) {
     s = s.replace(/\bMath\.min\(/g, '_mn(')
     s = s.replace(/\bMath\.round\(/g, '_mr(')
     s = s.replace(/\bObject\.freeze\(/g, '_of(')
-    s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.preventDefault\(\);(\1)\.stopPropagation\(\)/g, '_ps($1)')
+    s = s.replace(/\bObject\.keys\(/g, '_ok(')
+    s = s.replace(/\bparseFloat\(/g, '_pf(')
+    s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.preventDefault\(\)[;\n](\1)\.stopPropagation\(\)/g, '_ps($1)')
     s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.preventDefault\(\)/g, '_pd($1)')
     s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.stopPropagation\(\)/g, '_sp($1)')
-    s = s.replace(/\btypeof ([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)==='(string|function|object|number)'/g, (m, expr, typ) => {
-      const root = expr.split('.')[0]
-      if (TYPE_HELPER_GLOBALS.has(root)) return m
-      const fn = typ === 'string' ? '_is' : typ === 'function' ? '_if' : typ === 'object' ? '_io' : '_in'
-      return `${fn}(${expr})`
-    })
+    s = s.replace(/([^,\[;\s]),(?=[}\]])/g, '$1')
     if (identRe !== null) s = s.replace(identRe, (m) => renameMap.get(m) ?? m)
     return s
   }
   return chunksList.map((chunk) => {
     if (isSkippedChunk(chunk)) return chunk
     const replaced = chunk.includes("'data-nmp-setting':") ? chunk.replace(/'data-nmp-setting':/g, '[_ds]:') : chunk
-    return transformCodeOutsideStrings(replaced, applyTypeAndRename)
+    return replaceTypeofChecks(transformCodeOutsideStrings(replaced, applyTypeAndRename))
   })
 }
 
@@ -1025,7 +1150,7 @@ window.__ModuleLoader__.load({
     var module = { exports: {} };
     var exports = module.exports;
     var react = require("react");
-    const _iA=Array.isArray,_is=v=>typeof v==='string',_if=v=>typeof v==='function',_io=v=>typeof v==='object',_in=v=>typeof v==='number',_nf=Number.isFinite,_ni=Number.isInteger,_mx=Math.max,_mn=Math.min,_mr=Math.round,_of=Object.freeze,_pd=e=>e?.preventDefault?.(),_sp=e=>e?.stopPropagation?.(),_ps=e=>{e?.preventDefault?.();e?.stopPropagation?.()},_ds='data-nmp-setting';
+    const _iA=Array.isArray,_is=v=>typeof v==='string',_if=v=>typeof v==='function',_io=v=>typeof v==='object',_in=v=>typeof v==='number',_ib=v=>typeof v==='boolean',_nf=Number.isFinite,_ni=Number.isInteger,_mx=Math.max,_mn=Math.min,_mr=Math.round,_of=Object.freeze,_ok=Object.keys,_pf=parseFloat,_pd=e=>e?.preventDefault?.(),_sp=e=>e?.stopPropagation?.(),_ps=e=>{e?.preventDefault?.();e?.stopPropagation?.()},_ds='data-nmp-setting';
 
 ${optChunks.join('\n')}
 

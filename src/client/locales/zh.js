@@ -516,4 +516,6 @@ export const NMP_LOCALE_ZH = {
   "settings.sourceHabit": "习惯",
   "settings.sourcePinned": "常用",
   "settings.sourceContext": "上下文",
+  "settings.triggerBreakdown": "触发来源",
+  "settings.copyFailed": "复制失败",
 }

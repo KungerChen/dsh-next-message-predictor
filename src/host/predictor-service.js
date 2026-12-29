@@ -261,9 +261,14 @@ export function createPredictorService(options) {
   const habitCacheBySession = boundedMap(32)
   /** Rolling per-route latency ring (max 9 samples per provider\0model\0effort) to skip provisional flash on fast routes (<450ms). */
   const routeLatencyRing = boundedMap(16)
+  const lastEffortByRoute = boundedMap(16)
   const recordRouteLatency = (routeObj, effort, ms) => {
     if (!Number.isFinite(ms) || ms < 0) return
-    const key = `${routeObj?.provider ?? ''}\u0000${routeObj?.model ?? ''}\u0000${effort ?? ''}`
+    const p = routeObj?.provider ?? ''
+    const m = routeObj?.model ?? ''
+    const e = effort ?? ''
+    const key = `${p}\u0000${m}\u0000${e}`
+    lastEffortByRoute.set(`${p}\u0000${m}`, e)
     let ring = routeLatencyRing.get(key)
     if (ring === undefined) {
       ring = []
@@ -273,11 +278,17 @@ export function createPredictorService(options) {
     if (ring.length > 9) ring.shift()
   }
   const routeKeyFor = (sessionId) => {
-    if (effective.config.modelMode === 'fixed' && effective.config.fixedProvider && effective.config.fixedModel) {
-      return `${effective.config.fixedProvider}\u0000${effective.config.fixedModel}\u0000${effective.config.reasoningEffort ?? ''}`
+    if (effective.config.modelMode === 'fixed' && effective.config.provider && effective.config.model) {
+      const p = effective.config.provider
+      const m = effective.config.model
+      const e = lastEffortByRoute.get(`${p}\u0000${m}`) ?? (effective.config.reasoningEffort ?? '')
+      return `${p}\u0000${m}\u0000${e}`
     }
-    const sr = sessionId ? lastRouteBySession.get(sessionId) : null
-    if (sr) return `${sr.provider ?? ''}\u0000${sr.model ?? ''}\u0000${sr.reasoningEffort ?? ''}`
+    if (effective.config.modelMode === 'session' && sessionId) {
+      const sr = lastRouteBySession.get(sessionId)
+      if (!sr) return ''
+      return `${sr.provider ?? ''}\u0000${sr.model ?? ''}\u0000${sr.reasoningEffort ?? ''}`
+    }
     if (effective.config.modelMode === 'session' && !lastRoute) return ''
     return `${lastRoute?.provider ?? ''}\u0000${lastRoute?.model ?? ''}\u0000${lastRoute?.reasoningEffort ?? ''}`
   }
@@ -1001,12 +1012,18 @@ export function createPredictorService(options) {
       for (const text of rankedHabits) habitOut.push(text)
     }
     const hasPassPhase = ctx.turnStats?.testRuns > 0 && !needsTest && !hasError
+    const errClass = ctx.contextEntities?.errorClass ?? ''
     const hasConflictPhase = /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(finalAssistantText) &&
       !/(?:\bno\s+(?:merge\s+)?conflicts?\b|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(finalAssistantText)
     const hasStrongPhase = hasError || needsTest || hasConflictPhase || ctx.assistantAskingHighImpact === true || (ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true)
-    if (habitOut.length > 1 && (hasPassPhase || hasConflictPhase)) {
+    if (habitOut.length > 1 && (hasPassPhase || hasConflictPhase || errClass !== '')) {
       habitOut.sort((a, b) => {
-        const s = (t) => (hasPassPhase && /(?:diff|review|pr\b|提交|总结|排查)/iu.test(t) ? 2 : 0) + (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(t) ? 3 : 0)
+        const s = (t) =>
+          (hasPassPhase && /(?:diff|review|pr\b|提交|总结|排查)/iu.test(t) ? 2 : 0) +
+          (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(t) ? 3 : 0) +
+          (errClass === 'type' && /(?:type|类型|tsc|ts\d{4})/iu.test(t) ? 3 : 0) +
+          (errClass === 'lint' && /(?:lint|eslint|ruff|格式)/iu.test(t) ? 3 : 0) +
+          (errClass === 'build' && /(?:build|构建|打包|vite)/iu.test(t) ? 3 : 0)
         return s(b) - s(a)
       })
     }
@@ -1034,6 +1051,9 @@ export function createPredictorService(options) {
             if (lang === 'en') score += hasCjk ? -2 : 2
             if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
             if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
+            if (errClass === 'type' && /(?:type|类型|tsc|ts\d{4})/iu.test(text)) score += 3
+            if (errClass === 'lint' && /(?:lint|eslint|ruff|格式)/iu.test(text)) score += 3
+            if (errClass === 'build' && /(?:build|构建|打包|vite)/iu.test(text)) score += 3
             if (hasPassPhase && /(?:diff|review|pr\b|提交|总结)/iu.test(text)) score += 2
             if (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(text)) score += 3
             if (localDismissedKeys.size > 0 && localDismissedKeys.has(affinityKey(normalizePhraseKey(text)))) score -= 4
@@ -2870,16 +2890,40 @@ export function createPredictorService(options) {
         if (prewarm.cachedInstantKey === instantKey && Array.isArray(prewarm.cachedInstant)) {
           rawInstant = prewarm.cachedInstant
         } else {
-          rawInstant = buildInstantCandidates({
+          const finalAsst = Array.isArray(pCtx.messages) ? (pCtx.messages.at(-1)?.text ?? '') : ''
+          const baseInstant = buildInstantCandidates({
             constraints: pCtx.constraints,
             turnStats: pCtx.turnStats,
             entities: pCtx.contextEntities,
             openLoopTarget: pCtx.openLoopTarget ?? '',
-            finalAssistantText: Array.isArray(pCtx.messages) ? (pCtx.messages.at(-1)?.text ?? '') : '',
+            finalAssistantText: finalAsst,
             conversationLanguage: pCtx.conversationLanguage,
             maxChars: effective.config.maxSuggestionGraphemes,
             maxCount: 3,
           })
+          // Wave 22C: include validated macro-expanded pinned phrases inside 0ms provisionalOffer (strictly SOURCE_CONTEXT / zero-send).
+          const macroInstant = []
+          const pinnedRaw = Array.isArray(effective.config.pinnedPhrases) ? effective.config.pinnedPhrases : []
+          const pFilterCtx = { ...pCtx.constraints, finalAssistantText: finalAsst, conversationLanguage: pCtx.conversationLanguage, turnStats: pCtx.turnStats }
+          for (const rawP of pinnedRaw) {
+            if (typeof rawP !== 'string' || !rawP.includes('{')) continue
+            const exp = expandPinnedMacro(rawP, pCtx.contextEntities)
+            if (exp === '' || exp === rawP) continue
+            const val = validateSuggestionText(exp, { maxGraphemes: effective.config.maxSuggestionGraphemes })
+            if (!val.ok) continue
+            if (classifyDisplayDecision(val.text, finalAsst, pFilterCtx).decision === 'forbid') continue
+            macroInstant.push(val.text)
+            if (macroInstant.length >= 2) break
+          }
+          const seenI = new Set()
+          rawInstant = []
+          for (const t of [...baseInstant, ...macroInstant]) {
+            const k = normalizePhraseKey(t)
+            if (k === '' || seenI.has(k)) continue
+            seenI.add(k)
+            rawInstant.push(t)
+            if (rawInstant.length >= 3) break
+          }
           prewarm.cachedInstantKey = instantKey
           prewarm.cachedInstant = rawInstant
         }
@@ -3280,6 +3324,7 @@ export function createPredictorService(options) {
     cachedKeysByAnchor.clear()
     habitCacheBySession.clear()
     routeLatencyRing.clear()
+    lastEffortByRoute.clear()
     lastRouteBySession.clear()
     offeredTexts.clear()
     requestMemory.clear()

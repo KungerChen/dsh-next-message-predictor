@@ -516,4 +516,6 @@ export const NMP_LOCALE_FR = {
   "settings.sourceHabit": "Habitude",
   "settings.sourcePinned": "Épinglée",
   "settings.sourceContext": "Contexte",
+  "settings.triggerBreakdown": "Par déclencheur",
+  "settings.copyFailed": "Échec de copie",
 }

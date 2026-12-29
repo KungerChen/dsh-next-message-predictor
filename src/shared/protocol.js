@@ -46,8 +46,8 @@ export const SOURCE_CONTEXT = 'context'
 export const SOURCE_HABIT = 'habit'
 export const SOURCE_PINNED = 'pinned'
 export const LOCAL_SOURCES = Object.freeze([SOURCE_CONTEXT, SOURCE_HABIT, SOURCE_PINNED])
-export const SUGGESTION_SOURCES = Object.freeze([SOURCE_MODEL, SOURCE_CONTEXT, SOURCE_HABIT, SOURCE_PINNED])
 /* @nmp-host-only-start */
+export const SUGGESTION_SOURCES = Object.freeze([SOURCE_MODEL, SOURCE_CONTEXT, SOURCE_HABIT, SOURCE_PINNED])
 /** Whitelisted steering intents for Candidate Deck 2.0 (tail-only prompt suffix, 100% KV-cache safe). */
 export const PREDICT_INTENTS = Object.freeze(['continue', 'verify', 'explain', 'shorter'])
 export function normalizePredictIntent(value) {

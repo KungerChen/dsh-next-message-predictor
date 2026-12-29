@@ -516,4 +516,6 @@ export const NMP_LOCALE_JA = {
   "settings.sourceHabit": "習慣",
   "settings.sourcePinned": "固定",
   "settings.sourceContext": "文脈",
+  "settings.triggerBreakdown": "トリガー内訳",
+  "settings.copyFailed": "コピー失敗",
 }

@@ -12,6 +12,7 @@
 
 import {
   GHOST_MARKER,
+  PAGE_DIALOG_SELECTOR_STR,
   editorHasFocus,
   eventInsideCard,
   findCard,
@@ -35,6 +36,7 @@ import { SEND_CLAIM_TIMEOUT_MS } from '../shared/protocol.js'
 import { nmpPrepareComposerUndo } from './editor-history.js'
 
 const EMPTY_NODES = []
+const NMP_INLINE_SKIP_TAGS = new Set(['SPAN', 'P', 'CODE', 'PRE', 'LI', 'A', 'STRONG', 'EM', 'BR', 'SVG', 'PATH', 'B', 'I', 'U', 'S'])
 export const NMP_CSS_BD = 'var(--dsw-alias-border-l2)'
 export const NMP_CSS_BG1 = 'var(--dsw-alias-bg-layer-1)'
 export const NMP_CSS_FG1 = 'var(--dsw-alias-label-primary)'
@@ -542,6 +544,7 @@ export function createOverlayComponent(react, runtime, t) {
     const [deckFilter, setDeckFilter] = useState('')
     const [deckFilterFocused, setDeckFilterFocused] = useState(false)
     const [deckRect, setDeckRect] = useState(null)
+    const deckListId = typeof react.useId === 'function' ? react.useId() : 'nmp-deck-list'
     const deckOpenRef = useRef(false)
     deckOpenRef.current = deckOpen
     const fullPreviewRef = useRef(false)
@@ -607,14 +610,14 @@ export function createOverlayComponent(react, runtime, t) {
       let writable = readEditorWritable(initInput)
       let hasInput = initInput !== null
       const signalsStoreGetComposing = () => runtime.signalsStore.getSnapshot().composing === true
-      const syncComposing = () => runtime.noteComposing(readComposing(findInput(card)))
       const onMutation = (records) => {
         const input = findInput(card)
+        const anchorEl = anchorRef.current
         // Ignore our own overlay DOM updates AND plain Lexical typing childList mutations inside input.
         if (Array.isArray(records) && records.every((r) => {
           const target = r?.target
           if (target == null) return false
-          if (anchorRef.current !== null && anchorRef.current.contains(target)) return true
+          if (anchorEl !== null && anchorEl.contains(target)) return true
           if (r.type === 'childList' && input !== null && (target === input || input.contains(target))) return true
           return false
         })) return
@@ -626,8 +629,8 @@ export function createOverlayComponent(react, runtime, t) {
           const nextWritable = readEditorWritable(curInput)
           const nextHasInput = curInput !== null
           const prevComposing = signalsStoreGetComposing()
-          syncComposing()
           const nextComposing = readComposing(curInput)
+          runtime.noteComposing(nextComposing)
           if (nextMenuOpen !== menuOpen || nextComposing !== prevComposing || nextWritable !== writable || nextHasInput !== hasInput) {
             menuOpen = nextMenuOpen
             writable = nextWritable
@@ -636,27 +639,26 @@ export function createOverlayComponent(react, runtime, t) {
           }
         }, 80)
       }
-      const INLINE_SKIP_TAGS = new Set(['SPAN', 'P', 'CODE', 'PRE', 'LI', 'A', 'STRONG', 'EM', 'BR', 'SVG', 'PATH', 'B', 'I', 'U', 'S'])
-      const POPUP_SEL = '[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]'
       const onPortalMutation = (records) => {
         // Ignore streaming chat token mutations and our own overlay anchor DOM updates.
+        const anchorEl = anchorRef.current
         const relevant = Array.isArray(records) && records.some((record) => {
           const target = record?.target
-          if (anchorRef.current !== null && target != null && anchorRef.current.contains(target)) return false
+          if (anchorEl !== null && target != null && anchorEl.contains(target)) return false
           if (record.type === 'attributes') {
             const attr = record.attributeName
             if (attr === 'role' || attr === 'aria-modal') return true
-            if (target?.matches?.(POPUP_SEL)) return true
+            if (target?.matches?.(PAGE_DIALOG_SELECTOR_STR)) return true
             return menuOpen && (attr === 'hidden' || attr === 'inert' || attr === 'aria-hidden')
           }
           for (const node of record.addedNodes) {
-            if (node && node.nodeType === 1 && !INLINE_SKIP_TAGS.has(node.tagName) && !(anchorRef.current !== null && anchorRef.current.contains(node))) {
-              if (node.matches?.(POPUP_SEL) || node.querySelector?.(POPUP_SEL)) return true
+            if (node && node.nodeType === 1 && !NMP_INLINE_SKIP_TAGS.has(node.tagName) && !(anchorEl !== null && anchorEl.contains(node))) {
+              if (node.matches?.(PAGE_DIALOG_SELECTOR_STR) || node.querySelector?.(PAGE_DIALOG_SELECTOR_STR)) return true
             }
           }
           for (const node of record.removedNodes) {
-            if (node && node.nodeType === 1 && !INLINE_SKIP_TAGS.has(node.tagName) && !(anchorRef.current !== null && anchorRef.current.contains(node))) {
-              if (node.matches?.(POPUP_SEL) || node.querySelector?.(POPUP_SEL)) return true
+            if (node && node.nodeType === 1 && !NMP_INLINE_SKIP_TAGS.has(node.tagName) && !(anchorEl !== null && anchorEl.contains(node))) {
+              if (node.matches?.(PAGE_DIALOG_SELECTOR_STR) || node.querySelector?.(PAGE_DIALOG_SELECTOR_STR)) return true
             }
           }
           return false
@@ -2201,7 +2203,7 @@ export function createOverlayComponent(react, runtime, t) {
           'aria-live': 'polite',
           'aria-atomic': 'true',
           style: { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clip: 'rect(0 0 0 0)', whiteSpace: 'nowrap' },
-        }, assist.text)
+        }, isContinuation ? continuationSuffix : assist.text)
       : null
 
     const retryableNotice = notice.kind === 'none' && ['timeout', 'transport', 'busy', 'stream-failed'].includes(notice.reason)
@@ -2303,6 +2305,7 @@ export function createOverlayComponent(react, runtime, t) {
           'div',
           {
             ref: deckRef,
+            id: deckListId,
             'data-nmp-deck': '',
             role: 'listbox',
             'aria-label': t('ghost.adopt'),
@@ -2415,6 +2418,8 @@ export function createOverlayComponent(react, runtime, t) {
             h('input', {
               type: 'text',
               'data-nmp-deck-filter': '',
+              'aria-controls': deckListId,
+              'aria-activedescendant': effectiveDeckIdx >= 0 ? `${deckListId}-opt-${effectiveDeckIdx}` : undefined,
               value: deckFilter,
               placeholder: t('ghost.deckFilterPlaceholder'),
               'aria-label': t('ghost.deckFilterPlaceholder'),
@@ -2518,6 +2523,7 @@ export function createOverlayComponent(react, runtime, t) {
               'button',
               {
                 key: `${idx}:${candText}`,
+                id: `${deckListId}-opt-${idx}`,
                 type: 'button',
                 role: 'option',
                 'aria-selected': active,
@@ -2654,7 +2660,7 @@ export function createOverlayComponent(react, runtime, t) {
               color: NMP_CSS_FG3,
               userSelect: 'none',
             },
-          }, `↑↓ · 1–9 · Enter/Tab · Del · Esc · ${partialShortcutLabel}`),
+          }, `↑↓ · 1–9 · Enter/Tab${sendOnTab ? ` (${t('ghost.adopt')})` : ''} · Del · Esc · ${partialShortcutLabel}`),
         )
       : null
 

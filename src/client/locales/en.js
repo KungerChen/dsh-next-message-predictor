@@ -516,4 +516,6 @@ export const NMP_LOCALE_EN = {
   "settings.sourceHabit": "Habit",
   "settings.sourcePinned": "Pinned",
   "settings.sourceContext": "Context",
+  "settings.triggerBreakdown": "Trigger split",
+  "settings.copyFailed": "Copy failed",
 }

@@ -89,7 +89,7 @@ export function matchScore(suggestion, message) {
   const editRatio = 1 - distance / maxLength
   // F06 / N18: Detect negation/permission polarity reversal (e.g. "提交并推送" vs "不要提交并推送")
   // so a 91% character-overlap opposite instruction is never counted as an effective send!
-  const negRe = /(?:不要|先别|暂不|禁止|不得|不准|(?<![特区分别类识告])别(?![人的处])|don['’]?t|do not|\bnever\b)/iu
+  const negRe = /(?:不要|先别|暂不|不用(?!谢)|无需|跳过|取消|禁止|不得|不准|(?<![特区分别类识告])别(?![人的处])|don['’]?t|do not|\b(?:never|skip|cancel|without)\b|\bno\b(?!-op\b))/iu
   const sugNeg = negRe.test(String(suggestion ?? ''))
   const msgNeg = negRe.test(String(message ?? ''))
   const intentReversed = sugNeg !== msgNeg
@@ -189,6 +189,7 @@ function newResultsStore() {
     nextRotateAt: 0,
     pausedSince: null,
     gaps: [],
+    droppedCount: 0,
     recordingStatePromise: null,
     recordingStateError: false,
     recordingStatePending: false,
@@ -220,6 +221,7 @@ function normalizeResultsStore(store) {
   if (typeof store.nextRotateAt !== 'number') store.nextRotateAt = 0
   if (store.pausedSince === undefined) store.pausedSince = null
   if (!Array.isArray(store.gaps)) store.gaps = []
+  if (typeof store.droppedCount !== 'number') store.droppedCount = 0
   if (store.recordingStatePromise === undefined) store.recordingStatePromise = null
   if (typeof store.recordingStateError !== 'boolean') store.recordingStateError = false
   if (typeof store.recordingStatePending !== 'boolean') store.recordingStatePending = false
@@ -665,16 +667,16 @@ export function createResultsLog(options) {
       store.recordedCalls.delete(oldest)
     }
     const norm = normalizeAdapterUsage(input.usage ?? input.partialUsage, { mode: input.usageMode })
-    const plannedProvider = typeof input.plannedRoute?.provider === 'string' ? input.plannedRoute.provider : ''
-    const plannedModel = typeof input.plannedRoute?.model === 'string' ? input.plannedRoute.model : ''
-    const provider = typeof input.route?.provider === 'string' ? input.route.provider : ''
-    const model = typeof input.route?.model === 'string' ? input.route.model : ''
+    const plannedProvider = typeof input.plannedRoute?.provider === 'string' ? input.plannedRoute.provider.slice(0, 120) : ''
+    const plannedModel = typeof input.plannedRoute?.model === 'string' ? input.plannedRoute.model.slice(0, 120) : ''
+    const provider = typeof input.route?.provider === 'string' ? input.route.provider.slice(0, 120) : ''
+    const model = typeof input.route?.model === 'string' ? input.route.model.slice(0, 120) : ''
     const record = {
       kind: 'call',
       c: callHash,
       k: hashId(input.turnKey ?? ''),
-      trigger: typeof input.trigger === 'string' ? input.trigger : '',
-      outcome: typeof input.outcome === 'string' ? input.outcome : 'unknown',
+      trigger: typeof input.trigger === 'string' ? input.trigger.slice(0, 32) : '',
+      outcome: typeof input.outcome === 'string' ? input.outcome.slice(0, 32) : 'unknown',
       reason: sanitizeReasonCode(input.reason ?? ''),
       provider,
       model,
@@ -868,7 +870,7 @@ export function createResultsLog(options) {
       if (!choiceProvided) line.choiceUnknown = true
       const accEntry = entry?.ring?.[index]
       const accLen = typeof accEntry?.text === 'string' && accEntry.text.length > 0
-        ? accEntry.text.length
+        ? Array.from(accEntry.text).length
         : (Number.isFinite(accEntry?.len) && accEntry.len > 0 ? accEntry.len : 0)
       if (accLen > 0) line.accLen = accLen
       if (entry !== undefined) entry.accepted = { index, source, choiceUnknown: !choiceProvided }
@@ -1035,6 +1037,13 @@ export function createResultsLog(options) {
       try {
         if (!candidate.current && Number.isFinite(windowStart)) {
           if (candidate.time < windowStart) continue
+        }
+        if (!candidate.current) {
+          const st = await statWithRetry(path)
+          if (totalReadBytes + st.size > MAX_TOTAL_READ_BYTES) {
+            result.partial = true
+            break
+          }
         }
         text = await readFileWithRetry(path, 'utf8')
         totalReadBytes += text.length
@@ -1299,7 +1308,7 @@ export function createResultsLog(options) {
         entry.exact = line.exact === true
         entry.prefix = Number.isFinite(line.prefix) ? line.prefix : null
         entry.edit = Number.isFinite(line.edit) ? line.edit : null
-        if (line.rev === true || line.intentReversed === true) {
+        if ((line.rev === true || line.intentReversed === true) && entry.intentReversed !== true) {
           entry.intentReversed = true
           agg.intentReversedCount += 1
         }
@@ -1381,14 +1390,14 @@ export function createResultsLog(options) {
       file: '<DSH_HOME>/next-message-predictor/events.jsonl',
       partial: readMeta.partial,
       scannedLines: readMeta.scannedLines,
-      droppedLines: readMeta.droppedLines,
+      droppedLines: readMeta.droppedLines + (store.droppedCount ?? 0),
       unreadableFiles: readMeta.unreadableFiles,
       orphanEvents: orphanCount,
       rotationFailing: store.rotateFailed === true,
       recordingPaused,
       recordingGaps,
       recordingStateError: store.recordingStateError === true || store.recordingStatePending === true,
-      incomplete: readMeta.partial || readMeta.unreadableFiles > 0 || orphanCount > 0 || store.rotateFailed === true || recordingGaps,
+      incomplete: readMeta.partial || readMeta.unreadableFiles > 0 || orphanCount > 0 || store.rotateFailed === true || recordingGaps || (store.droppedCount ?? 0) > 0,
       requests: agg.requests,
       offers: agg.offerRequests,
       localFallbacks: agg.localFallbacks,

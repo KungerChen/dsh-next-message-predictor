@@ -389,12 +389,22 @@ export function createModelProvider(deps) {
               }
               if (rootValStart === '[') {
                 if (/\s/u.test(ch)) { rootWsRun += 1; if (rootWsRun > 256) return 'output-invalid-json'; continue }
+                rootWsRun = 0
+                if (rootNullPos > 0) {
+                  const expectNull = 'null'
+                  if (ch !== expectNull[rootNullPos]) return 'output-suggestion-not-string'
+                  rootNullPos += 1
+                  if (rootNullPos === 4) rootNullPos = 0
+                  continue
+                }
                 if (ch === '[' || ch === '{') return 'output-suggestion-not-string'
                 if (ch === ']') {
                   rootArrayDepth -= 1
                   if (rootArrayDepth === 0) rootState = 5
                 } else if (ch === '"') {
                   scanInStr = true
+                } else if (ch === 'n') {
+                  rootNullPos = 1
                 } else if (ch !== ',') {
                   return 'output-suggestion-not-string'
                 }
@@ -416,6 +426,7 @@ export function createModelProvider(deps) {
               }
             } else if (rootState === 5) {
               if (/\s/u.test(ch)) { rootWsRun += 1; if (rootWsRun > 256) return 'output-invalid-json'; continue }
+              rootWsRun = 0
               if (ch === ',') return 'output-unexpected-fields'
               if (ch === '}') { scanDepth = 0; scanClosedAt = scanPos; scanPos += 1; break }
               return 'output-invalid-json'
@@ -437,7 +448,8 @@ export function createModelProvider(deps) {
       if (scanClosedAt >= 0) {
         const trailing = text.slice(scanClosedAt + 1)
         const trimmedTrailing = trailing.trim()
-        if (trailing.length > 128 || (trimmedTrailing !== '' && !/^`{1,3}$/u.test(trimmedTrailing))) {
+        const allowCloseFence = fenceWsPos >= 0 && /^`{1,3}$/u.test(trimmedTrailing)
+        if (trailing.length > 128 || (trimmedTrailing !== '' && !allowCloseFence)) {
           return 'output-invalid-json'
         }
         scanPos = text.length
@@ -460,7 +472,15 @@ export function createModelProvider(deps) {
       signal: streamSignal,
     }
     try {
+      let streamChunkCount = 0
+      const MAX_STREAM_CHUNKS = 4096
       for await (const chunk of prepared.stream(streamPayload)) {
+        streamChunkCount += 1
+        if (streamChunkCount > MAX_STREAM_CHUNKS) {
+          streamInvalidReason = 'output-response-too-large'
+          streamAbort.abort()
+          break
+        }
         if (chunk === null || typeof chunk !== 'object') continue
         if (chunk.type === 'tool-call' || chunk.type === 'tool-call-delta' || (chunk.type === 'block-start' && chunk.blockType === 'tool-call')) {
           sawToolCall = true

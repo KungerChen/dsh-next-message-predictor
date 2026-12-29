@@ -465,6 +465,7 @@ export function createSettingsComponent(react, runtime, t) {
     const assist = useStoreSettings(react, runtime.assistStore)
     const display = useStoreSettings(react, runtime.displayStore)
     const [diagCopied, setDiagCopied] = useState(false)
+    const [diagCopyFailed, setDiagCopyFailed] = useState(false)
     const diagCopiedTimerRef = useRef(null)
     const aliveRef = useRef(true)
     useEffect(() => {
@@ -513,7 +514,7 @@ export function createSettingsComponent(react, runtime, t) {
       const extraStats = (ss ? ` src=M:${ratioPart(ss.model)},C:${ratioPart(ss.context)},H:${ratioPart(ss.habit)},P:${ratioPart(ss.pinned)}` : '') +
         (ts ? ` trig=auto:${ratioPart(ts.auto)},manual:${ratioPart(ts.manual)}` : '')
       diagLines.push(
-        `summary7d: requests=${Number(s.requests) || 0} shown=${Number(s.shown) || 0} accepted=${Number(s.accepted) || 0} acceptRate=${s.acceptRate ?? 'n/a'} reversed=${Number(s.intentReversedCount) || 0} p50=${s.latencyP50 ?? 'n/a'} p95=${s.latencyP95 ?? 'n/a'}${extraStats}${Number.isFinite(configState.routeP50) ? ` routeP50=${configState.routeP50}ms` : ''}`,
+        `summary7d: requests=${Number(s.requests) || 0} shown=${Number(s.shown) || 0} accepted=${Number(s.accepted) || 0} acceptRate=${s.acceptRate ?? 'n/a'} reversed=${typeof s.acceptedReversedCount === 'number' ? s.acceptedReversedCount : (Number(s.intentReversedCount) || 0)} p50=${s.latencyP50 ?? 'n/a'} p95=${s.latencyP95 ?? 'n/a'}${extraStats}${Number.isFinite(configState.routeP50) ? ` routeP50=${configState.routeP50}ms` : ''}`,
       )
     }
     if (configState.provider !== '') diagLines.push(`${t('settings.diagnosticProvider')}: ${configState.provider}`)
@@ -537,18 +538,28 @@ export function createSettingsComponent(react, runtime, t) {
               disabled: busy,
               onClick: () => {
                 const text = diagLines.join('\n')
+                const showFail = () => {
+                  if (!aliveRef.current) return
+                  setDiagCopied(false)
+                  setDiagCopyFailed(true)
+                  clearTimeout(diagCopiedTimerRef.current)
+                  diagCopiedTimerRef.current = setTimeout(() => { if (aliveRef.current) setDiagCopyFailed(false) }, 2000)
+                }
                 const write = globalThis.navigator?.clipboard?.writeText
                 if (typeof write === 'function') {
                   void Promise.resolve().then(() => write.call(globalThis.navigator.clipboard, text)).then(() => {
                     if (!aliveRef.current) return
+                    setDiagCopyFailed(false)
                     setDiagCopied(true)
                     clearTimeout(diagCopiedTimerRef.current)
                     diagCopiedTimerRef.current = setTimeout(() => { if (aliveRef.current) setDiagCopied(false) }, 2000)
-                  }).catch(() => {})
+                  }).catch(showFail)
+                } else {
+                  showFail()
                 }
               },
               style: buttonStyle(busy),
-            }, t(diagCopied ? 'settings.copied' : 'settings.copyDiagnostics')),
+            }, t(diagCopied ? 'settings.copied' : diagCopyFailed ? 'settings.copyFailed' : 'settings.copyDiagnostics')),
             h('button', {
               type: 'button',
               disabled: busy || statusBusy,
@@ -612,6 +623,7 @@ export function createSettingsComponent(react, runtime, t) {
     const [macroSampleFile, setMacroSampleFile] = useState('src/app.ts')
     const [macroSampleError, setMacroSampleError] = useState('TS2322')
     const [pinnedCopied, setPinnedCopied] = useState(false)
+    const [pinnedCopyFailed, setPinnedCopyFailed] = useState(false)
     const [pinnedImportOpen, setPinnedImportOpen] = useState(false)
     const [pinnedImportText, setPinnedImportText] = useState('')
     const [pinnedImportMsg, setPinnedImportMsg] = useState('')
@@ -1922,18 +1934,46 @@ export function createSettingsComponent(react, runtime, t) {
           disabled: busy || pinnedList.length === 0,
           onClick: () => {
             const text = JSON.stringify(pinnedList, null, 2)
+            const fallbackDownload = () => {
+              try {
+                if (typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && typeof document?.createElement === 'function') {
+                  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
+                  const a = document.createElement('a')
+                  a.href = url
+                  a.download = 'nmp-pinned-phrases.json'
+                  document.body?.appendChild?.(a)
+                  a.click?.()
+                  a.remove?.()
+                  setTimeout(() => { try { URL.revokeObjectURL(url) } catch {} }, 0)
+                  if (!mountedRef.current) return
+                  setPinnedCopyFailed(false)
+                  setPinnedCopied(true)
+                  clearTimeout(pinnedCopiedTimerRef.current)
+                  pinnedCopiedTimerRef.current = setTimeout(() => { if (mountedRef.current) setPinnedCopied(false) }, 2000)
+                  return
+                }
+              } catch {}
+              if (!mountedRef.current) return
+              setPinnedCopied(false)
+              setPinnedCopyFailed(true)
+              clearTimeout(pinnedCopiedTimerRef.current)
+              pinnedCopiedTimerRef.current = setTimeout(() => { if (mountedRef.current) setPinnedCopyFailed(false) }, 2000)
+            }
             const write = globalThis.navigator?.clipboard?.writeText
             if (typeof write === 'function') {
               void Promise.resolve().then(() => write.call(globalThis.navigator.clipboard, text)).then(() => {
                 if (!mountedRef.current) return
+                setPinnedCopyFailed(false)
                 setPinnedCopied(true)
                 clearTimeout(pinnedCopiedTimerRef.current)
                 pinnedCopiedTimerRef.current = setTimeout(() => { if (mountedRef.current) setPinnedCopied(false) }, 2000)
-              }).catch(() => {})
+              }).catch(fallbackDownload)
+            } else {
+              fallbackDownload()
             }
           },
           style: { ...buttonStyle(busy || pinnedList.length === 0), height: '22px', padding: '0 8px', fontSize: '11px', borderRadius: '999px' },
-        }, t(pinnedCopied ? 'settings.copied' : 'settings.pinnedExport')),
+        }, t(pinnedCopied ? 'settings.copied' : pinnedCopyFailed ? 'settings.copyFailed' : 'settings.pinnedExport')),
       ),
       pinnedImportOpen
         ? h('div', {
@@ -2455,7 +2495,21 @@ export function createSettingsComponent(react, runtime, t) {
         dayBars,
       )
       resultRows.push([t('settings.resultRequests'), `${nmpNumber(summary.requests)}${t('settings.unitTimes')}`])
-      resultRows.push([t('settings.resultShown'), `${nmpNumber(summary.shown ?? 0)}${t('settings.unitItems')}`])
+      const shownNum = Number(summary.shown) || 0
+      const reqNum = Number(summary.requests) || 0
+      const showRateTxt = reqNum > 0 ? ` (${Math.round((shownNum / reqNum) * 1000) / 10}%)` : ''
+      resultRows.push([t('settings.resultShown'), `${nmpNumber(shownNum)}${t('settings.unitItems')}${showRateTxt}`])
+      if (summary.triggerStats && typeof summary.triggerStats === 'object') {
+        const ta = summary.triggerStats.auto
+        const tm = summary.triggerStats.manual
+        const taShown = Math.max(0, Math.floor(Number(ta?.shown) || 0))
+        const tmShown = Math.max(0, Math.floor(Number(tm?.shown) || 0))
+        if (taShown > 0 || tmShown > 0) {
+          const taAcc = Math.max(0, Math.floor(Number(ta?.accepted) || 0))
+          const tmAcc = Math.max(0, Math.floor(Number(tm?.accepted) || 0))
+          resultRows.push([t('settings.triggerBreakdown'), `auto ${taAcc}/${taShown} · manual ${tmAcc}/${tmShown}`])
+        }
+      }
       // The rate covers the model's suggestions only; the user's own phrases taken are named apart.
       const ownAccepted = (Number(summary.acceptedBySource?.context) || 0) + (Number(summary.acceptedBySource?.habit) || 0) + (Number(summary.acceptedBySource?.pinned) || 0)
       resultRows.push([

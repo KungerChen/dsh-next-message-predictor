@@ -79,7 +79,7 @@ const PAGE_DIALOG_SELECTORS = [
   '[role="dialog"]',
   '[role="alertdialog"]',
 ]
-const PAGE_DIALOG_SELECTOR_STR = PAGE_DIALOG_SELECTORS.join(', ')
+export const PAGE_DIALOG_SELECTOR_STR = PAGE_DIALOG_SELECTORS.join(', ')
 const POPUP_ROLES = new Set(['menu', 'listbox', 'dialog', 'alertdialog'])
 
 function hasVisiblePopup(root, selector) {

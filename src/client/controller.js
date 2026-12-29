@@ -133,7 +133,6 @@ const RPC_TIMEOUT_PREDICT_MARGIN_MS = 15000
 /** After a failed status read: try again after these delays, then keep to the last one. */
 const STATUS_RETRY_DELAYS_MS = [2000, 5000, 15000, 30000]
 const SESSION_POLL_MS = 800
-const SESSION_BACKGROUND_POLL_MS = 5000
 // Greater than SESSION_POLL_MS + SESSION_RPC_TIMEOUT_MS (2600ms) and background poll (5000ms)
 // so a slow 3s+ model response or normal window return never fails with false stale-view.
 const SESSION_FRESH_MS = 6000
@@ -194,6 +193,8 @@ const INITIAL_CONFIG_STATE = {
   route: null,
   mainPrefixStatus: null,
   budget: null,
+  modelMode: '',
+  routeP50: null,
   promptVersion: '',
   mode: '',
   /** Version the Host half reports; '' until known (or from a Host older than 0.3.0). */
@@ -371,7 +372,7 @@ export function createClientRuntime(options) {
   const parseRecencyEntry = (v) => {
     const maxT = now()
     if (Number.isFinite(v) && v > 0) return { c: 1, t: Math.min(maxT, v) }
-    if (v !== null && typeof v === 'object' && !Array.isArray(v) && Number.isFinite(v.c) && v.c > 0 && Number.isFinite(v.t) && v.t > 0) {
+    if (v !== null && typeof v === 'object' && !Array.isArray(v) && Number.isFinite(v.c) && v.c >= 1 && Number.isFinite(v.t) && v.t > 0) {
       return { c: Math.min(999, Math.floor(v.c)), t: Math.min(maxT, v.t) }
     }
     return null
@@ -431,6 +432,11 @@ export function createClientRuntime(options) {
     const norm = normalizePhraseKey(phrase)
     if (norm === '') return
     const hk = hashRecencyKey(norm)
+    try {
+      if (typeof globalThis.localStorage?.getItem === 'function') {
+        mergeDemoteJson(globalThis.localStorage.getItem(LOCAL_DEMOTE_STORAGE_KEY))
+      }
+    } catch { /* ignore */ }
     if (localPhraseDemote.delete(hk)) persistDemote()
   }
   const isLocalDemoted = (phrase) => {
@@ -505,6 +511,8 @@ export function createClientRuntime(options) {
       }
     } catch { /* ignore quota/storage errors */ }
   }
+  let lastStorageCfgRefreshAt = 0
+  const CFG_REV_TOKEN_RE = /^\d{1,10}:\d{1,16}$/u
   const onStorage = (event) => {
     if (disposed || !event || typeof event !== 'object') return
     if (event.storageArea && globalThis.localStorage && event.storageArea !== globalThis.localStorage) return
@@ -512,15 +520,17 @@ export function createClientRuntime(options) {
       if (event.newValue === null) localPhraseRecency.clear()
       else if (typeof event.newValue === 'string') mergeRecencyJson(event.newValue)
     } else if (event.key === LOCAL_DEMOTE_STORAGE_KEY) {
-      if (event.newValue === null) localPhraseDemote.clear()
-      else if (typeof event.newValue === 'string') mergeDemoteJson(event.newValue)
-    } else if (event.key === CFG_REV_STORAGE_KEY && typeof event.newValue === 'string') {
-      if (event.newValue === lastKnownCfgToken) return
-      const parts = event.newValue.split(':')
-      const incomingRev = Number(parts[0])
+      localPhraseDemote.clear()
+      if (typeof event.newValue === 'string') mergeDemoteJson(event.newValue)
+    } else if (event.key === CFG_REV_STORAGE_KEY && typeof event.newValue === 'string' && event.newValue.length <= 32) {
+      if (!CFG_REV_TOKEN_RE.test(event.newValue) || event.newValue === lastKnownCfgToken) return
+      const curTs = now()
+      if (curTs - lastStorageCfgRefreshAt < 500) return
+      const incomingRev = Number(event.newValue.slice(0, event.newValue.indexOf(':')))
       const curRev = configStore.getSnapshot().revision
       if (Number.isInteger(incomingRev) && incomingRev >= 0 && incomingRev <= 0xFFFFFFFF && incomingRev !== curRev) {
         const token = event.newValue
+        lastStorageCfgRefreshAt = curTs
         void loadStatus(RPC_TIMEOUT_STATUS_MS, true).then((res) => {
           if (res?.ok === true) lastKnownCfgToken = token
         })
@@ -1129,6 +1139,7 @@ export function createClientRuntime(options) {
         budget: value.budget ?? null,
         promptVersion: typeof value.promptVersion === 'string' ? value.promptVersion : '',
         mode: typeof value.mode === 'string' ? value.mode : '',
+        routeP50: Number.isFinite(value.routeP50) ? value.routeP50 : null,
         hostVersion: typeof value.version === 'string' ? value.version : '',
         localBuild: clientBuildId ? nmpLocalBuildStatus(value.localBuild, clientBuildId) : null,
       }
@@ -1897,6 +1908,40 @@ export function createClientRuntime(options) {
       lastSessionCheckAt = now()
     }
     const current = latestEnv
+    // If user started typing/continuing a visible provisional offer while auto LLM returned, preserve it instead of wiping under cursor.
+    if (current !== null && !semanticEmpty(current) && sameAnchor(current, env) && !invalidatedAnchors.has(anchorIdentityKey(env)) && configStore.getSnapshot().revision === requestedRevision) {
+      const curProv = assistStore.getSnapshot()
+      if (curProv.status === 'offered' && curProv.provisional === true && curProv.turnKey === tkey && isProvisionalLocked()) {
+        setAssist({ upgrading: false })
+        const res = body.result
+        if (res?.kind === 'offer' && body.configRevision === requestedRevision && res.expiresAt > now() &&
+          (sessionVersion === undefined || (sameSessionVersion(body.sessionVersion, sessionVersion) && currentSessionVersion(body.sessionVersion)))) {
+          const stashedRing = offerRing(res)
+          offersBySession.delete(env.sessionId)
+          offersBySession.set(env.sessionId, {
+            record: {
+              text: res.text,
+              candidates: stashedRing.map((e) => e.text),
+              sources: stashedRing.map((e) => e.source),
+              originalIndices: stashedRing.map((_, idx) => idx),
+              candidateIndex: 0,
+              suggestionId: res.suggestionId,
+              expiresAt: res.expiresAt,
+              sessionId: env.sessionId,
+              turnId: env.turnId,
+              turnKey: tkey,
+              completedEventSeq: env.completedEventSeq,
+              contextRevision: env.contextRevision,
+              configRevision: requestedRevision,
+              sessionVersion: body.sessionVersion ?? null,
+              fallback: res.fallback === true,
+            },
+            at: now(),
+          })
+        }
+        return
+      }
+    }
     // The view moved on while the Host was answering, or this anchor was already invalidated by Host: never paint this result.
     if (
       !sameAnchor(current, env) || !semanticEmpty(current) || invalidatedAnchors.has(anchorIdentityKey(env)) ||
@@ -2089,6 +2134,29 @@ export function createClientRuntime(options) {
     if (peekAbort !== null) return
     const check = eligibility(env)
     if (!check.ok) return
+    // Wave 22C: when switching back while a background LLM call is still in flight, paint verified 0ms provisional placeholder immediately.
+    if (awaitingBackground && semanticEmpty(env)) {
+      const curA = assistStore.getSnapshot()
+      const prov = provisionalByAnchor.get(key)
+      const tkey0 = turnKeyOf(env)
+      const reqRev0 = configStore.getSnapshot().revision
+      if (
+        (curA.status === 'idle' || curA.status === 'closed') &&
+        prov && prov.expiresAt > now() && prov.configRevision === reqRev0 &&
+        !suppressedTurns.has(tkey0) && !dismissedTurns.has(tkey0) && !acceptedTurns.has(tkey0) &&
+        Array.isArray(prov.local) && prov.local.length > 0
+      ) {
+        showOffer(env, {
+          text: prov.text,
+          local: prov.local,
+          suggestionId: `local-provisional:${tkey0}`,
+          expiresAt: prov.expiresAt,
+          provisional: true,
+          upgrading: true,
+          sessionVersion: prov.sessionVersion ?? (coordinating() ? sessionStore.getSnapshot() : undefined),
+        })
+      }
+    }
     const sessionVersion = coordinating() ? sessionStore.getSnapshot() : undefined
     const requestedRevision = configStore.getSnapshot().revision
     const peekTimeoutMs = awaitingBackground
@@ -3112,7 +3180,7 @@ export function createClientRuntime(options) {
   async function claimSend(painted, signal) {
     const { revision, config, capabilities } = configStore.getSnapshot()
     const sessionVersion = painted.sessionVersion
-    if (isLocalOnlyOffer(painted) || painted.fallback === true || painted.sources?.[painted.candidateIndex] === SOURCE_CONTEXT) return 'send-unavailable'
+    if (isLocalOnlyOffer(painted) || painted.fallback === true || painted.sources?.[painted.candidateIndex] === SOURCE_CONTEXT || (typeof painted.matchedPrefix === 'string' && painted.matchedPrefix !== '') || painted.restoredAfterUndo === true) return 'send-unavailable'
     if (!canRunBuild() || config.sendOnTab !== true || !validSessionVersion(sessionVersion) ||
       !currentSessionVersion(sessionVersion)) return 'session-state-changed'
     if (capabilities.sendClaim !== true) return 'send-unavailable'

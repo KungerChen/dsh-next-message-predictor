@@ -516,4 +516,6 @@ export const NMP_LOCALE_RU = {
   "settings.sourceHabit": "Привычка",
   "settings.sourcePinned": "Закреп.",
   "settings.sourceContext": "Контекст",
+  "settings.triggerBreakdown": "По триггеру",
+  "settings.copyFailed": "Ошибка копирования",
 }
