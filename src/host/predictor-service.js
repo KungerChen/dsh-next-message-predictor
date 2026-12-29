@@ -2726,7 +2726,8 @@ export function createPredictorService(options) {
         isSessionRevision(body.expectedConfigRevision) &&
         body.expectedConfigRevision === revision &&
         !snap.paused &&
-        (snap.terminal === '' || snap.terminal === 'dismissed')
+        (snap.terminal === '' || snap.terminal === 'dismissed') &&
+        (resultCache.size > 0 || prewarmCache.has(sessionId))
       ) {
         return hydratePiggybackedOffer(operation, sessionId, anchor, turn, snap)
       }
@@ -2802,19 +2803,30 @@ export function createPredictorService(options) {
             .filter((e) => e && typeof e.key === 'string' && typeof e.at === 'number' && e.at > dismissCutoff)
             .map((e) => e.key),
         )
-        const instant = buildInstantCandidates({
-          constraints: pCtx.constraints,
-          turnStats: pCtx.turnStats,
-          entities: pCtx.contextEntities,
-          openLoopTarget: pCtx.openLoopTarget ?? '',
-          finalAssistantText: Array.isArray(pCtx.messages) ? (pCtx.messages.at(-1)?.text ?? '') : '',
-          conversationLanguage: pCtx.conversationLanguage,
-          maxChars: effective.config.maxSuggestionGraphemes,
-          maxCount: 3,
-        }).filter((t) => {
-          const k = normalizePhraseKey(t)
-          return k !== '' && !dismissedHashed.has(affinityKey(k))
-        })
+        const instantKey = `${revision}\u0000${effective.config.maxSuggestionGraphemes}\u0000${pCtx.conversationLanguage ?? ''}`
+        let rawInstant
+        if (prewarm.cachedInstantKey === instantKey && Array.isArray(prewarm.cachedInstant)) {
+          rawInstant = prewarm.cachedInstant
+        } else {
+          rawInstant = buildInstantCandidates({
+            constraints: pCtx.constraints,
+            turnStats: pCtx.turnStats,
+            entities: pCtx.contextEntities,
+            openLoopTarget: pCtx.openLoopTarget ?? '',
+            finalAssistantText: Array.isArray(pCtx.messages) ? (pCtx.messages.at(-1)?.text ?? '') : '',
+            conversationLanguage: pCtx.conversationLanguage,
+            maxChars: effective.config.maxSuggestionGraphemes,
+            maxCount: 3,
+          })
+          prewarm.cachedInstantKey = instantKey
+          prewarm.cachedInstant = rawInstant
+        }
+        const instant = dismissedHashed.size > 0
+          ? rawInstant.filter((t) => {
+              const k = normalizePhraseKey(t)
+              return k !== '' && !dismissedHashed.has(affinityKey(k))
+            })
+          : rawInstant
         if (instant.length > 0) {
           return operationResult(operation, {
             ...latestSnap,

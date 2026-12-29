@@ -551,6 +551,7 @@ export function createResultsLog(options) {
     if (store.batchScheduled) return store.queue
     store.batchScheduled = true
     const drainBatch = async () => {
+      let failed = false
       try {
         while (store.pendingBatch.length > 0) {
           if (!store.dirReady) {
@@ -603,8 +604,6 @@ export function createResultsLog(options) {
               store.dirReady = true
               await appendFileWithRetry(filePath, combinedLine, 'utf8')
             } else {
-              // Restore entries so transient write failures don't silently drop concurrently queued records.
-              store.pendingBatch.unshift(...entries.map((e) => ({ ts: e.ts, record: e.obj })))
               throw err
             }
           }
@@ -626,12 +625,13 @@ export function createResultsLog(options) {
         }
         if (store.activeReaders === 0) await cleanupOldFiles()
       } catch (error) {
+        failed = true
         store.agg = null
         logger(`[next-message-predictor] results append failed: ${error instanceof Error ? error.message : String(error)}`)
         await noteRecordingGap()
       } finally {
         store.batchScheduled = false
-        if (store.pendingBatch.length > 0 && !store.recordingStateError && !store.recordingStatePending && store.pausedSince === null) {
+        if (!failed && store.pendingBatch.length > 0 && !store.recordingStateError && !store.recordingStatePending && store.pausedSince === null) {
           store.batchScheduled = true
           store.queue = store.queue.then(drainBatch)
         }

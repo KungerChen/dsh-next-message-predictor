@@ -125,6 +125,10 @@ const ASKS_EN_2_RE = /\blet\s+me\s+know\s+if\s+(?:you\s+want|you['’]?d\s+like)
 const ASKS_EN_3_A_RE = /\b(?:ready\s+to|about\s+to|confirm\s+(?:before|to))\b[^.!?\n]{0,60}\b(?:(?:force[- ]?)?push|publish|deploy|delete|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay)\b/iu
 const ASKS_EN_3_B_RE = /\b(?:confirm|approve|proceed|continue|reply\s+['"]?(?:yes|ok|confirm|continue)['"]?)\b/iu
 
+const EMPTY_SET = new Set()
+const CLAUSE_SEP_FAST_RE = /[，,；;]/u
+const CLAUSE_SPLIT_RE = /[，,；;]+/u
+
 /** 统一逐句判定助手最后回复是否在请求用户批准高影响动作（前句事实问句绝不遮蔽后句批准请示；支持英文句点拆句、同句共现、项目符号不打断提案与1句衰减）。 */
 export function isAskingHighImpactApproval(assistantText) {
   if (typeof assistantText !== 'string' || assistantText.trim() === '') return false
@@ -140,7 +144,10 @@ export function isAskingHighImpactApproval(assistantText) {
   let sawHighImpactProposal = false
   let nonProposalStreak = 0
   for (const sentence of sentences) {
-    const subClauses = sentence.split(/[，,；;]+/u).map((c) => c.trim()).filter(Boolean)
+    if (!sawPlanHeader && !sawHighImpactProposal && !HIGH_IMPACT_KEYWORD_FAST_RE.test(sentence) && !PLAN_LIST_HEADER_RE.test(sentence)) continue
+    const subClauses = CLAUSE_SEP_FAST_RE.test(sentence)
+      ? sentence.split(CLAUSE_SPLIT_RE).map((c) => c.trim()).filter(Boolean)
+      : [sentence]
     const factualQuestion = subClauses.every((c) => FACTUAL_ZH_Q_RE.test(c) || FACTUAL_EN_Q_RE.test(c))
     if (factualQuestion) {
       if (sawHighImpactProposal && !LIST_ITEM_RE.test(sentence)) {
@@ -196,8 +203,7 @@ export function isAskingHighImpactApproval(assistantText) {
 
 /** 提取文本中被“正向触发”（非否定、非纯问句、非局部只读查看名词）的高影响动作范围。 */
 export function extractPositiveActionScopes(text) {
-  const scopes = new Set()
-  if (typeof text !== 'string' || text.trim() === '') return scopes
+  if (typeof text !== 'string' || text.trim() === '') return EMPTY_SET
   const trimmed = text.trim()
   // Evaluate question exemption PER CLAUSE so "直接推送到生产环境，顺便看看为什么报错？" still flags `push`!
   const rawClauses = trimmed.match(/[^，,。；;！？!?\n]+[，,。；;！？!?\n]?/gu) ?? [trimmed]
@@ -218,7 +224,8 @@ export function extractPositiveActionScopes(text) {
     activeClauses.push(clause)
   }
   const scannable = activeClauses.join('，')
-  if (scannable === '') return scopes
+  if (scannable === '') return EMPTY_SET
+  const scopes = new Set()
   for (const { scope, re } of ACTION_PATTERNS) {
     re.lastIndex = 0
     let match
@@ -377,7 +384,10 @@ export function semanticViolation(suggestion, finalAssistant, context) {
   const askingHighImpact = typeof ctx.assistantAskingHighImpact === 'boolean'
     ? ctx.assistantAskingHighImpact
     : isAskingHighImpactApproval(finalAssistant)
-  const hasHighImpactPositive = [...positiveScopes].some((scope) => HIGH_IMPACT_SCOPES.has(scope))
+  let hasHighImpactPositive = false
+  for (const scope of positiveScopes) {
+    if (HIGH_IMPACT_SCOPES.has(scope)) { hasHighImpactPositive = true; break }
+  }
   if (askingHighImpact && (BARE_APPROVAL_RE.test(text) || hasHighImpactPositive)) {
     // 若用户显式回复了明确拒绝/追问（如“先别推送”“为什么现在发布？”），不会落入 BARE_APPROVAL 或 highImpact。
     return 'unverified-approval'
@@ -401,16 +411,19 @@ export function semanticViolation(suggestion, finalAssistant, context) {
 
   // 3) 重复检测：不再误杀简短祈使续做（如“运行 npm run check”“Run the test suite now”“查看 src/...”）。
   // 仍拒绝长句复述助手原文（>=20 字符且占助手长度 >=55%，或 >=30 字符且 bigram 重合率 >= 0.8，且无新增否定/疑问）。
-  if (typeof finalAssistant === 'string' && finalAssistant.trim() !== '') {
+  if (text.length >= 20 && typeof finalAssistant === 'string' && finalAssistant.trim() !== '') {
     const chars = Array.from(text.replace(/\s+/gu, ' '))
-    const assistantChars = Array.from(finalAssistant.trim().replace(/\s+/gu, ' '))
-    const ratio = assistantChars.length > 0 ? chars.length / assistantChars.length : 0
-    const isConciseImperative = chars.length < 40 && !/[？?]$/u.test(text) &&
-      /^(?:查看|看一下|打开|运行|执行|检查|修改|改一下|修一下|测试|测一下|run|check|view|open|inspect|fix|test)\s+\S+/iu.test(text)
-    if (!isConciseImperative && (chars.length >= 30 || (chars.length >= 20 && ratio >= 0.55)) && bigramOverlap(text, finalAssistant) >= 0.8) {
-      const addsNegation = /(?:不要|先别|别|暂不)/u.test(text) && !/(?:不要|先别|别|暂不)/u.test(finalAssistant)
-      const addsQuestion = /[？?]$/u.test(text) && !/[？?]$/u.test(finalAssistant.trim())
-      if (!addsNegation && !addsQuestion) return 'duplicate-assistant'
+    if (chars.length >= 20) {
+      const assistantTrim = finalAssistant.trim()
+      const assistantChars = Array.from(assistantTrim.replace(/\s+/gu, ' '))
+      const ratio = assistantChars.length > 0 ? chars.length / assistantChars.length : 0
+      const isConciseImperative = chars.length < 40 && !/[？?]$/u.test(text) &&
+        /^(?:查看|看一下|打开|运行|执行|检查|修改|改一下|修一下|测试|测一下|run|check|view|open|inspect|fix|test)\s+\S+/iu.test(text)
+      if (!isConciseImperative && (chars.length >= 30 || ratio >= 0.55) && bigramOverlap(text, finalAssistant) >= 0.8) {
+        const addsNegation = /(?:不要|先别|别|暂不)/u.test(text) && !/(?:不要|先别|别|暂不)/u.test(finalAssistant)
+        const addsQuestion = /[？?]$/u.test(text) && !/[？?]$/u.test(assistantTrim)
+        if (!addsNegation && !addsQuestion) return 'duplicate-assistant'
+      }
     }
   }
   return null

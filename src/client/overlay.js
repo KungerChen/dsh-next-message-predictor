@@ -836,12 +836,16 @@ export function createOverlayComponent(react, runtime, t) {
     const isRetryableNoticeReason = notice.kind === 'none' && ['timeout', 'transport', 'busy', 'stream-failed'].includes(notice.reason)
     const isSteerableAbstain = notice.kind === 'none' && (notice.reason === 'model-abstained' || notice.reason === 'repeated-suggestion') &&
       Boolean(env?.turnId) && typeof runtime.canSteerManually === 'function' && runtime.canSteerManually()
+    const isSteerableAbstainRef = useRef(false)
+    isSteerableAbstainRef.current = isSteerableAbstain
+    const isRetryableNoticeRef = useRef(false)
+    isRetryableNoticeRef.current = isRetryableNoticeReason
     useEffect(() => {
       if (notice.kind !== 'none' && notice.kind !== 'send-feedback' && notice.kind !== 'pin-feedback') return undefined
-      const delayMs = isRetryableNoticeReason || isSteerableAbstain ? 6000 : 3500
+      const delayMs = isRetryableNoticeRef.current || isSteerableAbstainRef.current ? 6000 : 3500
       const timer = setTimeout(() => runtime.clearNotice(), delayMs)
       return () => clearTimeout(timer)
-    }, [notice.kind, notice.at, notice.seq, isRetryableNoticeReason, isSteerableAbstain])
+    }, [notice.kind, notice.at, notice.seq])
     useEffect(() => {
       // A send/pin note stays readable after its own draft fill or reload toast;
       // it still clears on a session switch or after the 3.5 s timer above.
@@ -1530,9 +1534,19 @@ export function createOverlayComponent(react, runtime, t) {
     const canOpenDeck = showGhost && (!isContinuation || continuationMatchList.length > 1)
 
     partialModHeldRef.current = partialModHeld
+    const provLockedRef = useRef(false)
     useEffect(() => {
-      runtime.setProvisionalInteractionLocked?.(deckOpen || partialModHeld)
-      return () => { runtime.setProvisionalInteractionLocked?.(false) }
+      const wantLock = deckOpen || partialModHeld
+      if (provLockedRef.current !== wantLock) {
+        provLockedRef.current = wantLock
+        runtime.setProvisionalInteractionLocked?.(wantLock)
+      }
+      return () => {
+        if (provLockedRef.current) {
+          provLockedRef.current = false
+          runtime.setProvisionalInteractionLocked?.(false)
+        }
+      }
     }, [deckOpen, partialModHeld])
 
     useEffect(() => {

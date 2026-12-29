@@ -1363,6 +1363,18 @@ export function createSettingsComponent(react, runtime, t) {
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(formatDirectDigitShortcut(), 'k7'), t('settings.keyPick')),
         ),
         (() => {
+          const toggleBtn = h('div', { style: nmpRowStyle('8px') },
+            h('button', {
+              type: 'button',
+              'data-nmp-setting': 'sandboxToggle',
+              'aria-expanded': sandboxOpen,
+              onClick: () => setSandboxOpen((v) => !v),
+              style: { ...buttonStyle(false), height: '24px', padding: '0 10px', fontSize: '12px' },
+            }, `${sandboxOpen ? '▾' : '▸'} ${t('settings.sandboxToggle')}`),
+          )
+          if (!sandboxOpen) {
+            return h('div', { 'data-nmp-sandbox': '', style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' } }, toggleBtn)
+          }
           const samples = t('settings.sandboxSamples').split('|').map((s) => s.trim()).filter(Boolean)
           const activeSample = samples.length > 0 ? samples[sandboxIdx % samples.length] : ''
           const matchingIdx = sandboxDraft !== '' && !sandboxHidden
@@ -1431,27 +1443,18 @@ export function createSettingsComponent(react, runtime, t) {
           return h(
             'div',
             { 'data-nmp-sandbox': '', style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' } },
-            h('div', { style: nmpRowStyle('8px') },
-              h('button', {
-                type: 'button',
-                'data-nmp-setting': 'sandboxToggle',
-                'aria-expanded': sandboxOpen,
-                onClick: () => setSandboxOpen((v) => !v),
-                style: { ...buttonStyle(false), height: '24px', padding: '0 10px', fontSize: '12px' },
-              }, `${sandboxOpen ? '▾' : '▸'} ${t('settings.sandboxToggle')}`),
-            ),
-            sandboxOpen
-              ? h('div', {
-                  style: {
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '6px',
-                    padding: '10px',
-                    borderRadius: '8px',
-                    border: '1px solid ' + NMP_CSS_BD,
-                    background: NMP_CSS_BG1,
-                  },
-                },
+            toggleBtn,
+            h('div', {
+              style: {
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '6px',
+                padding: '10px',
+                borderRadius: '8px',
+                border: '1px solid ' + NMP_CSS_BD,
+                background: NMP_CSS_BG1,
+              },
+            },
                 h('div', { style: { ...NMP_HINT_STYLE, fontSize: '11px' } },
                   t('settings.sandboxHint').split('{partial}').join(formatPartialShortcut()).split('{key}').join(keyLabel),
                 ),
@@ -1507,8 +1510,7 @@ export function createSettingsComponent(react, runtime, t) {
                 sandboxStatus !== ''
                   ? h('div', { 'data-nmp-sandbox-status': '', role: 'status', style: { ...NMP_HINT_STYLE, fontSize: '11px', color: NMP_ACCENT } }, sandboxStatus)
                   : null,
-              )
-              : null,
+              ),
           )
         })(),
       ),
@@ -1701,6 +1703,11 @@ export function createSettingsComponent(react, runtime, t) {
       if (busy) return
       const raw = event?.clipboardData?.getData?.('text')
       if (typeof raw !== 'string') return
+      if (raw.length > 16384) {
+        event.preventDefault()
+        setPinnedError(t('settings.pinnedErrorLong').split('{n}').join('16384'))
+        return
+      }
       const trimmedRaw = raw.trim()
       let lines = null
       if (trimmedRaw.startsWith('[')) {

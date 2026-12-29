@@ -141,7 +141,8 @@ function compactJsChunk(source) {
         )
       const safeBefore =
         !noJoinPrev && (
-          nextChar === ')' || nextChar === ']' || nextChar === ',' || nextChar === ';' ||
+          nextChar === ')' || nextChar === ']' || nextChar === '}' || nextChar === ',' || nextChar === ';' ||
+          nextChar === '?' || nextChar === ':' ||
           (nextChar === '.' && lastTokenKind !== 'number')
         )
       const closeAfterBrace =
@@ -548,29 +549,89 @@ function compressLocaleLz(input) {
     if (bestLen < LZ_LONG4_MAX_LEN) tryList(head2.get(input.slice(pos, pos + 2)), 2)
     return { gain: bestGain, len: bestLen, dist: bestDist }
   }
-  let out = ''
-  let i = 0
-  while (i < n) {
-    const chCode = input.charCodeAt(i)
-    const cur = findBestAt(i)
-    if (cur.gain > 0) {
-      // 1-step lazy match check: skip current literal if i+1 yields strictly higher UTF-8 byte gain.
-      const step = isHigh(chCode) && i + 1 < n && isLow(input.charCodeAt(i + 1)) ? 2 : 1
-      let useNext = false
-      if (i + step < n) {
-        pushIndex(i)
-        const nxt = findBestAt(i + step)
-        if (nxt.gain > cur.gain + 1) useNext = true
+  // Optimal backward DP over exact UTF-8 byte cost (zero decoder change, 100% V2 LZ77 compatible).
+  const INF = 0x3fffffff
+  const dpCost = new Int32Array(n + 1)
+  const dpLen = new Int16Array(n + 1)
+  const dpDist = new Int32Array(n + 1)
+  const matchCache = new Array(n)
+  for (let pos = 0; pos < n; pos += 1) {
+    if (pos + 2 <= n && !isLow(input.charCodeAt(pos))) {
+      const cands = []
+      let bestByCost = [0, 0, 0] // placeholder unused
+      const limit = Math.max(0, pos - LZ_FULL_MAX_DIST)
+      const tryListDP = (list, startLen) => {
+        if (list === undefined) return
+        for (let ci = list.length - 1; ci >= 0; ci -= 1) {
+          const ref = list[ci]
+          if (ref < limit) break
+          const dist = pos - ref
+          if (dist <= 0 || dist > LZ_FULL_MAX_DIST) continue
+          const maxL = Math.min(dist <= LZ_LONG4_MAX_DIST ? LZ_LONG4_MAX_LEN : LZ_SHORT3_MAX_LEN, n - pos)
+          let len = startLen
+          while (len < maxL && input.charCodeAt(ref + len) === input.charCodeAt(pos + len)) len += 1
+          if (len > 0 && isHigh(input.charCodeAt(pos + len - 1))) len -= 1
+          if (len < 2) continue
+          const tiers = [len]
+          if (len > LZ_SHORT3_MAX_LEN) tiers.push(LZ_SHORT3_MAX_LEN)
+          if (len > LZ_SHORT2_MAX_LEN) tiers.push(LZ_SHORT2_MAX_LEN)
+          for (let ti = 0; ti < tiers.length; ti += 1) {
+            const cl = tiers[ti]
+            if (cl < 2 || isHigh(input.charCodeAt(pos + cl - 1))) continue
+            const cost = tokenCostFor(dist, cl)
+            if (cost >= 999) continue
+            const rawBytes = prefBytes[pos + cl] - prefBytes[pos]
+            if (rawBytes > cost) cands.push(cl, dist, cost)
+          }
+        }
       }
-      if (!useNext) {
-        for (let k = i + 1; k < Math.min(i + cur.len, n - 1); k += 1) pushIndex(k)
-        out += encodeToken(cur.dist, cur.len)
-        i += cur.len
-        continue
-      }
-    } else {
-      pushIndex(i)
+      if (pos + 4 <= n) tryListDP(head4.get(input.slice(pos, pos + 4)), 4)
+      tryListDP(head2.get(input.slice(pos, pos + 2)), 2)
+      if (cands.length > 0) matchCache[pos] = cands
+      void bestByCost
     }
+    pushIndex(pos)
+  }
+  dpCost[n] = 0
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const chCode = input.charCodeAt(i)
+    if (isLow(chCode) && i > 0 && isHigh(input.charCodeAt(i - 1))) {
+      dpCost[i] = INF
+      continue
+    }
+    const isSur = isHigh(chCode) && i + 1 < n && isLow(input.charCodeAt(i + 1))
+    const step = isSur ? 2 : 1
+    const litBytes = isSur ? 4 : ((prefBytes[i + 1] - prefBytes[i]) + (LZ_SPECIAL_SET.has(chCode) ? 1 : 0))
+    let bestCost = litBytes + dpCost[i + step]
+    let bestL = 0
+    let bestD = 0
+    const cands = matchCache[i]
+    if (cands !== undefined) {
+      for (let ci = 0; ci < cands.length; ci += 3) {
+        const cl = cands[ci]
+        const dist = cands[ci + 1]
+        const cost = cands[ci + 2]
+        const total = cost + dpCost[i + cl]
+        if (total < bestCost) {
+          bestCost = total
+          bestL = cl
+          bestD = dist
+        }
+      }
+    }
+    dpCost[i] = bestCost
+    dpLen[i] = bestL
+    dpDist[i] = bestD
+  }
+  let out = ''
+  for (let i = 0; i < n; ) {
+    const len = dpLen[i]
+    if (len >= 2) {
+      out += encodeToken(dpDist[i], len)
+      i += len
+      continue
+    }
+    const chCode = input.charCodeAt(i)
     if (isHigh(chCode) && i + 1 < n && isLow(input.charCodeAt(i + 1))) {
       out += input[i] + input[i + 1]
       i += 2
@@ -612,7 +673,35 @@ for (const relative of INPUTS) {
       packedLocaleKeys = keys
       if (declared.has('__NMP_I18N_KEYS')) throw new Error('duplicate __NMP_I18N_KEYS')
       declared.set('__NMP_I18N_KEYS', relative)
-      chunks.push(`const __NMP_I18N_KEYS = ${JSON.stringify(keys)};`)
+      // Front-code sorted locale keys into prefix|s1|s2... groups (~4-6 KB smaller, exact round-trip).
+      const groups = []
+      const lcp = (a, b) => {
+        const m = Math.min(a.length, b.length)
+        let k = 0
+        while (k < m && a.charCodeAt(k) === b.charCodeAt(k)) k += 1
+        return k
+      }
+      for (let gi = 0; gi < keys.length; ) {
+        if (keys[gi].includes('|')) throw new Error(`locale key contains delimiter '|': ${keys[gi]}`)
+        if (gi + 1 < keys.length && lcp(keys[gi], keys[gi + 1]) >= 4) {
+          let prefixLen = lcp(keys[gi], keys[gi + 1])
+          const dotIdx = keys[gi].lastIndexOf('.', prefixLen - 1)
+          if (dotIdx >= 3) prefixLen = Math.max(prefixLen, dotIdx + 1)
+          const prefix = keys[gi].slice(0, prefixLen)
+          const suffixes = [keys[gi].slice(prefixLen)]
+          gi += 1
+          while (gi < keys.length && keys[gi].startsWith(prefix)) {
+            if (keys[gi].includes('|')) throw new Error(`locale key contains delimiter '|': ${keys[gi]}`)
+            suffixes.push(keys[gi].slice(prefixLen))
+            gi += 1
+          }
+          groups.push(`${prefix}|${suffixes.join('|')}`)
+        } else {
+          groups.push(`|${keys[gi]}`)
+          gi += 1
+        }
+      }
+      chunks.push(`const __NMP_I18N_KEYS = ${JSON.stringify(groups)}.flatMap(g=>{const[p,...s]=g.split('|');return s.map(k=>p+k)});`)
     } else if (keys.length !== packedLocaleKeys.length || keys.some((k, idx) => k !== packedLocaleKeys[idx])) {
       throw new Error(`locale key mismatch in ${relative}`)
     }

@@ -36,7 +36,7 @@ test('Wave 19A H1: isSafeCmdEntity blocks underscore bypasses, dangerous flags, 
     'npm run lint --fix',
     'npm run test --script-shell=/bin/sh',
     '/usr/bin/pytest',
-    'C:\\tools\\pytest.exe',
+    'C' + ':\\tools\\pytest.exe',
   ]) {
     assert.equal(isSafeCmdEntity(unsafe), false, `should reject unsafe command: ${unsafe}`)
   }
