@@ -65,6 +65,15 @@ export function expandPinnedMacro(template, rawEntities) {
   return expanded.trim()
 }
 
+const CONFLICT_PRESENT_RE = /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu
+const CONFLICT_NEGATED_RE = /(?:\bno\s+(?:(?:merge\s+)?conflicts?\b|<<<<<<<)|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu
+
+/** Shared merge-conflict phase detector (single source of truth across instant-candidates & predictor-service). */
+export function detectConflictPhase(text) {
+  if (typeof text !== 'string' || text === '') return false
+  return CONFLICT_PRESENT_RE.test(text) && !CONFLICT_NEGATED_RE.test(text)
+}
+
 /**
  * Synthesize 1–3 ultra-relevant instant follow-up suggestions from redacted turn facts.
  * Strictly zero-send (treated as local `SOURCE_CONTEXT` candidates).
@@ -109,10 +118,7 @@ export function buildInstantCandidates(input) {
   const errClass = typeof entities.errorClass === 'string' && entities.errorClass !== ''
     ? entities.errorClass
     : (typeof rawEntities?.errorClass === 'string' ? rawEntities.errorClass : '')
-  if (
-    /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(assistantTextEarly) &&
-    !/(?:\bno\s+(?:merge\s+)?conflicts?\b|\bno\s+<<<<<<<\b|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(assistantTextEarly)
-  ) {
+  if (detectConflictPhase(assistantTextEarly)) {
     rawProposals.push(
       codeRestricted
         ? (lang === 'en' ? 'Inspect the conflicting files' : '查看冲突文件')
@@ -125,6 +131,10 @@ export function buildInstantCandidates(input) {
         rawProposals.push(lang === 'en' ? `Investigate the \`${entities.error}\` error` : `排查 \`${entities.error}\` 的报错原因`)
       } else if (errClass === 'type') {
         rawProposals.push(lang === 'en' ? `Fix the \`${entities.error}\` type error` : `修复 \`${entities.error}\` 类型报错`)
+      } else if (errClass === 'lint') {
+        rawProposals.push(lang === 'en' ? `Fix the \`${entities.error}\` lint error` : `修复 \`${entities.error}\` lint 报错`)
+      } else if (errClass === 'build') {
+        rawProposals.push(lang === 'en' ? `Fix the \`${entities.error}\` build error` : `修复 \`${entities.error}\` 构建报错`)
       } else if (errClass === 'test') {
         rawProposals.push(lang === 'en' ? `Debug the failing test \`${entities.error}\`` : `排查失败测试 \`${entities.error}\``)
       } else {
@@ -142,7 +152,7 @@ export function buildInstantCandidates(input) {
   }
 
   // 2) Files edited without verification test run (docs-only edits, including multiple .md files, use doc-check suggestion).
-  const hasNonDocCodeMention = /(?:^|[\s`"'(])(?:src|lib|app|packages|cmd|internal|pkg|test|tests|e2e|scripts|tools)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|vue|svelte|c|cpp|h|rb|php|swift|kt)\b/iu.test(assistantTextEarly)
+  const hasNonDocCodeMention = /(?:^|[\s`"'(])(?:src|lib|app|packages|cmd|internal|pkg|server|api|client|host|web|ui|test|tests|e2e|scripts|tools)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|vue|svelte|c|cpp|h|rb|php|swift|kt)\b/iu.test(assistantTextEarly)
   const isDocsOnlyEdit = needsTest && entities.file !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(entities.file) && !hasNonDocCodeMention && (assistantTextEarly.trim() === '' || /(?:更新|修改|编辑|整理|写入|补全|updated|edited|modified|wrote|revised)/iu.test(assistantTextEarly))
   if (isDocsOnlyEdit) {
     rawProposals.push(lang === 'en' ? 'Check doc links and examples' : '检查一下文档链接和示例是否一致')
@@ -156,8 +166,11 @@ export function buildInstantCandidates(input) {
 
   // 2b) Green tests / verified pass -> read-only git diff review + optional edge-case tests.
   if (turnStats && turnStats.testRuns > 0 && !needsTest && !hasError) {
+    const hasErrorWordExcludingZero = /(?:fail(?:ed|ing)?|error|失败|报错)/iu.test(
+      assistantTextEarly.replace(/\b(?:0|no|zero)\s+(?:errors?|failures?|failed)\b|无报错|无失败|0\s*(?:个)?(?:错误|报错|失败)/giu, ' '),
+    )
     const hasPassCue = (
-      ((turnStats?.structured?.exitZero ?? 0) > 0 && !/(?:fail(?:ed|ing)?|error|失败|报错)/iu.test(assistantTextEarly)) ||
+      ((turnStats?.structured?.exitZero ?? 0) > 0 && !hasErrorWordExcludingZero) ||
       /\b(?:all\s+tests?\s+pass(?:ed)?|(\d+)\/\1\s+pass(?:ed)?)\b|全部通过|测试(?:已|全部)?通过/iu.test(assistantTextEarly)
     ) && !/(?:\bnot\s+all\s+tests?\s+pass\b|\bnow\s+\d+\s+fail|仍.{0,4}失败|未全部通过)/iu.test(assistantTextEarly)
     if (hasPassCue) {
@@ -217,9 +230,13 @@ export function buildInstantCandidates(input) {
     }
   }
 
-  // 6) Clean file target edge-case follow-up (skip for docs-only edits).
+  // 6) Clean file target follow-up (error-location cue when failing; skip for docs-only edits).
   if (entities.file !== '' && !isDocsOnlyEdit && rawProposals.length < maxCount) {
-    rawProposals.push(lang === 'en' ? `Check edge cases in \`${entities.file}\`` : `检查一下 \`${entities.file}\` 的边界条件`)
+    rawProposals.push(
+      hasError
+        ? (lang === 'en' ? `Inspect \`${entities.file}\` for the error cause` : `排查 \`${entities.file}\` 中的报错位置`)
+        : (lang === 'en' ? `Check edge cases in \`${entities.file}\`` : `检查一下 \`${entities.file}\` 的边界条件`),
+    )
   }
 
   // 7) Multi-step plan progression (numbered step finished or checklist/plan list).

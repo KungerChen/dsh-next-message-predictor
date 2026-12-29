@@ -341,7 +341,7 @@ export function nmpMeasureCaretPosition(anchor, input, expectedDraft, lineHeight
 
 function nmpReadAdoption(runtime, painted, card, input) {
   if (!painted || input === null || !input.isConnected || !editorHasFocus(input)) return null
-  if (input.querySelector?.('[data-composer-quote], [data-composer-chip]')) return null
+  if (input.childElementCount > 0 && input.querySelector?.('[data-composer-quote], [data-composer-chip]')) return null
   const env = runtime.getLatestEnv()
   if (env === null || env.sessionId !== painted.sessionId) return null
   const expectedDraft = typeof painted.matchedPrefix === 'string' ? painted.matchedPrefix : ''
@@ -989,6 +989,7 @@ export function createOverlayComponent(react, runtime, t) {
         }
       }
       const onSelChange = () => {
+        if (input?.isConnected && document.activeElement !== input) return
         const curInput = findInput(findCard(anchorRef.current))
         if (curInput !== null && document.activeElement !== curInput) return
         scheduleCaret()
@@ -1043,9 +1044,21 @@ export function createOverlayComponent(react, runtime, t) {
       checkFull()
       const textEl = textRef.current
       if (textEl === null || typeof ResizeObserver !== 'function') return undefined
-      const observer = new ResizeObserver(checkFull)
+      let checkFullRaf = 0
+      const scheduleCheckFull = () => {
+        if (checkFullRaf !== 0) return
+        if (typeof requestAnimationFrame === 'function') {
+          checkFullRaf = requestAnimationFrame(() => { checkFullRaf = 0; checkFull() })
+        } else {
+          checkFull()
+        }
+      }
+      const observer = new ResizeObserver(scheduleCheckFull)
       observer.observe(textEl)
-      return () => observer.disconnect()
+      return () => {
+        if (checkFullRaf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(checkFullRaf)
+        observer.disconnect()
+      }
     }, [visible, isContinuation, geometry, assist.text, assist.suggestionId, assist.candidateIndex, assist.candidates.length, env?.focused, configState.config.sendOnTab])
 
     const showGhost = visible && geometry !== null && fit !== null && fit.suggestionId === assist.suggestionId && (!isContinuation || caretPos !== null)
@@ -1595,7 +1608,7 @@ export function createOverlayComponent(react, runtime, t) {
       const eRect = el.getBoundingClientRect?.()
       if (cRect && eRect && eRect.top >= cRect.top && eRect.bottom <= cRect.bottom) return
       el.scrollIntoView?.({ block: 'nearest' })
-    }, [deckOpen, assist.candidateIndex])
+    }, [deckOpen, assist.candidateIndex, deckFilter])
 
     // Viewport-safe fixed coordinates for Candidate Deck Popover (cached containing-block ancestor, rAF-throttled).
     useLayoutEffect(() => {
@@ -2200,12 +2213,13 @@ export function createOverlayComponent(react, runtime, t) {
       : null
 
     if (showGhost && announce) {
-      const annKey = `${assist.suggestionId}:${assist.candidateIndex}:${isContinuation ? 'c' : ''}${sendOnTab ? 's' : ''}`
-      if (lastAnnouncedRef.current.key !== annKey) {
-        const suffix = assist.candidates.length > 1 ? ` (${assist.candidateIndex + 1}/${assist.candidates.length})` : ''
-        const body = isContinuation ? continuationSuffix : assist.text
-        const sendHint = sendOnTab ? ` (${t('ghost.adopt')})` : ''
-        lastAnnouncedRef.current = { key: annKey, text: `${body}${suffix}${sendHint}` }
+      const annKey = `${assist.suggestionId}:${assist.candidateIndex}:${isContinuation ? 'c' : ''}${willSend ? 'w' : ''}`
+      const suffix = assist.candidates.length > 1 ? ` (${assist.candidateIndex + 1}/${assist.candidates.length})` : ''
+      const body = isContinuation ? continuationSuffix : assist.text
+      const sendHint = willSend ? ` (${t('ghost.send')})` : ''
+      const nextText = `${body}${suffix}${sendHint}`
+      if (lastAnnouncedRef.current.key !== annKey || lastAnnouncedRef.current.text !== nextText) {
+        lastAnnouncedRef.current = { key: annKey, text: nextText }
       }
     } else if (lastAnnouncedRef.current.text !== '') {
       lastAnnouncedRef.current = { key: '', text: '' }
@@ -2466,6 +2480,7 @@ export function createOverlayComponent(react, runtime, t) {
                   event.preventDefault()
                   event.stopPropagation()
                   if (rows.length > 0) {
+                    deckPointerPosRef.current = { x: -1, y: -1 }
                     const pos = rows.indexOf(assist.candidateIndex)
                     const targetIdx = event.key === 'ArrowDown'
                       ? rows[pos >= 0 ? (pos + 1) % rows.length : 0]
@@ -2474,10 +2489,18 @@ export function createOverlayComponent(react, runtime, t) {
                   }
                   return
                 }
-                if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+                if ((event.key === 'Home' || event.key === 'End') && deckFilter === '' && rows.length > 0) {
                   event.preventDefault()
                   event.stopPropagation()
+                  deckPointerPosRef.current = { x: -1, y: -1 }
+                  const targetIdx = event.key === 'Home' ? rows[0] : rows[rows.length - 1]
+                  if (targetIdx !== assist.candidateIndex && runtime.selectCandidateIndex?.(targetIdx)) syncVisibleRefFromStore()
+                  return
+                }
+                if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
                   if (rows.length === 0) return
+                  event.preventDefault()
+                  event.stopPropagation()
                   const targetIdx = rows.includes(assist.candidateIndex) ? assist.candidateIndex : rows[0]
                   if (targetIdx !== assist.candidateIndex && !runtime.selectCandidateIndex?.(targetIdx)) return
                   const input = findInput(findCard(anchorRef.current))
@@ -2545,131 +2568,150 @@ export function createOverlayComponent(react, runtime, t) {
               'div',
               {
                 key: `${idx}:${candText}`,
-                id: `${deckListId}-opt-${idx}`,
-                role: 'option',
-                'aria-selected': active,
-                'data-nmp-deck-item': String(idx),
-                tabIndex: -1,
-                onMouseDown: (event) => {
-                  event.preventDefault()
-                  event.stopPropagation()
-                },
-                onMouseMove: (event) => {
-                  const prev = deckPointerPosRef.current
-                  if (prev.x === event.clientX && prev.y === event.clientY) return
-                  deckPointerPosRef.current = { x: event.clientX, y: event.clientY }
-                  if (idx !== assist.candidateIndex && runtime.selectCandidateIndex?.(idx)) {
-                    setHoverChunkIdx(-1)
-                    syncVisibleRefFromStore()
-                  }
-                },
-                onClick: (event) => {
-                  event.stopPropagation()
-                  const input = findInput(findCard(anchorRef.current))
-                  if (input && !editorHasFocus(input)) input.focus?.()
-                  if (idx !== assist.candidateIndex && !runtime.selectCandidateIndex?.(idx)) {
-                    setDeckOpen(false)
-                    return
-                  }
-                  setDeckOpen(false)
-                  setDeckFilter('')
-                  const latestAssist = syncVisibleRefFromStore()
-                  adopt(undefined, latestAssist, true)
-                },
                 style: {
                   display: 'flex',
                   alignItems: 'flex-start',
-                  gap: '8px',
+                  gap: '2px',
                   width: '100%',
-                  textAlign: 'left',
-                  padding: '6px 8px',
-                  border: 'none',
                   borderRadius: '6px',
                   background: active ? NMP_CSS_HOV : 'transparent',
-                  color: active ? NMP_CSS_FG1 : NMP_CSS_FG2,
-                  fontFamily: geometry?.fontFamily ?? 'inherit',
-                  fontSize: geometry?.fontSize ?? '13px',
-                  lineHeight: geometry?.lineHeight ?? '1.4',
-                  whiteSpace: 'pre-wrap',
-                  overflowWrap: 'anywhere',
-                  cursor: 'pointer',
-                  boxSizing: 'border-box',
                 },
               },
-              h('span', {
-                style: {
-                  flex: 'none',
-                  minWidth: '16px',
-                  fontSize: '11px',
-                  color: NMP_CSS_FG3,
-                  fontFamily: NMP_MONO,
-                },
-              }, `${rowNum + 1}.`),
-              h('span', { style: { flex: 1, minWidth: 0 } },
-                isContinuation
-                  ? [
-                      h('span', { key: 'pf', style: { opacity: 0.55 } }, candText.slice(0, draft.length)),
-                      rowChunks !== null
-                        ? renderInteractiveChunks(rowChunks, remainingForRow, () => setDeckOpen(false))
-                        : renderFilteredText(remainingForRow),
-                    ]
-                  : rowChunks !== null
-                    ? renderInteractiveChunks(rowChunks, candText, () => setDeckOpen(false))
-                    : renderFilteredText(candText),
-              ),
-              src !== 'model' ? nmpSourceMark(h, src, srcHint) : null,
-              src !== 'pinned' && !isLocalPinOffer && pinnedPhraseProblem(candText, []) === ''
-                ? h('button', {
-                    type: 'button',
-                    tabIndex: -1,
-                    'data-nmp-deck-pin': String(idx),
-                    title: t('ghost.pinOne'),
-                    'aria-label': t('ghost.pinOne'),
-                    onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
-                    onClick: (event) => {
-                      event.stopPropagation()
+              h(
+                'div',
+                {
+                  id: `${deckListId}-opt-${idx}`,
+                  role: 'option',
+                  'aria-selected': active,
+                  'data-nmp-deck-item': String(idx),
+                  tabIndex: -1,
+                  onMouseDown: (event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                  },
+                  onMouseMove: (event) => {
+                    const prev = deckPointerPosRef.current
+                    if (prev.x === event.clientX && prev.y === event.clientY) return
+                    deckPointerPosRef.current = { x: event.clientX, y: event.clientY }
+                    if (idx !== assist.candidateIndex && runtime.selectCandidateIndex?.(idx)) {
+                      setHoverChunkIdx(-1)
+                      syncVisibleRefFromStore()
+                    }
+                  },
+                  onClick: (event) => {
+                    event.stopPropagation()
+                    const input = findInput(findCard(anchorRef.current))
+                    if (input && !editorHasFocus(input)) input.focus?.()
+                    if (idx !== assist.candidateIndex && !runtime.selectCandidateIndex?.(idx)) {
                       setDeckOpen(false)
-                      setDeckFilter('')
-                      void runtime.pinSuggestion?.(candText)
-                    },
-                    style: {
-                      flex: 'none',
-                      border: 'none',
-                      background: 'transparent',
-                      padding: '0 2px',
-                      fontSize: '11px',
-                      lineHeight: '16px',
-                      borderRadius: '4px',
-                      opacity: active ? 0.85 : 0.45,
-                      cursor: 'pointer',
-                    },
-                  }, '📌')
-                : null,
-              assist.candidates.length > 1
-                ? h('button', {
-                    type: 'button',
-                    tabIndex: -1,
-                    'data-nmp-deck-dismiss': String(idx),
-                    title: t('ghost.dismissOne'),
-                    'aria-label': t('ghost.dismissOne'),
-                    onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
-                    onClick: (event) => {
-                      event.stopPropagation()
-                      if (runtime.dismissCandidate?.(idx)) syncVisibleRefFromStore()
-                    },
-                    style: {
-                      flex: 'none',
-                      border: 'none',
-                      background: 'transparent',
-                      padding: '0 3px',
-                      fontSize: '11px',
-                      lineHeight: '16px',
-                      borderRadius: '4px',
-                      color: NMP_CSS_FG3,
-                      opacity: active ? 0.85 : 0.45,
-                      cursor: 'pointer',
-                    },
-                  }, '×')
+                      return
+                    }
+                    setDeckOpen(false)
+                    setDeckFilter('')
+                    const latestAssist = syncVisibleRefFromStore()
+                    adopt(undefined, latestAssist, true)
+                  },
+                  style: {
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: '8px',
+                    flex: 1,
+                    minWidth: 0,
+                    textAlign: 'left',
+                    padding: '6px 6px 6px 8px',
+                    border: 'none',
+                    background: 'transparent',
+                    color: active ? NMP_CSS_FG1 : NMP_CSS_FG2,
+                    fontFamily: geometry?.fontFamily ?? 'inherit',
+                    fontSize: geometry?.fontSize ?? '13px',
+                    lineHeight: geometry?.lineHeight ?? '1.4',
+                    whiteSpace: 'pre-wrap',
+                    overflowWrap: 'anywhere',
+                    cursor: 'pointer',
+                    boxSizing: 'border-box',
+                  },
+                },
+                h('span', {
+                  style: {
+                    flex: 'none',
+                    minWidth: '16px',
+                    fontSize: '11px',
+                    color: NMP_CSS_FG3,
+                    fontFamily: NMP_MONO,
+                  },
+                }, `${rowNum + 1}.`),
+                h('span', { style: { flex: 1, minWidth: 0 } },
+                  isContinuation
+                    ? [
+                        h('span', { key: 'pf', style: { opacity: 0.55 } }, candText.slice(0, draft.length)),
+                        rowChunks !== null
+                          ? renderInteractiveChunks(rowChunks, remainingForRow, () => setDeckOpen(false))
+                          : renderFilteredText(remainingForRow),
+                      ]
+                    : rowChunks !== null
+                      ? renderInteractiveChunks(rowChunks, candText, () => setDeckOpen(false))
+                      : renderFilteredText(candText),
+                ),
+                src !== 'model' ? nmpSourceMark(h, src, srcHint) : null,
+              ),
+              (src !== 'pinned' && !isLocalPinOffer && pinnedPhraseProblem(candText, []) === '') || assist.candidates.length > 1
+                ? h('div', {
+                    style: { display: 'flex', alignItems: 'center', gap: '2px', flex: 'none', padding: '6px 6px 0 0' },
+                  },
+                  src !== 'pinned' && !isLocalPinOffer && pinnedPhraseProblem(candText, []) === ''
+                    ? h('button', {
+                        type: 'button',
+                        tabIndex: -1,
+                        'data-nmp-deck-pin': String(idx),
+                        title: t('ghost.pinOne'),
+                        'aria-label': t('ghost.pinOne'),
+                        onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
+                        onClick: (event) => {
+                          event.stopPropagation()
+                          setDeckOpen(false)
+                          setDeckFilter('')
+                          void runtime.pinSuggestion?.(candText)
+                        },
+                        style: {
+                          flex: 'none',
+                          border: 'none',
+                          background: 'transparent',
+                          padding: '0 2px',
+                          fontSize: '11px',
+                          lineHeight: '16px',
+                          borderRadius: '4px',
+                          opacity: active ? 0.85 : 0.45,
+                          cursor: 'pointer',
+                        },
+                      }, '📌')
+                    : null,
+                  assist.candidates.length > 1
+                    ? h('button', {
+                        type: 'button',
+                        tabIndex: -1,
+                        'data-nmp-deck-dismiss': String(idx),
+                        title: t('ghost.dismissOne'),
+                        'aria-label': t('ghost.dismissOne'),
+                        onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
+                        onClick: (event) => {
+                          event.stopPropagation()
+                          if (runtime.dismissCandidate?.(idx)) syncVisibleRefFromStore()
+                        },
+                        style: {
+                          flex: 'none',
+                          border: 'none',
+                          background: 'transparent',
+                          padding: '0 3px',
+                          fontSize: '11px',
+                          lineHeight: '16px',
+                          borderRadius: '4px',
+                          color: NMP_CSS_FG3,
+                          opacity: active ? 0.85 : 0.45,
+                          cursor: 'pointer',
+                        },
+                      }, '×')
+                    : null,
+                )
                 : null,
             )
           })),

@@ -514,14 +514,16 @@ export function createClientRuntime(options) {
   let lastStorageCfgRefreshAt = 0
   let storageCfgTimer = null
   let pendingStorageCfgToken = ''
+  let storageCfgSeq = 0
   const CFG_REV_TOKEN_RE = /^\d{1,10}:\d{1,16}$/u
   const triggerStorageCfgRefresh = (token) => {
     const incomingRev = Number(token.slice(0, token.indexOf(':')))
     const curRev = configStore.getSnapshot().revision
     if (!Number.isInteger(incomingRev) || incomingRev < 0 || incomingRev > 0xFFFFFFFF || incomingRev === curRev || token === lastKnownCfgToken) return
     lastStorageCfgRefreshAt = now()
+    const seq = ++storageCfgSeq
     void loadStatus(RPC_TIMEOUT_STATUS_MS, true).then((res) => {
-      if (res?.ok === true) lastKnownCfgToken = token
+      if (res?.ok === true && seq === storageCfgSeq) lastKnownCfgToken = token
     })
   }
   const onStorage = (event) => {
@@ -537,8 +539,12 @@ export function createClientRuntime(options) {
         try {
           const parsed = JSON.parse(event.newValue)
           if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            localPhraseDemote.clear()
-            mergeDemoteJson(event.newValue)
+            const entries = Object.entries(parsed)
+            const valid = entries.length === 0 || entries.every(([k, v]) => RECENCY_KEY_RE.test(k) && typeof v === 'number' && Number.isFinite(v) && v > 0)
+            if (valid) {
+              localPhraseDemote.clear()
+              if (entries.length > 0) mergeDemoteJson(event.newValue)
+            }
           }
         } catch { /* ignore corrupt storage payload */ }
       }
@@ -546,7 +552,7 @@ export function createClientRuntime(options) {
       if (!CFG_REV_TOKEN_RE.test(event.newValue) || event.newValue === lastKnownCfgToken) return
       const curTs = now()
       const elapsed = curTs - lastStorageCfgRefreshAt
-      if (elapsed < 500) {
+      if (elapsed >= 0 && elapsed < 500) {
         pendingStorageCfgToken = event.newValue
         if (storageCfgTimer === null) {
           storageCfgTimer = setTimeout(() => {
@@ -1191,6 +1197,22 @@ export function createClientRuntime(options) {
         }
         return true
       }
+      const sameConfig = (a, b) => {
+        if (a === b) return true
+        if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+        const ka = Object.keys(a)
+        const kb = Object.keys(b)
+        if (ka.length !== kb.length) return false
+        for (let i = 0; i < ka.length; i += 1) {
+          const k = ka[i]
+          const va = a[k]
+          const vb = b[k]
+          if (va === vb) continue
+          if (Array.isArray(va) && Array.isArray(vb) && va.length === vb.length && va.every((x, idx) => x === vb[idx])) continue
+          return false
+        }
+        return true
+      }
       const sameStatus = prev.ready === true &&
         prev.revision === nextState.revision &&
         prev.hostError === nextState.hostError &&
@@ -1198,10 +1220,14 @@ export function createClientRuntime(options) {
         prev.mode === nextState.mode &&
         prev.promptVersion === nextState.promptVersion &&
         prev.hostVersion === nextState.hostVersion &&
+        prev.routeP50 === nextState.routeP50 &&
+        sameConfig(prev.config, nextState.config) &&
         shallowEq(prev.route, nextState.route) &&
         shallowEq(prev.budget, nextState.budget) &&
         shallowEq(prev.localBuild, nextState.localBuild) &&
-        JSON.stringify(prev) === JSON.stringify(nextState)
+        Array.isArray(prev.configErrors) && Array.isArray(nextState.configErrors) &&
+        prev.configErrors.length === nextState.configErrors.length &&
+        prev.configErrors.every((e, i) => e === nextState.configErrors[i])
       if (!sameStatus) {
         configStore.set(nextState)
       }
@@ -1946,7 +1972,7 @@ export function createClientRuntime(options) {
     // Authoritative Host invalidations MUST purge even a locked local-provisional offer immediately.
     if (
       resultEarly?.kind === 'stale' &&
-      ['stale-context', 'turn-accepted', 'session-paused', 'session-state-changed', 'config-changed', 'turn-not-completed', 'unverified-completion'].includes(resultEarly.reason)
+      ['stale-context', 'turn-accepted', 'turn-dismissed', 'session-paused', 'session-state-changed', 'config-changed', 'turn-not-completed', 'unverified-completion'].includes(resultEarly.reason)
     ) {
       if (resultEarly.reason === 'config-changed') void loadStatus()
       if (['session-state-changed', 'session-paused', 'turn-accepted', 'turn-dismissed'].includes(resultEarly.reason)) {
@@ -2199,8 +2225,9 @@ export function createClientRuntime(options) {
         !suppressedTurns.has(tkey0) && !dismissedTurns.has(tkey0) && !acceptedTurns.has(tkey0) &&
         Array.isArray(prov.local) && prov.local.length > 0
       ) {
-        const provTexts = prov.local.map((e) => e.text).filter((t) => typeof t === 'string' && t !== '')
-        if (provTexts.length > 0) {
+        const provEntries = prov.local.filter((e) => typeof e?.text === 'string' && e.text !== '')
+        if (provEntries.length > 0) {
+          const provTexts = provEntries.map((e) => e.text)
           paintedPeekProv = true
           setAssist({
             ...INITIAL_ASSIST,
@@ -2209,8 +2236,8 @@ export function createClientRuntime(options) {
             upgrading: true,
             text: provTexts[0],
             candidates: provTexts,
-            sources: prov.local.map((e) => e.source ?? SOURCE_CONTEXT),
-            originalIndices: provTexts.map((_, idx) => idx),
+            sources: provEntries.map((e) => e.source ?? SOURCE_CONTEXT),
+            originalIndices: provEntries.map((_, idx) => idx),
             candidateIndex: 0,
             suggestionId: `local-provisional:${tkey0}`,
             expiresAt: prov.expiresAt,
@@ -2250,8 +2277,23 @@ export function createClientRuntime(options) {
         cacheOnly: true,
       }, abort.signal, peekTimeoutMs)
       if (peekAbort === abort) peekAbort = null
-      if (disposed || abort.signal.aborted) return
-      if (body?.result?.kind !== 'offer') {
+      if (disposed) return
+      if (abort.signal.aborted) { clearPeekUpgrading(); return }
+      const peekResult = body?.result
+      if (
+        peekResult?.kind === 'stale' &&
+        ['stale-context', 'turn-accepted', 'turn-dismissed', 'session-paused', 'session-state-changed', 'config-changed', 'turn-not-completed', 'unverified-completion'].includes(peekResult.reason)
+      ) {
+        if (peekResult.reason === 'config-changed') void loadStatus()
+        if (['session-state-changed', 'session-paused', 'turn-accepted', 'turn-dismissed'].includes(peekResult.reason)) void refreshSessionState()
+        invalidateAnchorNow(env, 'abstained', `stale:${peekResult.reason}`)
+        return
+      }
+      if (peekResult?.kind === 'abstain' && peekResult.reason === 'stale-context') {
+        invalidateAnchorNow(env, 'abstained', 'stale-context')
+        return
+      }
+      if (peekResult?.kind !== 'offer') {
         clearPeekUpgrading()
         cachePeekedAnchors.delete(key)
         cachePeekedAnchors.set(key, { status: 'miss', at: now() })
@@ -2266,6 +2308,39 @@ export function createClientRuntime(options) {
       const current = latestEnv
       const assist = assistStore.getSnapshot()
       const tkey = current !== null ? turnKeyOf(current) : ''
+      if (
+        current !== null && sameAnchor(current, env) && !invalidatedAnchors.has(key) &&
+        configStore.getSnapshot().revision === requestedRevision &&
+        assist.status === 'offered' && assist.provisional === true && assist.turnKey === tkey && isProvisionalLocked() &&
+        peekResult.expiresAt > now() &&
+        (sessionVersion === undefined || (sameSessionVersion(body.sessionVersion, sessionVersion) && currentSessionVersion(body.sessionVersion)))
+      ) {
+        clearPeekUpgrading()
+        const stashedRing = offerRing(peekResult)
+        offersBySession.delete(current.sessionId)
+        offersBySession.set(current.sessionId, {
+          record: {
+            text: peekResult.text,
+            candidates: stashedRing.map((e) => e.text),
+            sources: stashedRing.map((e) => e.source),
+            originalIndices: stashedRing.map((_, idx) => idx),
+            candidateIndex: 0,
+            suggestionId: peekResult.suggestionId,
+            expiresAt: peekResult.expiresAt,
+            sessionId: current.sessionId,
+            turnId: current.turnId,
+            turnKey: tkey,
+            completedEventSeq: current.completedEventSeq,
+            contextRevision: current.contextRevision,
+            configRevision: requestedRevision,
+            sessionVersion: body.sessionVersion ?? null,
+            fallback: peekResult.fallback === true,
+          },
+          at: now(),
+        })
+        while (offersBySession.size > SESSION_CACHE_LIMIT) offersBySession.delete(offersBySession.keys().next().value)
+        return
+      }
       const recoverableStatus = assist.status === 'idle' || assist.status === 'closed' ||
         (assist.status === 'offered' && assist.provisional === true && assist.upgrading === true && assist.turnKey === tkey) ||
         (assist.status === 'abstained' && (assist.reason === 'stale-view' || assist.reason === 'window-inactive' || assist.reason === 'menu-open'))
@@ -2274,14 +2349,14 @@ export function createClientRuntime(options) {
         !recoverableStatus ||
         suppressedTurns.has(tkey) || dismissedTurns.has(tkey) || acceptedTurns.has(tkey) || invalidatedAnchors.has(key) ||
         configStore.getSnapshot().revision !== requestedRevision ||
-        !eligibility(current).ok || body.result.expiresAt <= now()
+        !eligibility(current).ok || peekResult.expiresAt <= now()
       ) { clearPeekUpgrading(); return }
       if (sessionVersion !== undefined && (!sameSessionVersion(body.sessionVersion, sessionVersion) || !currentSessionVersion(body.sessionVersion))) { clearPeekUpgrading(); return }
       backgroundRequestedAnchors.delete(key)
       cachePeekedAnchors.delete(key)
       cachePeekedAnchors.set(key, { status: 'hit', at: now() })
       while (cachePeekedAnchors.size > CLIENT_SET_LIMIT) cachePeekedAnchors.delete(cachePeekedAnchors.keys().next().value)
-      showOffer(current, { ...body.result, sessionVersion: body.sessionVersion })
+      showOffer(current, { ...peekResult, sessionVersion: body.sessionVersion })
     } catch {
       if (peekAbort === abort) peekAbort = null
       clearPeekUpgrading()
@@ -3270,8 +3345,8 @@ export function createClientRuntime(options) {
       }, signal, SEND_CLAIM_TIMEOUT_MS)
       if (signal.aborted || disposed) return 'session-state-changed'
       const latestCfg = configStore.getSnapshot()
-      if (latestCfg.config.sendOnTab !== true || latestCfg.revision !== revision || painted.provisional === true ||
-        (Number.isFinite(painted.expiresAt) && painted.expiresAt <= now()) || !currentSessionVersion(sessionVersion)) {
+      if (latestCfg.config.sendOnTab !== true || latestCfg.revision !== revision || !canRunBuild() || painted.provisional === true ||
+        (painted.expiresAt !== undefined && (!Number.isFinite(painted.expiresAt) || painted.expiresAt <= now())) || !currentSessionVersion(sessionVersion)) {
         return 'session-state-changed'
       }
       const result = body?.ok === true ? body.value : null

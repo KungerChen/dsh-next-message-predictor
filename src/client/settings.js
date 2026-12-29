@@ -513,8 +513,13 @@ export function createSettingsComponent(react, runtime, t) {
       const ratioPart = (e) => `${Math.max(0, Math.floor(Number(e?.accepted) || 0))}/${Math.max(0, Math.floor(Number(e?.shown) || 0))}`
       const extraStats = (ss ? ` src=M:${ratioPart(ss.model)},C:${ratioPart(ss.context)},H:${ratioPart(ss.habit)},P:${ratioPart(ss.pinned)}` : '') +
         (ts ? ` trig=auto:${ratioPart(ts.auto)},manual:${ratioPart(ts.manual)}` : '')
+      const sReq = Number(s.requests) || 0
+      const sShown = Number(s.shown) || 0
+      const sShowRate = typeof s.showRate === 'number' && Number.isFinite(s.showRate)
+        ? s.showRate
+        : (sReq > 0 && sShown <= sReq ? Math.round((sShown / sReq) * 1000) / 10 : 'n/a')
       diagLines.push(
-        `summary7d: requests=${Number(s.requests) || 0} shown=${Number(s.shown) || 0} showRate=${s.showRate ?? 'n/a'} accepted=${Number(s.accepted) || 0} acceptRate=${s.acceptRate ?? 'n/a'} reversed=${typeof s.acceptedReversedCount === 'number' ? s.acceptedReversedCount : (Number(s.intentReversedCount) || 0)} fb=${Number(s.localFallbacks) || 0} p50=${s.latencyP50 ?? 'n/a'} p95=${s.latencyP95 ?? 'n/a'}${extraStats}${Number.isFinite(configState.routeP50) ? ` routeP50=${configState.routeP50}ms` : ''}`,
+        `summary7d: requests=${sReq} shown=${sShown} showRate=${sShowRate} accepted=${Number(s.accepted) || 0} acceptRate=${s.acceptRate ?? 'n/a'} reversed=${typeof s.acceptedReversedCount === 'number' ? s.acceptedReversedCount : (Number(s.intentReversedCount) || 0)} fb=${Number(s.localFallbacks) || 0} kv=${s.kvCacheHitRate ?? 'n/a'} unaltered=${s.acceptedUnalteredRate ?? 'n/a'} p50=${s.latencyP50 ?? 'n/a'} p95=${s.latencyP95 ?? 'n/a'}${extraStats}${Number.isFinite(configState.routeP50) ? ` routeP50=${configState.routeP50}ms` : ''}`,
       )
     }
     if (configState.provider !== '') diagLines.push(`${t('settings.diagnosticProvider')}: ${configState.provider}`)
@@ -538,24 +543,38 @@ export function createSettingsComponent(react, runtime, t) {
               disabled: busy,
               onClick: () => {
                 const text = diagLines.join('\n')
-                const showFail = () => {
+                const mark = (ok) => {
                   if (!aliveRef.current) return
-                  setDiagCopied(false)
-                  setDiagCopyFailed(true)
+                  setDiagCopyFailed(!ok)
+                  setDiagCopied(ok)
                   clearTimeout(diagCopiedTimerRef.current)
-                  diagCopiedTimerRef.current = setTimeout(() => { if (aliveRef.current) setDiagCopyFailed(false) }, 2000)
+                  diagCopiedTimerRef.current = setTimeout(() => { if (aliveRef.current) { setDiagCopied(false); setDiagCopyFailed(false) } }, 2000)
+                }
+                const fallbackDl = () => {
+                  let url = ''
+                  try {
+                    if (typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && typeof document?.createElement === 'function') {
+                      url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }))
+                      const a = document.createElement('a')
+                      a.href = url
+                      a.download = 'nmp-diagnostics.txt'
+                      document.body?.appendChild?.(a)
+                      a.click?.()
+                      a.remove?.()
+                      setTimeout(() => { try { URL.revokeObjectURL(url) } catch {} }, 10000)
+                      mark(true)
+                      return
+                    }
+                  } catch {
+                    if (url !== '') { try { URL.revokeObjectURL(url) } catch {} }
+                  }
+                  mark(false)
                 }
                 const write = globalThis.navigator?.clipboard?.writeText
                 if (typeof write === 'function') {
-                  void Promise.resolve().then(() => write.call(globalThis.navigator.clipboard, text)).then(() => {
-                    if (!aliveRef.current) return
-                    setDiagCopyFailed(false)
-                    setDiagCopied(true)
-                    clearTimeout(diagCopiedTimerRef.current)
-                    diagCopiedTimerRef.current = setTimeout(() => { if (aliveRef.current) setDiagCopied(false) }, 2000)
-                  }).catch(showFail)
+                  void Promise.resolve().then(() => write.call(globalThis.navigator.clipboard, text)).then(() => mark(true)).catch(fallbackDl)
                 } else {
-                  showFail()
+                  fallbackDl()
                 }
               },
               style: buttonStyle(busy),
@@ -2513,8 +2532,8 @@ export function createSettingsComponent(react, runtime, t) {
         if (taShown > 0 || tmShown > 0) {
           const taAcc = Math.max(0, Math.floor(Number(ta?.accepted) || 0))
           const tmAcc = Math.max(0, Math.floor(Number(tm?.accepted) || 0))
-          const taPct = taShown > 0 ? ` (${Math.round((taAcc / taShown) * 100)}%)` : ''
-          const tmPct = tmShown > 0 ? ` (${Math.round((tmAcc / tmShown) * 100)}%)` : ''
+          const taPct = taShown > 0 ? ` (${Math.min(100, Math.round((taAcc / taShown) * 100))}%)` : ''
+          const tmPct = tmShown > 0 ? ` (${Math.min(100, Math.round((tmAcc / tmShown) * 100))}%)` : ''
           resultRows.push([t('settings.triggerBreakdown'), `auto ${taAcc}/${taShown}${taPct} · manual ${tmAcc}/${tmShown}${tmPct}`])
         }
       }

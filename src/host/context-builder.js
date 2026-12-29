@@ -73,7 +73,7 @@ const STRUCTURAL_TOKEN_KEY_RE = /^(?:next|prev|previous|page|cursor|cancel|cance
 const CODE_REF_PROP_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|env\.[A-Z_][A-Z0-9_]*)$/u
 const CODE_REF_CALL_PREFIX_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|[a-z_][a-zA-Z_]*\.[a-z_][a-zA-Z_.]*)\($/u
 const CODE_REF_CALL_FULL_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|[a-z_][a-zA-Z_]*\.[a-z_][a-zA-Z_.]*)\(\)$/u
-const CODE_REF_SECRET_LOOK_RE = /\d{3,}|(?=[A-Za-z_]*[A-Za-z])(?=(?:[^0-9]*[0-9]){2,})[A-Za-z0-9_]{8,}|(?:super|my|real)(?:secret|pass(?:word|wd)?|token)\w*|secret\d+|pass(?:word|wd)?\d+|token\d+/iu
+const CODE_REF_SECRET_LOOK_RE = /\d{3,}|(?=[A-Za-z_]*[A-Za-z])(?=(?:[^0-9]*[0-9]){2,})[A-Za-z0-9_]{8,}|(?:super|my|our|real)[_-]?(?:secret|pass(?:word|wd)?|token)\w*|secret[_-]?(?:key|val)\w*|secret\d+|pass(?:word|wd)?\d+|token\d+/iu
 const CODE_REF_PASCAL_SECRET_RE = /^[A-Z][a-z]+(?:[A-Z][a-z]+){2,}$/u
 function hasSecretCodeSegment(expr) {
   const parts = expr.split('.')
@@ -215,13 +215,14 @@ const REDACTION_RULES = [
   ],
   // CLI 凭据参数：curl -u/-U/--user/--proxy-user（支持组合短参数、空用户名与引号含空格密码）、curl -b/--cookie、docker/mysql/redis-cli/sshpass/htpasswd/aws configure、PowerShell ConvertTo-SecureString、Dockerfile ENV、JSON name/value（支持转义引号、多行与反序）。
   [
-    /\b(curl\b[^\r\n]{0,512}?(?:-[A-Za-z]*[uU]|--(?:proxy-)?user)(?:[ \t]*|=))(?:"([^/\s:@"\r\n]{0,64}:)((?:\\.|[^"\\\r\n]){3,128})"|'([^/\s:@'\r\n]{0,64}:)((?:\\.|[^'\\\r\n]){3,128})'|([^/\s:@"'`]{0,64}:)([^\s"'`]{3,128}))/giu,
-    (match, prefix, dqU, dqP, sqU, sqP, bU, bP) => {
+    /\b(curl\b[^\r\n]{0,512}?(?:-[A-Za-z]*[uU]|--(?:proxy-)?user)(?:[ \t]*|=))(?:"([^/\s:@"\r\n]{0,64}:)((?:\\.|[^"\\\r\n]){3,128})"|'([^/\s:@'\r\n]{0,64}:)((?:\\.|[^'\\\r\n]){3,128})'|([^/\s:@"'`]{0,64}:)(?:"((?:\\.|[^"\\\r\n]){3,128})"|'((?:\\.|[^'\\\r\n]){3,128})'|([^\s"'`]{3,128})))/giu,
+    (match, prefix, dqU, dqP, sqU, sqP, bU, bDqP, bSqP, bP) => {
       const q = dqP !== undefined ? '"' : sqP !== undefined ? "'" : ''
+      const pq = bDqP !== undefined ? '"' : bSqP !== undefined ? "'" : ''
       const userPart = dqU ?? sqU ?? bU
-      const passPart = dqP ?? sqP ?? bP
+      const passPart = dqP ?? sqP ?? bDqP ?? bSqP ?? bP
       if (passPart === '[REDACTED]' || NOT_A_SECRET_VALUE.test(passPart.trim())) return null
-      return `${prefix}${q}${userPart}[REDACTED]${q}`
+      return `${prefix}${q}${userPart}${pq}[REDACTED]${pq}${q}`
     },
   ],
   [
@@ -274,9 +275,9 @@ const REDACTION_RULES = [
     },
   ],
   [
-    /\b(ConvertTo-SecureString[ \t]+(?:(?:-(?:String|AsPlainText|Force))[ \t]+){0,4})(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')/giu,
-    (match, prefix, dq, sq) => {
-      const val = dq ?? sq
+    /\b(ConvertTo-SecureString[ \t]+(?:(?:-(?:String|AsPlainText|Force))[ \t]+){0,4})(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&-][^\s"'`;|&]{3,255}))/giu,
+    (match, prefix, dq, sq, bare) => {
+      const val = dq ?? sq ?? bare
       if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
       return `${prefix}"[REDACTED]"`
     },
@@ -290,16 +291,16 @@ const REDACTION_RULES = [
     },
   ],
   [
-    new RegExp(`(\\{\\s*\\\\?"(?:name|key)\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\\\?"\\s*(?:,[^{}]{0,120})?,\\s*\\\\?"value\\\\?"\\s*:\\s*)\\\\?"((?:\\\\.|[^"\\\\\\r\\n]){4,256})\\\\?"`, 'giu'),
-    (match, prefix, keyName, val) => (SECRET_METADATA_SUFFIX_RE.test(keyName) || val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) ? null : `${prefix}"[REDACTED]"`),
+    new RegExp(`(\\{\\s*\\\\?"(?:name|key)\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\\\?"\\s*(?:,[^{}]{0,256})?,\\s*\\\\?"value\\\\?"\\s*:\\s*)(\\\\?")((?:\\\\.|[^"\\\\\\r\\n]){4,256})\\3`, 'giu'),
+    (match, prefix, keyName, q, val) => (SECRET_METADATA_SUFFIX_RE.test(keyName) || val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) ? null : `${prefix}${q}[REDACTED]${q}`),
   ],
   [
-    new RegExp(`(\\{\\s*\\\\?"value\\\\?"\\s*:\\s*)\\\\?"((?:\\\\.|[^"\\\\\\r\\n]){4,256})\\\\?"(\\s*(?:,[^{}]{0,120})?,\\s*\\\\?"(?:name|key)\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\\\?"\\s*\\})`, 'giu'),
-    (match, prefix, val, suffix, keyName) => (SECRET_METADATA_SUFFIX_RE.test(keyName) || val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) ? null : `${prefix}"[REDACTED]"${suffix}`),
+    new RegExp(`(\\{\\s*\\\\?"value\\\\?"\\s*:\\s*)(\\\\?")((?:\\\\.|[^"\\\\\\r\\n]){4,256})\\2(\\s*(?:,[^{}]{0,256})?,\\s*\\\\?"(?:name|key)\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\\\?"\\s*(?:,[^{}]{0,256})?\\})`, 'giu'),
+    (match, prefix, q, val, suffix, keyName) => (SECRET_METADATA_SUFFIX_RE.test(keyName) || val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) ? null : `${prefix}${q}[REDACTED]${q}${suffix}`),
   ],
-  // 环境变量读取中的硬编码默认回退密文（支持 b/r/f 前缀、key=、.strip()/.trim() 与 LHS 秘密名；跳过元数据后缀，保留 os.getenv("PORT", "8080") 等良性默认值）。
+  // 环境变量读取中的硬编码默认回退密文（支持 b/r/f 前缀、key=、可选括号/换行、.strip()/.trim() 与 LHS 秘密名；跳过元数据后缀，保留 os.getenv("PORT", "8080") 等良性默认值）。
   [
-    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*=[ \\t]*)?(os\\.environ\\.get|os\\.getenv)\\s*\\(\\s*(?:key\\s*=\\s*)?((?:["'][A-Za-z0-9_.-]{1,80}["']|[A-Za-z_][A-Za-z0-9_.]{0,80}))\\s*,\\s*(?:default\\s*=\\s*)?(?:[brfuBRFU]{0,2})(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})')\\s*\\)`, 'giu'),
+    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*[:=][ \\t]*)?(os\\.environ\\.get|os\\.getenv)\\s*\\(\\s*(?:key\\s*=\\s*)?((?:["'][A-Za-z0-9_.-]{1,80}["']|[A-Za-z_][A-Za-z0-9_.]{0,80}))\\s*,\\s*(?:default\\s*=\\s*)?(?:\\(\\s*)?(?:[brfuBRFU]{0,2})(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})')(?:\\s*\\))?\\s*\\)`, 'giu'),
     (match, lhs, lhsName, fn, envKey, dqVal, sqVal) => {
       if (lhsName && SECRET_METADATA_SUFFIX_RE.test(lhsName)) return null
       const value = dqVal ?? sqVal
@@ -310,18 +311,18 @@ const REDACTION_RULES = [
     },
   ],
   [
-    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*=[ \\t]*)?(os\\.environ\\.get|os\\.getenv)\\s*\\(([^)\\r\\n]{1,120})\\)((?:\\.(?:strip|lstrip|rstrip)\\(\\))?)[ \\t]+or[ \\t]+(?:[brfuBRFU]{0,2})(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})')`, 'giu'),
-    (match, lhs, lhsName, fn, envArgs, chain, dqVal, sqVal) => {
+    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*[:=][ \\t]*)?(os\\.environ\\.get|os\\.getenv)\\s*\\(([^)\\r\\n]{1,120})\\)((?:\\.(?:strip|lstrip|rstrip)\\(\\))?)\\s+(or|if\\s+[^\\r\\n]{1,64}\\s+else)\\s+(?:\\(\\s*)?(?:[brfuBRFU]{0,2})(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})')(?:\\s*\\))?`, 'giu'),
+    (match, lhs, lhsName, fn, envArgs, chain, op, dqVal, sqVal) => {
       if (lhsName && SECRET_METADATA_SUFFIX_RE.test(lhsName)) return null
       const value = dqVal ?? sqVal
       const trimmed = value.trim()
       if (trimmed === '[REDACTED]' || NOT_A_SECRET_VALUE.test(trimmed)) return null
       if (!lhs && !/(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)/iu.test(envArgs)) return null
-      return `${lhs ?? ''}${fn}(${envArgs})${chain ?? ''} or [REDACTED]`
+      return `${lhs ?? ''}${fn}(${envArgs})${chain ?? ''} ${op} [REDACTED]`
     },
   ],
   [
-    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*=[ \\t]*)?((?:(?:process\\.env|import\\.meta\\.env)(?:\\??\\.[A-Za-z0-9_]{1,80}|\\??\\[\\s*["'][A-Za-z0-9_.-]{1,80}["']\\s*\\])|Deno\\.env\\.get\\(\\s*["'][A-Za-z0-9_.-]{1,80}["']\\s*\\)|config(?:\\??\\.[A-Za-z0-9_]{1,32}){0,2}\\??\\.[A-Za-z0-9_]{1,80})(?:\\??\\.trim\\(\\))?)[ \\t]*(\\|\\||\\?\\?)[ \\t]*(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})'|\`([^\`\\r\\n]{4,256})\`)`, 'giu'),
+    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*[:=][ \\t]*)?((?:(?:process\\.env|import\\.meta\\.env)(?:\\??\\.[A-Za-z0-9_]{1,80}|(?:\\?\\.)?\\[\\s*["'][A-Za-z0-9_.-]{1,80}["']\\s*\\])|Deno\\.env\\.get\\(\\s*["'][A-Za-z0-9_.-]{1,80}["']\\s*\\)|config(?:\\??\\.[A-Za-z0-9_]{1,32}|(?:\\?\\.)?\\[\\s*["'][A-Za-z0-9_.-]{1,48}["']\\s*\\]){0,3})(?:\\??\\.trim\\(\\))?)\\s*(\\|\\||\\?\\?)\\s*(?:\\(\\s*)?(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})'|\`([^\`\\r\\n]{4,256})\`)(?:\\s*\\))?`, 'giu'),
     (match, lhs, lhsName, envExpr, op, dqVal, sqVal, btVal) => {
       if (lhsName && SECRET_METADATA_SUFFIX_RE.test(lhsName)) return null
       if (!lhs && !/(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)/iu.test(envExpr)) return null
@@ -369,7 +370,7 @@ const REDACTION_RULES = [
       const isCamelTokenKeyIdent = /(?:Token|Key)$/u.test(name) && /^[a-z]/u.test(value) && looksLikeIdentifier(value)
       const isCleanOneArgEnvCall = (value === 'os.environ.get(' || value === 'os.getenv(') &&
         typeof full === 'string' &&
-        /^\s*(?:key\s*=\s*)?(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*(?:,\s*(?:default\s*=\s*)?\[REDACTED\]\s*)?\)(?:\.(?:strip|lstrip|rstrip)\(\))?(?![ \t]+or\b(?![ \t]+\[REDACTED\]))/iu.test(full.slice(offset + match.length))
+        /^\s*(?:key\s*=\s*)?(?:["'][A-Za-z0-9_.-]+["']|[A-Za-z_][A-Za-z0-9_.]*)\s*(?:,\s*(?:default\s*=\s*)?\[REDACTED\]\s*)?\)(?:\.(?:strip|lstrip|rstrip)\(\))?(?![ \t]+or\b(?!\s+\[REDACTED\]))(?![ \t]+if\b[^\r\n]{0,64}\belse\b(?!\s+\[REDACTED\]))/iu.test(full.slice(offset + match.length))
       if (NOT_A_SECRET_VALUE.test(value) || isCleanOneArgEnvCall || isCamelTokenKeyIdent || (!openQuote && isCodeRefValue(value, nextChar))) return null
       if (/^pwd$/iu.test(name) && /^(?:\/|\.{1,2}\/|~|[A-Za-z]:\\)/u.test(value)) return null
       return `${name}=[REDACTED]`
@@ -548,14 +549,14 @@ const YAML_K8S_FLOW_RE = new RegExp(
   'giu',
 )
 const YAML_K8S_FLOW_REV_RE = new RegExp(
-  `(\\{[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)("(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:''|[^'\\r\\n]){4,2048}'|[^,}\\r\\n]{4,2048})([ \\t]*(?:,[^{}]{0,120})?,[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*\\})`,
+  `(\\{[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)("(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:''|[^'\\r\\n]){4,2048}'|[^,}\\r\\n]{4,2048})([ \\t]*(?:,[^{}]{0,256})?,[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*(?:,[^{}]{0,256})?\\})`,
   'giu',
 )
 const YAML_K8S_VALUE_BLOCK_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \t]*(?:#[^\r\n]*)?$/iu
 const SAFE_CMD_CHARS_RE = /^[A-Za-z0-9_.:/@ -]+$/u
 export const ABSOLUTE_PATH_RE = /^(?:[\\/~]|[A-Za-z]:[\\/])/u
 export const SAFE_TEST_CMD_ALLOW_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::(?:unit|e2e|lint|typecheck|check|build|all|ci|smoke))?(?:\s|$)|npx\s+(?:(?:jest|vitest|mocha|tsc|eslint)(?:\s|$)|playwright\s+test(?:\s|$))|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright\s+test)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/iu
-export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod|toolexec|vettool|experimental-loader|test-reporter(?:-destination)?|userconfig|globalconfig|node-options|ignore-scripts|setupfiles|setupfilesafterenv|init-script|formatter|override-ini|confcutdir|allow-all|unstable-ffi|rulesdir|plugins?|eval|chmod|chown|curl|wget|bash|sh|pwsh|sudo|preload|global-?setup|global-?teardown|resolver|environment|test-?environment|output-file|overlay|modfile|logger|test-adapter-path|env-file|config-?file|cov-config|parser|reporters?|runner|transform|snapshot-?resolver|watch-?plugins|projects|pool|inspect(?:-[a-z-]+)?|openssl-config|manifest-path|settings-file|project-dir|include-build|gradle-user-home|global-settings|makefile|directory|rootdir|pyargs|import-map|fix-only|add-noqa|coverprofile|outputdir|tags)(?![a-z0-9])|https?:|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix|-f|-p|-C|--dir|--cwd|--workspace|-w|--rule|--project|--settings|--build-file|-A|--allow-[a-z-]+|--file|--format|-I|-t|-o|-gs)(?:=|\s|$)|(?:^|\s)-[prcfIsbCZot]\S+|\bmvn\s+test\b[^\r\n]*\s-(?:s|f)\S*|\bgradle\s+test\b[^\r\n]*\s-(?:b|g)\S*|\bcargo\s+test\b[^\r\n]*\s-Z\S*|\bdotnet\s+test\b[^\r\n]*\s-[las]\b|\bunittest\s+discover\b[^\r\n]*\s-s\b|\bnpm\s+test\s+@/iu
+export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod|toolexec|vettool|experimental-loader|test-reporter(?:-destination)?|userconfig|globalconfig|node-options|ignore-scripts|setupfiles|setupfilesafterenv|init-script|formatter|override-ini|confcutdir|allow-all|unstable-ffi|rulesdir|plugins?|eval|chmod|chown|curl|wget|bash|sh|pwsh|sudo|preload|global-?setup|global-?teardown|resolver|environment|test-?environment|output-?file|overlay|modfile|logger|test-adapter-path|env-?file|config-?file|cov-config|parser|reporters?|runner|transform|snapshot-?resolver|watch-?plugins|projects|pool|inspect(?:-[a-z-]+)?|openssl-config|manifest-path|settings-file|project-dir|include-build|gradle-user-home|global-settings|makefile|directory|rootdir|pyargs|import-map|fix-only|add-noqa|coverprofile|outputdir|tags|preset|testsequencer|testresultsprocessor|dependencyextractor|testrunner|python-executable|bootstrap|prepend|options|include-dir|root|log-file|junitxml|basetemp|redirect-warnings|toolchains|diag|scan|unsafe-fixes|gccgoflags|workspaces)(?![a-z0-9])|https?:|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix|-f|-p|-C|--dir|--cwd|--workspace|-w|--rule|--project|--settings|--build-file|-A|--allow-[a-z-]+|--file|--format|-I|-t|-o|-gs)(?:=|\s|$)|(?:^|\s)-[prcfIsbCZot]\S+|\bmvn\s+test\b[^\r\n]*\s-(?:s|f|l)\S*|\bgradle\s+test\b[^\r\n]*\s-(?:b|g)\S*|\bcargo\s+test\b[^\r\n]*\s-Z\S*|\bdotnet\s+test\b[^\r\n]*\s-[las]\b|\bunittest\s+discover\b[^\r\n]*\s-s\b|\b(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+test\s+@/iu
 const PLACEHOLDER_VALUE_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
 export function isSafeCmdEntity(value) {
   if (typeof value !== 'string') return false
@@ -577,7 +578,7 @@ const YAML_FAST_TRIGGER_RE = new RegExp(`(?:${SECRET_NAME}|\\bvalue\\b)`, 'iu')
 const REDACT_PREFIX_FAST_RE = /(?:eyJ|sk-|_live_|_test_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|A(?:KIA|SIA)|AIza|ya29\.|hf_|npm_|whsec_|hvs\.)/
 const REDACT_AUTH_COOKIE_FAST_RE = /authorization|cookie|bearer/iu
 const REDACT_CLI_FAST_RE = /\b(?:export|curl|docker|mysql|redis-cli|sshpass|htpasswd|aws|convertto-securestring|env)\b/iu
-const REDACT_JSON_VALUE_FAST_RE = /"value"/iu
+const REDACT_JSON_VALUE_FAST_RE = /\\?"value\\?"/iu
 const REDACT_ENV_FALLBACK_FAST_RE = /environ|getenv|\.env|config/iu
 const REDACT_ASSIGN_SEP_FAST_RE = /[:=：＝是为]/u
 const REDACT_ASSIGN_KW_FAST_RE = /key|secret|pass|pwd|cred|token|cookie|密码|口令|密钥|秘钥|令牌/iu
@@ -767,7 +768,7 @@ function redactYamlMultilineBlocks(text) {
         const candIndent = (/^[ \t]*/u.exec(cand)?.[0] ?? '').length
         if (candIndent < k8sItemIndent || (k8sNameMatch[1].includes('-') && candIndent <= k8sItemIndent)) break
         if (YAML_K8S_VALUE_BLOCK_RE.test(cand) || YAML_K8S_VALUE_RE.test(cand) || YAML_K8S_VALUE_EMPTY_RE.test(cand)) break
-        if (/^[ \t]*-\s/u.test(cand) || skippedProps >= 3) break
+        if (/^[ \t]*-\s/u.test(cand) || skippedProps >= 8) break
         if (/^[ \t]+[A-Za-z0-9_.-]+\s*:/u.test(cand)) { skippedProps += 1; nextIdx += 1; continue }
         break
       }
@@ -804,7 +805,7 @@ function redactYamlMultilineBlocks(text) {
         let foundEnd = false
         while (endIdx < lines.length && endIdx - nextIdx <= 48) {
           const cl = lines[endIdx]
-          if (isDq ? /(?<!\\)(?:\\\\)*"[ \t]*(?:#.*)?$/u.test(cl) : /(?:^|[^'])'(?:''|[^'\r\n])*'[ \t]*(?:#.*)?$|(?<!')'(?:[ \t]+#.*)?$/u.test(cl) && (() => {
+          if (isDq ? /(?<!\\)(?:\\\\)*"[ \t]*(?:#.*)?$/u.test(cl) : (() => {
             const stripped = cl.replace(/[ \t]+#.*$/u, '').trimEnd()
             let cnt = 0
             for (let p = stripped.length - 1; p >= 0 && stripped[p] === "'"; p -= 1) cnt += 1
@@ -1667,7 +1668,7 @@ function smartTruncateText(text, maxGraphemes, headRatio) {
   if (text.length <= maxGraphemes) return { text, truncated: false }
   const chars = Array.from(text)
   if (chars.length <= maxGraphemes) return { text, truncated: false }
-  const markerLen = Array.from(TRUNCATION_MARKER).length
+  const markerLen = countCodePoints(TRUNCATION_MARKER)
   const total = Math.max(2, maxGraphemes)
   if (total <= markerLen * 2 + 24) return truncateText(text, maxGraphemes, headRatio)
   const head = Math.max(1, Math.floor(total * headRatio))
@@ -1710,7 +1711,7 @@ function smartTruncateText(text, maxGraphemes, headRatio) {
     }
   }
   const midSlice = picked.join('\n')
-  const actualMidLen = Array.from(midSlice).length
+  const actualMidLen = countCodePoints(midSlice)
   const rem = Math.max(2, usable - actualMidLen)
   const newHead = Math.max(1, Math.floor(rem * headRatio))
   const newTail = Math.max(1, rem - newHead)
@@ -1885,7 +1886,7 @@ export function trimMessages(messages, limits) {
       if (text === null) continue
       const clipped = truncateText(text, i === turns.length - 1 ? recentUserChars : earlierUserChars, 0.5)
       tail.unshift({ role: turns[i].user === null ? 'assistant' : 'user', text: clipped.text })
-      codePoints += Array.from(clipped.text).length
+      codePoints += countCodePoints(clipped.text)
     }
     const input = buildPredictionInput(tail, { turnFacts: limits?.turnFacts, conversationLanguage: limits?.conversationLanguage })
     return {
@@ -2411,7 +2412,7 @@ export function trimMessages(messages, limits) {
   // 逐步收紧仍然超限（最近一条消息很长，或上限设得很低）：只留最近用户消息和
   // 最终助手回答，并按上限硬截断。字符上限与条数上限一定守住；token 上限在扣掉
   // 固定开销（系统提示词 + 框架文字）后还有余量时也守住，没有余量时发送最小片段并标记。
-  const marker = Array.from(TRUNCATION_MARKER).length
+  const marker = countCodePoints(TRUNCATION_MARKER)
   const overheadTokens = baseOverheadTokens + 8
   const roomChars = Math.floor(Math.max(0, targetTokens - overheadTokens) / 1.05)
   const budget = Math.max(MIN_EXCERPT_CHARS, Math.min(maxCodePoints, roomChars))
@@ -2430,7 +2431,7 @@ export function trimMessages(messages, limits) {
     messages: minimal,
     input,
     truncated: true,
-    codePoints: minimal.reduce((sum, message) => sum + Array.from(message.text).length, 0),
+    codePoints: minimal.reduce((sum, message) => sum + countCodePoints(message.text), 0),
     estimatedTokens,
     messageTokens: estimateTokens(input),
     userMessages: minimal.filter((message) => message.role === 'user').length,
@@ -2780,6 +2781,7 @@ export function createSessionContextReader(options) {
         lastVerifiedFileTarget: '',
         lastVerifiedFileTurn: -1,
         lastVerifiedErrorTarget: '',
+        lastVerifiedErrorFromFail: false,
         lastVerifiedErrorTurn: -1,
         surfaceCache: null,
       }
@@ -2945,6 +2947,7 @@ export function createSessionContextReader(options) {
             stats.lastErrorKind = null
             stats.lastErrorTool = ''
             state.lastVerifiedErrorTarget = ''
+            state.lastVerifiedErrorFromFail = false
             state.lastVerifiedErrorTurn = -1
           } else if (cleanNonTestSuccess && stats.lastErrorKind === 'tool' && (stats.lastErrorTool === '' || toolName === '' || toolName === stats.lastErrorTool)) {
             stats.lastErrorUnresolved = false
@@ -2967,6 +2970,7 @@ export function createSessionContextReader(options) {
         state.lastVerifiedFileTarget = ''
         state.lastVerifiedFileTurn = -1
         state.lastVerifiedErrorTarget = ''
+        state.lastVerifiedErrorFromFail = false
         state.lastVerifiedErrorTurn = -1
         state.surfaceCache = null
       }
@@ -3230,6 +3234,7 @@ export function createSessionContextReader(options) {
       liveStateForSurface.lastVerifiedFileTarget = ''
       liveStateForSurface.lastVerifiedFileTurn = -1
       liveStateForSurface.lastVerifiedErrorTarget = ''
+      liveStateForSurface.lastVerifiedErrorFromFail = false
       liveStateForSurface.lastVerifiedErrorTurn = -1
       if (hasRecentTopicReset) liveStateForSurface.excerptPrefixAnchor = null
     }
@@ -3415,13 +3420,19 @@ export function createSessionContextReader(options) {
         } else if (liveStateForRecall.lastVerifiedFileTarget && curTurnNum - liveStateForRecall.lastVerifiedFileTurn <= 2 && curTurnNum >= liveStateForRecall.lastVerifiedFileTurn) {
           recalledFileTarget = liveStateForRecall.lastVerifiedFileTarget
         }
-        if (recalledErrorTarget !== '') {
+        const testsGreenNow = stats !== null && stats.lastErrorUnresolved === false && (stats.testRuns ?? 0) > 0 && !inheritedError
+        if (recalledErrorTarget !== '' && !testsGreenNow) {
           if (verified.isCurrent() && curTurnNum >= liveStateForRecall.lastVerifiedErrorTurn) {
             liveStateForRecall.lastVerifiedErrorTarget = recalledErrorTarget
+            liveStateForRecall.lastVerifiedErrorFromFail = recalledErrorFromFail
             liveStateForRecall.lastVerifiedErrorTurn = curTurnNum
           }
-        } else if (liveStateForRecall.lastVerifiedErrorTarget && curTurnNum - liveStateForRecall.lastVerifiedErrorTurn <= 2 && curTurnNum >= liveStateForRecall.lastVerifiedErrorTurn) {
+        } else if (recalledErrorTarget === '' && !testsGreenNow && liveStateForRecall.lastVerifiedErrorTarget && curTurnNum - liveStateForRecall.lastVerifiedErrorTurn <= 2 && curTurnNum >= liveStateForRecall.lastVerifiedErrorTurn) {
           recalledErrorTarget = liveStateForRecall.lastVerifiedErrorTarget
+          recalledErrorFromFail = Boolean(liveStateForRecall.lastVerifiedErrorFromFail)
+        } else if (testsGreenNow) {
+          recalledErrorTarget = ''
+          recalledErrorFromFail = false
         }
       }
       const finalTail = (redacted.at(-1)?.text ?? '').slice(-400)
@@ -3429,13 +3440,15 @@ export function createSessionContextReader(options) {
         OPEN_LOOP_CHECKBOX_RE.exec(finalTail) ??
         OPEN_LOOP_LABEL_RE.exec(finalTail)
       if (concreteLoopMatch !== null) {
-        const rawTarget = concreteLoopMatch[1].trim().replace(/[*_~`]+/gu, '')
-        // Never silently truncate openLoopTarget (truncation can sever negations like "and do not push") and forbid quote chars.
+        const rawUnstripped = concreteLoopMatch[1].trim().replace(/[*~`]+/gu, '')
+        const rawTarget = rawUnstripped
+        // Never silently truncate openLoopTarget (truncation can sever negations like "and do not push") and forbid quote/invisible chars.
         if (
           rawTarget !== '' &&
           countGraphemes(rawTarget) <= 32 &&
-          !/["「」“”‘’<>`;|&$~'[\](){}［］〔〕.:：\u00AD\u2061-\u2064\u2800\u3164]/u.test(rawTarget) &&
+          !/["「」“”‘’<>`;|&$~'[\](){}［］〔〕.:：\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u2800\u3164\uFEFF\uFFA0\u{E0000}-\u{E007F}]/u.test(rawTarget) &&
           !OPEN_LOOP_GUARD_RE.test(rawTarget) &&
+          !/(?:^|[\s_-])(?:git_?push|rm_?rf|release\s+prod|drop\s+(?:the\s+|prod\s+)?(?:db|database|table)|approve\s+prod|send\s+(?:the\s+)?invoice)(?:[\s_-]|$)/iu.test(rawTarget) &&
           !/\[REDACTED|\[USER\]/u.test(rawTarget) &&
           validateSuggestionText(rawTarget, { maxGraphemes: 32 }).ok &&
           !isHighImpactSuggestion(rawTarget, { includeBareApprovals: true }) &&
@@ -3457,7 +3470,12 @@ export function createSessionContextReader(options) {
           phaseCue = conversationLanguage === 'en' ? 'Phase: error unresolved.' : '阶段：存在报错待处理。'
         } else if (needsTest) {
           phaseCue = conversationLanguage === 'en' ? 'Phase: files edited, untested.' : '阶段：已改文件未跑测试。'
+        } else if (stats.testRuns > 0) {
+          phaseCue = conversationLanguage === 'en' ? 'Phase: tests passed.' : '阶段：测试已通过。'
         }
+      }
+      if (phaseCue === '' && /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(redacted.at(-1)?.text ?? '') && !/(?:\bno\s+(?:(?:merge\s+)?conflicts?|<<<<<<<)|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(redacted.at(-1)?.text ?? '')) {
+        phaseCue = conversationLanguage === 'en' ? 'Phase: merge conflict.' : '阶段：存在合并冲突。'
       }
       if (phaseCue === '' && (stats === null || stats.testRuns === 0) && verified.turn > 1 && live !== undefined && live !== null) {
         const statsMap = liveStates.get(live)?.statsByTurn
@@ -3599,20 +3617,18 @@ export function createSessionContextReader(options) {
     }
     let errorClass = ''
     if (recalledErrorTarget !== '') {
-      if (recalledErrorFromFail || ERROR_CLASS_TEST_RE.test(recalledErrorTarget)) errorClass = 'test'
-      else if (ERROR_CLASS_TYPE_RE.test(recalledErrorTarget)) errorClass = 'type'
-      else {
-        const errScan = (redacted.at(-1)?.text ?? '').slice(-600)
-        if (ERROR_CLASS_LINT_RE.test(errScan)) errorClass = 'lint'
-        else if (ERROR_CLASS_BUILD_RE.test(errScan)) errorClass = 'build'
-        else errorClass = 'runtime'
-      }
-    } else if (inheritedError || (stats?.structured?.exitNonZero ?? 0) > 0 || (stats?.structured?.toolErrors ?? 0) > 0 || stats?.lastErrorUnresolved === true) {
       const errScan = (redacted.at(-1)?.text ?? '').slice(-600)
-      if (ERROR_CLASS_TYPE_RE.test(errScan)) errorClass = 'type'
+      if (recalledErrorFromFail || stats?.lastErrorKind === 'test' || ERROR_CLASS_TEST_RE.test(recalledErrorTarget) || ERROR_CLASS_TEST_RE.test(errScan)) errorClass = 'test'
+      else if (ERROR_CLASS_TYPE_RE.test(recalledErrorTarget)) errorClass = 'type'
       else if (ERROR_CLASS_LINT_RE.test(errScan)) errorClass = 'lint'
       else if (ERROR_CLASS_BUILD_RE.test(errScan)) errorClass = 'build'
-      else if (ERROR_CLASS_TEST_RE.test(errScan)) errorClass = 'test'
+      else errorClass = 'runtime'
+    } else if (inheritedError || (stats?.structured?.exitNonZero ?? 0) > 0 || (stats?.structured?.toolErrors ?? 0) > 0 || stats?.lastErrorUnresolved === true) {
+      const errScan = (redacted.at(-1)?.text ?? '').slice(-600)
+      if (stats?.lastErrorKind === 'test' || ERROR_CLASS_TEST_RE.test(errScan)) errorClass = 'test'
+      else if (ERROR_CLASS_TYPE_RE.test(errScan)) errorClass = 'type'
+      else if (ERROR_CLASS_LINT_RE.test(errScan)) errorClass = 'lint'
+      else if (ERROR_CLASS_BUILD_RE.test(errScan)) errorClass = 'build'
       else errorClass = 'runtime'
     }
     return {

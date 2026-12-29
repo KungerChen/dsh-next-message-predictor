@@ -295,8 +295,23 @@ function newStore() {
   }
 }
 
+function toNullProtoMap(obj) {
+  const out = Object.create(null)
+  if (obj !== null && typeof obj === 'object') {
+    for (const [k, v] of Object.entries(obj)) {
+      if (!UNSAFE_OBJ_KEYS.has(k)) out[k] = v
+    }
+  }
+  return out
+}
+
 function normalizeLedgerStore(store) {
   if (store.state == null || typeof store.state !== 'object') store.state = emptyState()
+  else {
+    if (store.state.dispatches && Object.getPrototypeOf(store.state.dispatches) !== null) store.state.dispatches = toNullProtoMap(store.state.dispatches)
+    if (store.state.turns && Object.getPrototypeOf(store.state.turns) !== null) store.state.turns = toNullProtoMap(store.state.turns)
+    if (store.state.budgetDays && Object.getPrototypeOf(store.state.budgetDays) !== null) store.state.budgetDays = toNullProtoMap(store.state.budgetDays)
+  }
   if (!(store.reserveBackups instanceof Map)) store.reserveBackups = new Map()
   if (typeof store.loaded !== 'boolean') store.loaded = false
   if (store.loadPromise === undefined) store.loadPromise = null
@@ -725,7 +740,7 @@ export function createPersistentLedger(options) {
    * 未展示且仍有重试额度的记录不算，允许 B05 的“重启后补发一次”。
    */
   function hasDispatch(key) {
-    if (typeof key !== 'string') return false
+    if (typeof key !== 'string' || !Object.hasOwn(store.state.dispatches, key)) return false
     const record = store.state.dispatches[key]
     if (record === undefined || record.at < now() - DISPATCH_TTL_MS) return false
     return record.shown === true || (Number(record.attempt) || 1) >= MAX_UNSHOWN_ATTEMPTS
@@ -737,7 +752,7 @@ export function createPersistentLedger(options) {
 
   /** 某回合已经花掉的模型调用次数（跨重启；只读）。 */
   function turnCalls(turnKey) {
-    const record = typeof turnKey === 'string' ? store.state.turns[turnKey] : undefined
+    const record = typeof turnKey === 'string' && Object.hasOwn(store.state.turns, turnKey) ? store.state.turns[turnKey] : undefined
     if (record === undefined || record.at < now() - TURN_TTL_MS) return { auto: 0, manual: 0 }
     return { auto: record.auto, manual: record.manual }
   }
@@ -995,7 +1010,7 @@ export function createPersistentLedger(options) {
   async function markShown(dispatchKey) {
     await ensureLoaded()
     if (store.modelPaused === true) return false
-    const record = store.state.dispatches[dispatchKey]
+    const record = typeof dispatchKey === 'string' && Object.hasOwn(store.state.dispatches, dispatchKey) ? store.state.dispatches[dispatchKey] : undefined
     if (record === undefined || record.shown === true) {
       if (!deferSettlePersist) await flushPendingPersist()
       return false

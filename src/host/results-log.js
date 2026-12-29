@@ -1084,6 +1084,14 @@ export function createResultsLog(options) {
           continue
         }
         const line = text.slice(lineStart, lineStart + lineLen)
+        if (Number.isFinite(windowStart) && !firstLineInWindow) {
+          const tm = /"t"\s*:\s*(\d+)/u.exec(line)
+          if (tm !== null && Number(tm[1]) < windowStart) {
+            consecutiveOld += 1
+            if (consecutiveOld >= 64) break
+            continue
+          }
+        }
         let obj
         try {
           obj = JSON.parse(line)
@@ -1281,7 +1289,7 @@ export function createResultsLog(options) {
         if (canSupersede) {
           if (entry.disposition === 'overwritten') agg.outcomes.overwritten = Math.max(0, agg.outcomes.overwritten - 1)
           entry.disposition = line.event
-          if (line.event in agg.outcomes) agg.outcomes[line.event] += 1
+          if (Object.hasOwn(agg.outcomes, line.event)) agg.outcomes[line.event] += 1
           if (line.event === 'accepted') {
             if (line.choiceUnknown === true) agg.selectionUnknown += 1
             const source = SOURCES.includes(line.source) ? line.source : entry.defaultSource

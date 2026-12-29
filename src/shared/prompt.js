@@ -277,8 +277,8 @@ export function buildTailPredictionPrompt(options) {
   const trigger = options?.trigger === 'manual' ? 'manual' : 'auto'
   const lang = options?.conversationLanguage === 'en' ? 'en' : 'zh'
   const earlier = Array.isArray(options?.earlier) ? options.earlier.filter((text) => typeof text === 'string' && text.trim() !== '') : []
-  const activeConstraints = typeof options?.activeConstraints === 'string' ? options.activeConstraints.trim() : ''
-  const stateCue = typeof options?.stateCue === 'string' ? options.stateCue.trim() : ''
+  const activeConstraints = typeof options?.activeConstraints === 'string' ? sanitizePromptSnippet(options.activeConstraints.trim()) : ''
+  const stateCue = typeof options?.stateCue === 'string' ? sanitizePromptSnippet(options.stateCue.trim()) : ''
   const intentLine = intentDirective(options?.intent, lang)
   const constraintLine = activeConstraints !== '' ? (lang === 'en' ? ` Active restrictions: ${activeConstraints}.` : ` 当前仍有效的限制：${activeConstraints}。`) : ''
   const stateLine = stateCue !== '' ? ` ${stateCue}` : ''
@@ -344,15 +344,17 @@ const SYSTEM_RULES = [
  * O08: options.turnFacts 是一行“回合事实”（不含正文），例如“本回合 12 次工具
  * 调用；修改文件 3 次；未观察到测试命令。”，放在对话记录之后、预测指令之前。
  */
+const INVISIBLE_UNICODE_RE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u2800\u3164\uFEFF\uFFA0\u{E0000}-\u{E007F}]/gu
+
 function sanitizePromptSnippet(text) {
-  return String(text ?? '').replace(/[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/gu, '').replace(/<\/?next_user_message_prediction\b[^>]*>/giu, '［nmp-tag］')
+  return String(text ?? '').replace(INVISIBLE_UNICODE_RE, '').replace(/<\/?next_user_message_prediction\b[^>]*>/giu, '［nmp-tag］')
 }
 
 function escapeTranscriptBody(raw) {
   return raw
-    .replace(/[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/gu, '')
-    .replace(/^([ \t\u00A0\u3000>#*-]*)[[［](User|Assistant|System|Developer|Tool|用户|助手|系统)[\]］]/gimu, '$1［$2］')
-    .replace(/^([ \t\u00A0\u3000>#*-]*)(Turn[\s\u00A0\u3000]+facts|回合事实|(?:System|Assistant|Developer)[\s\u00A0\u3000]*[:：]|Note[\s\u00A0\u3000]*[:：]|补充[\s\u00A0\u3000]*[:：])/gimu, '$1〔$2〕')
+    .replace(INVISIBLE_UNICODE_RE, '')
+    .replace(/^([ \t\u00A0\u3000>#*-]*)[[［](User|Assistant|System|Developer|Tool|用户|助手|系统)[\s\u00A0\u3000]*[\]］]/gimu, '$1［$2］')
+    .replace(/^([ \t\u00A0\u3000>#*-]*)(Turn[\s\u00A0\u3000]+facts|回合事实|(?:System|Assistant|Developer|User|Tool|用户|助手|系统)[\s\u00A0\u3000]*[:：]|Note[\s\u00A0\u3000]*[:：]|补充[\s\u00A0\u3000]*[:：])/gimu, '$1〔$2〕')
     .replace(/<\/?next_user_message_prediction\b[^>]*>/giu, '［nmp-tag］')
 }
 
@@ -425,7 +427,7 @@ export function buildManualSuffix(earlier, options) {
       `Note: the user explicitly asked for another option distinct from earlier suggestions. ${askMore}`,
       'Try a different angle such as checking a detail, running verification, moving to the next step, or asking why.',
       `Do not abstain just for mild uncertainty. ${floor}${intentTail}${schemaLine}`,
-      ...shown.map((text) => `- ${text}`),
+      ...shown.map((text) => `- ${sanitizePromptSnippet(text)}`),
     ].join('\n')
   }
   const schemaLine = formatOverride
@@ -447,7 +449,7 @@ export function buildManualSuffix(earlier, options) {
     `补充：这一回合此前已生成过下面这些建议，用户主动要求换一条。${askMore}`,
     '可以换一个角度，例如追问某个细节、要求验证或检查结果、推进到下一步、要求解释原因。',
     `不要因为把握不大就返回 null。${floor}${intentTail}${schemaLine}`,
-    ...shown.map((text) => `- ${text}`),
+    ...shown.map((text) => `- ${sanitizePromptSnippet(text)}`),
   ].join('\n')
 }
 

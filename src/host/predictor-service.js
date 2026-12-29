@@ -51,7 +51,7 @@ import {
   validateTurnAnchor,
   validSessionVersion,
 } from '../shared/protocol.js'
-import { buildInstantCandidates, expandPinnedMacro } from './instant-candidates.js'
+import { buildInstantCandidates, detectConflictPhase, expandPinnedMacro } from './instant-candidates.js'
 import { normalizePhraseKey, parseCandidatesJson, parsePredictionJson, validateSuggestionText } from '../shared/output-validation.js'
 import { buildManualSuffix, buildSystemPrompt, estimateTokens, PROMPT_VERSION } from '../shared/prompt.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
@@ -927,8 +927,8 @@ export function createPredictorService(options) {
     )
     const hasPassPhase = ctx.turnStats?.testRuns > 0 && !needsTest && !hasError
     const errClass = ctx.contextEntities?.errorClass ?? ''
-    const hasConflictPhase = /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(finalAssistantText) &&
-      !/(?:\bno\s+(?:merge\s+)?conflicts?\b|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(finalAssistantText)
+    const hasConflictPhase = detectConflictPhase(finalAssistantText)
+    const openLoopNormLocal = typeof ctx.openLoopTarget === 'string' && ctx.openLoopTarget.trim() !== '' ? normalizePhraseKey(ctx.openLoopTarget) : ''
     const hasStrongPhase = hasError || needsTest || hasConflictPhase || ctx.assistantAskingHighImpact === true || (ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true)
     const habitOut = []
     if (config.habitSuggestions === true) {
@@ -1013,6 +1013,7 @@ export function createPredictorService(options) {
               if (errClass === 'test' && /(?:test|测试|失败|单测)/iu.test(text)) score += 3
               if (hasPassPhase && /(?:diff|review|pr\b|提交|总结|排查)/iu.test(text)) score += 2
               if (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(text)) score += 3
+              if (openLoopNormLocal !== '' && normalizePhraseKey(text).includes(openLoopNormLocal)) score += 2
               if (localDismissedKeys.size > 0 && localDismissedKeys.has(affinityKey(normalizePhraseKey(text)))) score -= 4
               score += affinityBoost(text)
               return { text, idx, score }
@@ -1037,7 +1038,7 @@ export function createPredictorService(options) {
     }
     // Language-, workflow-, affinity-, and dismissal-aware pinned phrase reranking (preserves user order in Chinese chats so English CLI pins like `npm run check` stay in place).
     const lang = ctx.conversationLanguage === 'en' ? 'en' : ctx.conversationLanguage === 'zh' ? 'zh' : ''
-    const rankedPinned = expandedPinned.length > 1 && (lang === 'en' || needsTest || hasError || errClass !== '' || hasPassPhase || hasConflictPhase || localDismissedKeys.size > 0 || recentAcceptedByHash.size > 0)
+    const rankedPinned = expandedPinned.length > 1 && (lang === 'en' || needsTest || hasError || errClass !== '' || hasPassPhase || hasConflictPhase || openLoopNormLocal !== '' || localDismissedKeys.size > 0 || recentAcceptedByHash.size > 0)
       ? expandedPinned
           .map((text, idx) => {
             if (typeof text !== 'string') return { text, idx, score: -100 }
@@ -1052,6 +1053,7 @@ export function createPredictorService(options) {
             if (errClass === 'test' && /(?:test|测试|失败|单测)/iu.test(text)) score += 3
             if (hasPassPhase && /(?:diff|review|pr\b|提交|总结)/iu.test(text)) score += 2
             if (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(text)) score += 3
+            if (openLoopNormLocal !== '' && normalizePhraseKey(text).includes(openLoopNormLocal)) score += 2
             if (localDismissedKeys.size > 0 && localDismissedKeys.has(affinityKey(normalizePhraseKey(text)))) score -= 4
             score += affinityBoost(text)
             return { text, idx, score }
@@ -1072,6 +1074,9 @@ export function createPredictorService(options) {
           maxCount: 3,
         }).filter((text) => !(localDismissedKeys.size > 0 && localDismissedKeys.has(affinityKey(normalizePhraseKey(text)))))
       : []
+    if (instantCandidates.length > 1 && recentAcceptedByHash.size > 0) {
+      instantCandidates.sort((a, b) => affinityBoost(b) - affinityBoost(a))
+    }
     const macroList = rankedPinned.filter((t) => macroExpandedTexts.has(t))
     const regularPinned = rankedPinned.filter((t) => !macroExpandedTexts.has(t))
     const reservedCount = hasStrongPhase ? Math.min(2, instantCandidates.length + macroList.length) : (macroList.length > 0 ? 1 : 0)
@@ -1967,8 +1972,7 @@ export function createPredictorService(options) {
         const hasError = turnStats?.inheritedError === true || turnStats?.lastErrorUnresolved === true
         const hasPassPhase = turnStats?.testRuns > 0 && !needsTest && !hasError
         const errClassR = context.contextEntities?.errorClass ?? ''
-        const hasConflictPhase = /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(finalAssistantText) &&
-          !/(?:\bno\s+(?:merge\s+)?conflicts?\b|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(finalAssistantText)
+        const hasConflictPhase = detectConflictPhase(finalAssistantText)
         const openLoopNorm = typeof context.openLoopTarget === 'string' && context.openLoopTarget.trim() !== '' ? normalizePhraseKey(context.openLoopTarget) : ''
         const cutoffMs = now() - DISMISS_MEMORY_TTL_MS
         const rawDismissed = recentDismissedKeysBySession.get(request.anchor.sessionId) ?? []
@@ -1996,6 +2000,9 @@ export function createPredictorService(options) {
             if (needsTest && /(?:测试|回归|验证|检查|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 1.5
             if (hasError && /(?:报错|日志|原因|排查|修复|修一下|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 1.5
             if (errClassR === 'test' && /(?:test|测试|失败|单测)/iu.test(text)) score += 1.2
+            if (errClassR === 'type' && /(?:type|类型|tsc|ts\d{4})/iu.test(text)) score += 1.2
+            if (errClassR === 'lint' && /(?:lint|eslint|ruff|格式)/iu.test(text)) score += 1.2
+            if (errClassR === 'build' && /(?:build|构建|打包|vite)/iu.test(text)) score += 1.2
             if (hasPassPhase && /(?:diff|review|pr\b|提交|总结)/iu.test(text)) score += 1.2
             if (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(text)) score += 1.8
             if (openLoopNorm !== '' && normalizePhraseKey(text).includes(openLoopNorm)) score += 1.6

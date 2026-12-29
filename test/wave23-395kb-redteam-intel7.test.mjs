@@ -199,7 +199,7 @@ test('Wave 23C: FAIL test errorClass, cleanTestPass clears lastVerifiedErrorTarg
   assert.match(controllerSrc, /latestCfg\.config\.sendOnTab !== true/u)
 
   const settingsSrc = readText('src/client/settings.js')
-  assert.match(settingsSrc, /showRate=\$\{s\.showRate/u)
+  assert.match(settingsSrc, /showRate=\$\{sShowRate/u)
   assert.match(settingsSrc, /fb=\$\{Number\(s\.localFallbacks\)/u)
   assert.match(settingsSrc, /10000\)/u)
 
