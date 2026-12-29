@@ -584,7 +584,7 @@ export function createSettingsComponent(react, runtime, t) {
     const [sandboxIdx, setSandboxIdx] = useState(0)
     const [sandboxHidden, setSandboxHidden] = useState(false)
     const [sandboxStatus, setSandboxStatus] = useState('')
-    const [macroPreviewOpen, setMacroPreviewOpen] = useState(false)
+    const [macroPreviewOpen, setMacroPreviewOpen] = useState(null)
     const [macroSampleCmd, setMacroSampleCmd] = useState('npm test')
     const [macroSampleFile, setMacroSampleFile] = useState('src/app.ts')
     const [macroSampleError, setMacroSampleError] = useState('TS2322')
@@ -1658,6 +1658,10 @@ export function createSettingsComponent(react, runtime, t) {
     const movePinned = (index, delta) => {
       const target = Math.max(0, Math.min(pinnedList.length - 1, index + delta))
       if (busy || target === index) return
+      if (editingPinnedIdx >= 0) {
+        setEditingPinnedIdx(-1)
+        setEditingPinnedText('')
+      }
       const next = [...pinnedList]
       const [moved] = next.splice(index, 1)
       next.splice(target, 0, moved)
@@ -1731,7 +1735,8 @@ export function createSettingsComponent(react, runtime, t) {
       const raw = event?.clipboardData?.getData?.('text')
       if (typeof raw !== 'string') return
       const trimmedRaw = raw.trim()
-      if (raw.length <= 16384 && !trimmedRaw.startsWith('[') && !trimmedRaw.startsWith('{') && !/[\r\n]/u.test(raw)) return
+      const looksJson = trimmedRaw.startsWith('[') || (trimmedRaw.startsWith('{') && !/^\{(?:cmd|file|error)\}/u.test(trimmedRaw))
+      if (raw.length <= 16384 && !looksJson && !/[\r\n]/u.test(raw)) return
       event.preventDefault()
       const res = validatePinnedImport(raw, pinnedList)
       if (!res.ok) {
@@ -1742,8 +1747,9 @@ export function createSettingsComponent(react, runtime, t) {
         return
       }
       if (res.added.length > 0) setPinnedIfChanged([...pinnedList, ...res.added])
+      const summaryMsg = t('settings.pinnedImportResult').split('{added}').join(String(res.added.length)).split('{skipped}').join(String(res.skipped))
       setPinnedError('')
-      setPinnedImportMsg(t('settings.pinnedImportResult').split('{added}').join(String(res.added.length)).split('{skipped}').join(String(res.skipped)))
+      setPinnedImportMsg(summaryMsg)
     }
     const discardPinned = () => {
       setPinnedDraft(null)
@@ -1875,8 +1881,8 @@ export function createSettingsComponent(react, runtime, t) {
         h('button', {
           type: 'button',
           'data-nmp-setting': 'macroPreviewToggle',
-          'aria-expanded': macroPreviewOpen || pinnedText.includes('{') || pinnedList.some((p) => p.includes('{')),
-          onClick: () => setMacroPreviewOpen((v) => !v),
+          'aria-expanded': macroPreviewOpen !== null ? macroPreviewOpen : pinnedText.includes('{'),
+          onClick: () => setMacroPreviewOpen((v) => !(v !== null ? v : pinnedText.includes('{'))),
           style: { ...buttonStyle(false), height: '22px', padding: '0 8px', fontSize: '11px', borderRadius: '999px' },
         }, t('settings.macroPreviewToggle')),
         h('button', {
@@ -1922,36 +1928,52 @@ export function createSettingsComponent(react, runtime, t) {
           }),
           h('div', { style: nmpRowStyle('8px', { justifyContent: 'space-between' }) },
             h('span', { style: { fontSize: '11px', color: NMP_CSS_FG2 } }, pinnedImportMsg),
-            h('button', {
-              type: 'button',
-              'data-nmp-pinned-import-apply': '',
-              disabled: busy || pinnedImportText.trim() === '',
-              onClick: () => {
-                const res = validatePinnedImport(pinnedImportText, pinnedList)
-                if (!res.ok) {
-                  setPinnedImportMsg(res.reason === 'bad-json' ? t('settings.pinnedImportBadJson') : res.reason === 'too-long' ? t('settings.pinnedErrorLong').split('{n}').join('16384') : pinnedProblemText(res.reason))
-                  return
-                }
-                const msg = t('settings.pinnedImportResult').split('{added}').join(String(res.added.length)).split('{skipped}').join(String(res.skipped))
-                if (res.added.length > 0) {
-                  void save({ pinnedPhrases: [...pinnedList, ...res.added] }, 'settings.pinnedSaved', {
-                    withUndo: true,
-                    onSuccess: () => {
-                      setPinnedDraft(null)
-                      setPinnedImportText('')
-                      setPinnedImportMsg(msg)
-                    },
-                  })
-                } else {
-                  setPinnedImportMsg(msg)
-                }
-              },
-              style: { ...buttonStyle(busy || pinnedImportText.trim() === ''), height: '24px', padding: '0 10px', fontSize: '11px' },
-            }, t('settings.pinnedImport')),
+            h('div', { style: nmpRowStyle('6px') },
+              pinnedImportText !== ''
+                ? h('button', {
+                    type: 'button',
+                    'data-nmp-pinned-import-clear': '',
+                    disabled: busy,
+                    onClick: () => { setPinnedImportText(''); setPinnedImportMsg('') },
+                    style: { ...buttonStyle(busy), height: '24px', padding: '0 8px', fontSize: '11px' },
+                  }, t('settings.discard'))
+                : null,
+              h('button', {
+                type: 'button',
+                'data-nmp-pinned-import-apply': '',
+                disabled: busy || pinnedImportText.trim() === '',
+                onClick: () => {
+                  const res = validatePinnedImport(pinnedImportText, pinnedList)
+                  if (!res.ok) {
+                    setPinnedImportMsg(
+                      res.reason === 'bad-json' ? t('settings.pinnedImportBadJson')
+                        : res.reason === 'too-long' ? t('settings.pinnedErrorLong').split('{n}').join('16384')
+                          : res.reason === 'full' ? t('settings.pinnedErrorFull').split('{n}').join(String(PINNED_PHRASES_MAX))
+                            : pinnedProblemText(res.reason),
+                    )
+                    return
+                  }
+                  const msg = t('settings.pinnedImportResult').split('{added}').join(String(res.added.length)).split('{skipped}').join(String(res.skipped))
+                  if (res.added.length > 0) {
+                    void save({ pinnedPhrases: [...pinnedList, ...res.added] }, 'settings.pinnedSaved', {
+                      withUndo: true,
+                      onSuccess: () => {
+                        setPinnedDraft(null)
+                        setPinnedImportText('')
+                        setPinnedImportMsg(msg)
+                      },
+                    })
+                  } else {
+                    setPinnedImportMsg(msg)
+                  }
+                },
+                style: { ...buttonStyle(busy || pinnedImportText.trim() === ''), height: '24px', padding: '0 10px', fontSize: '11px' },
+              }, t('settings.pinnedImport')),
+            ),
           ),
         )
         : null,
-      (macroPreviewOpen || pinnedText.includes('{') || pinnedList.some((p) => p.includes('{')))
+      (macroPreviewOpen !== null ? macroPreviewOpen : pinnedText.includes('{'))
         ? (() => {
             const samples = { cmd: macroSampleCmd, file: macroSampleFile, error: macroSampleError }
             const targets = []
@@ -1994,6 +2016,7 @@ export function createSettingsComponent(react, runtime, t) {
           })()
         : null,
       pinnedError !== '' ? h('div', { 'data-nmp-setting': 'pinnedError', role: 'alert', style: { ...NMP_HINT_STYLE, color: NMP_DANGER } }, pinnedError) : null,
+      !pinnedImportOpen && pinnedImportMsg !== '' ? h('div', { 'data-nmp-setting': 'pinnedImportMsg', role: 'status', style: { ...NMP_HINT_STYLE, color: NMP_CSS_FG2 } }, pinnedImportMsg) : null,
       pinnedList.length === 0
         ? h('div', { 'data-nmp-setting': 'pinnedEmpty', style: NMP_HINT_STYLE }, t('settings.pinnedEmpty'))
         : h(
@@ -2810,7 +2833,7 @@ export function createSettingsComponent(react, runtime, t) {
             ),
           ),
 
-          h(NmpDiagnosticsSection, { configState, counters, budget, busy, statusBusy, refreshStatusNow, buttonStyle, group, summary: results?.summary ?? null }),
+          h(NmpDiagnosticsSection, { configState, counters, budget, busy, statusBusy, refreshStatusNow, buttonStyle, group, summary: results?.available === true ? (results.summary ?? null) : null }),
         ),
       ),
     )

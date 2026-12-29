@@ -515,22 +515,32 @@ const YAML_SECRET_PLAIN_HEADER_RE = new RegExp(
   'iu',
 )
 const YAML_K8S_NAME_RE = new RegExp(
-  `^([ \\t]*(?:-[ \\t]+)?)["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*(?:#[^\\r\\n]*)?$`,
+  `^([ \\t]*(?:-[ \\t]+)?)["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*(?:#[^\\r\\n]*)?$`,
   'iu',
 )
-const YAML_K8S_VALUE_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:"((?:\\.|[^"\\\r\n]){1,512})"|'((?:\\.|[^'\\\r\n]){1,512})'|([^\r\n#]+?))[ \t]*(?:#[^\r\n]*)?$/iu
+const YAML_K8S_VALUE_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:"((?:\\.|[^"\\\r\n]){1,2048})"|'((?:\\.|[^'\\\r\n]){1,2048})'|([^\r\n]+?))[ \t]*(?:[ \t]+#[^\r\n]*)?$/iu
+const YAML_K8S_VALUE_EMPTY_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:#[^\r\n]*)?$/iu
+const YAML_K8S_FLOW_RE = new RegExp(
+  `(\\{[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*,[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)(?:"(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:\\\\.|[^'\\\\\\r\\n]){4,2048}'|[^\\s,}\\r\\n]{4,2048})`,
+  'giu',
+)
 const YAML_K8S_VALUE_BLOCK_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \t]*(?:#[^\r\n]*)?$/iu
 const SAFE_CMD_CHARS_RE = /^[A-Za-z0-9_.:/@ -]+$/u
 export const ABSOLUTE_PATH_RE = /^(?:[\\/~]|[A-Za-z]:[\\/])/u
-export const SAFE_TEST_CMD_ALLOW_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::[a-z0-9_-]+)?(?:\s|$)|npx\s+(?:(?:jest|vitest|mocha|tsc|eslint)(?:\s|$)|playwright\s+test(?:\s|$))|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright\s+test)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/iu
-export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod)(?![a-z0-9])|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix)(?:=|\s|$)/iu
+export const SAFE_TEST_CMD_ALLOW_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::(?:unit|e2e|lint|typecheck|check|build|all|ci|smoke))?(?:\s|$)|npx\s+(?:(?:jest|vitest|mocha|tsc|eslint)(?:\s|$)|playwright\s+test(?:\s|$))|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright\s+test)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/iu
+export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod|toolexec|vettool|experimental-loader|test-reporter|userconfig|globalconfig|node-options|ignore-scripts|setupfiles|init-script|formatter|override-ini|confcutdir|plugins?|eval|chmod|chown|curl|wget|bash|sh|pwsh|sudo)(?![a-z0-9])|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix|-f|-p|-C|--dir|--cwd|--workspace|-w)(?:=|\s|$)/iu
 const PLACEHOLDER_VALUE_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
 export function isSafeCmdEntity(value) {
   if (typeof value !== 'string') return false
   const trimmed = value.trim()
   if (trimmed === '' || trimmed.length > 64) return false
   if (PLACEHOLDER_VALUE_RE.test(trimmed)) return false
-  if (trimmed.includes('..') || ABSOLUTE_PATH_RE.test(trimmed) || !SAFE_CMD_CHARS_RE.test(trimmed)) return false
+  if (trimmed.includes('..') || !SAFE_CMD_CHARS_RE.test(trimmed)) return false
+  // Check EVERY whitespace token against ABSOLUTE_PATH_RE so args like `-toolexec /tmp/x` are blocked.
+  const tokens = trimmed.split(/\s+/u)
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (ABSOLUTE_PATH_RE.test(tokens[i])) return false
+  }
   if (!SAFE_TEST_CMD_ALLOW_RE.test(trimmed) || UNSAFE_CMD_SUBCMD_RE.test(trimmed)) return false
   if (isHighImpactSuggestion(trimmed)) return false
   return redactSecrets(trimmed).redactions === 0
@@ -751,7 +761,7 @@ function redactYamlMultilineBlocks(text) {
       }
       const valMatch = YAML_K8S_VALUE_RE.exec(nextLine)
       if (valMatch !== null) {
-        const rawVal = (valMatch[2] ?? valMatch[3] ?? valMatch[4] ?? '').trim()
+        const rawVal = (valMatch[2] ?? valMatch[3] ?? (valMatch[4] ?? '').replace(/[ \t]+#.*$/u, '')).trim()
         if (rawVal.length >= 4 && rawVal !== '[REDACTED]' && !NOT_A_SECRET_VALUE.test(rawVal)) {
           redactions += 1
           for (let k = i; k < nextIdx; k += 1) out.push(lines[k] + seps[k])
@@ -760,6 +770,48 @@ function redactYamlMultilineBlocks(text) {
           continue
         }
       }
+      const valEmptyMatch = YAML_K8S_VALUE_EMPTY_RE.exec(nextLine)
+      if (valEmptyMatch !== null) {
+        const valIndent = valEmptyMatch[1].length
+        let j = nextIdx + 1
+        while (j < lines.length && /^[ \t]*(?:#.*)?$/u.test(lines[j])) j += 1
+        if (j < lines.length) {
+          const curIndent = (/^[ \t]*/u.exec(lines[j])?.[0] ?? '').length
+          const rawPlain = lines[j].trim()
+          if (curIndent > valIndent && rawPlain.length >= 4 && rawPlain !== '[REDACTED]' && !NOT_A_SECRET_VALUE.test(rawPlain)) {
+            redactions += 1
+            for (let k = i; k < nextIdx; k += 1) out.push(lines[k] + seps[k])
+            out.push(`${valEmptyMatch[1]}value: [REDACTED]${seps[j]}`)
+            i = j + 1
+            continue
+          }
+        }
+      }
+    }
+    // Reversed K8s YAML block scalar: `- value: |` followed by `  name: DB_PASSWORD`.
+    const revBlockMatch = YAML_K8S_VALUE_BLOCK_RE.exec(line)
+    if (revBlockMatch !== null && i + 1 < lines.length) {
+      const valIndent = revBlockMatch[1].length
+      let j = i + 1
+      let lastContentIdx = -1
+      while (j < lines.length) {
+        const cur = lines[j]
+        if (/^[ \t]*$/u.test(cur)) { j += 1; continue }
+        const curIndent = (/^[ \t]*/u.exec(cur)?.[0] ?? '').length
+        if (curIndent <= valIndent) break
+        lastContentIdx = j
+        j += 1
+      }
+      let nextIdx = j
+      while (nextIdx < lines.length && /^[ \t]*(?:#.*)?$/u.test(lines[nextIdx])) nextIdx += 1
+      const nextNameMatch = nextIdx < lines.length ? YAML_K8S_NAME_RE.exec(lines[nextIdx]) : null
+      if (lastContentIdx >= 0 && nextNameMatch !== null && !SECRET_METADATA_SUFFIX_RE.test(nextNameMatch[2])) {
+        redactions += 1
+        out.push(`${revBlockMatch[1]}value: [REDACTED]${seps[lastContentIdx]}`)
+        for (let k = lastContentIdx + 1; k <= nextIdx; k += 1) out.push(lines[k] + seps[k])
+        i = nextIdx + 1
+        continue
+      }
     }
     const revValMatch = YAML_K8S_VALUE_RE.exec(line)
     if (revValMatch !== null && i + 1 < lines.length) {
@@ -767,7 +819,7 @@ function redactYamlMultilineBlocks(text) {
       while (nextIdx < lines.length && /^[ \t]*(?:#.*)?$/u.test(lines[nextIdx])) nextIdx += 1
       const nextNameMatch = nextIdx < lines.length ? YAML_K8S_NAME_RE.exec(lines[nextIdx]) : null
       if (nextNameMatch !== null && !SECRET_METADATA_SUFFIX_RE.test(nextNameMatch[2])) {
-        const rawVal = (revValMatch[2] ?? revValMatch[3] ?? revValMatch[4] ?? '').trim()
+        const rawVal = (revValMatch[2] ?? revValMatch[3] ?? (revValMatch[4] ?? '').replace(/[ \t]+#.*$/u, '')).trim()
         if (rawVal.length >= 4 && rawVal !== '[REDACTED]' && !NOT_A_SECRET_VALUE.test(rawVal)) {
           redactions += 1
           out.push(`${revValMatch[1]}value: [REDACTED]${seps[i]}`)
@@ -776,6 +828,19 @@ function redactYamlMultilineBlocks(text) {
           continue
         }
       }
+    }
+    // YAML flow mapping: `- { name: DB_PASSWORD, value: mySecret123 }`
+    YAML_K8S_FLOW_RE.lastIndex = 0
+    if (line.includes('{') && YAML_K8S_FLOW_RE.test(line)) {
+      YAML_K8S_FLOW_RE.lastIndex = 0
+      const flowLine = line.replace(YAML_K8S_FLOW_RE, (m, prefix, keyName) => {
+        if (SECRET_METADATA_SUFFIX_RE.test(keyName) || m.endsWith('[REDACTED]')) return m
+        redactions += 1
+        return `${prefix}[REDACTED]`
+      })
+      out.push(flowLine + seps[i])
+      i += 1
+      continue
     }
     out.push(line + seps[i])
     i += 1
@@ -800,12 +865,26 @@ function applyRedactionRange(output, start, end) {
 }
 
 /** 脱敏一段文本；返回清理后的文本与命中次数（Zero-leak SHA-256 LRU + 零漏报快速预筛）。 */
+/** Fast non-crypto 128-bit (4x32-bit seeded) string fingerprint so hot LRU lookups skip OpenSSL SHA-256 on short text. */
+function fastHash128(text) {
+  let h0 = 0x811c9dc5, h1 = 0x9e3779b9, h2 = 0x85ebca6b, h3 = 0xc2b2ae35
+  const len = text.length
+  for (let i = 0; i < len; i += 1) {
+    const c = text.charCodeAt(i)
+    h0 = Math.imul(h0 ^ c, 0x01000193)
+    h1 = Math.imul(h1 ^ (c + i), 0x85ebca6b)
+    h2 = Math.imul(h2 ^ (c ^ (i << 1)), 0xc2b2ae35)
+    h3 = Math.imul(h3 ^ (c * 31 + i), 0x27d4eb2f)
+  }
+  return `${len}:${h0 >>> 0}:${h1 >>> 0}:${h2 >>> 0}:${h3 >>> 0}`
+}
+
 export function redactSecrets(text) {
   if (typeof text !== 'string' || text === '') return { text: '', redactions: 0 }
   const useCache = text.length >= 24 && text.length <= 262_144
   let cacheHash = ''
   if (useCache) {
-    cacheHash = createHash('sha256').update(text, 'utf16le').digest('hex')
+    cacheHash = text.length <= 1024 ? fastHash128(text) : createHash('sha256').update(text, 'utf16le').digest('hex')
     const cached = redactCacheGet(cacheHash)
     if (cached !== undefined) {
       return cached.clean === true ? { text, redactions: 0 } : { text: cached.text, redactions: cached.redactions }
@@ -831,6 +910,14 @@ export function redactSecrets(text) {
   runGroup(RULE_GROUP_EXPORT, hasCliKw && output.includes('='))
   runGroup(RULE_GROUP_CLI, hasCliKw)
   runGroup(RULE_GROUP_JSON_NV, REDACT_JSON_VALUE_FAST_RE.test(output))
+  if (output.includes('{') && /value/iu.test(output)) {
+    YAML_K8S_FLOW_RE.lastIndex = 0
+    output = output.replace(YAML_K8S_FLOW_RE, (m, prefix, keyName) => {
+      if (SECRET_METADATA_SUFFIX_RE.test(keyName) || m.endsWith('[REDACTED]')) return m
+      redactions += 1
+      return `${prefix}[REDACTED]`
+    })
+  }
   runGroup(RULE_GROUP_ENV_FB, REDACT_ENV_FALLBACK_FAST_RE.test(output))
   const hasAssignKw = REDACT_ASSIGN_KW_FAST_RE.test(output)
   runGroup(RULE_GROUP_ENV_LINE, (output.includes('=') || output.includes(':')) && hasAssignKw)
@@ -1149,10 +1236,10 @@ const TC_ORDINARY_CONTINUE_RE = /(?<!(?:不需要|不用|不必|无需|don['’]
 const MAX_CONSTRAINT_CACHE = 512
 const CONSTRAINT_USER_CACHE = new Map()
 const RECALL_ERR_RE = /(?:FAIL(?:ED)?\s+([A-Za-z0-9_./:-]{3,56})|\b(TS\d{4}|error\[E\d+\]|(?:Type|Reference|Syntax|Range|Assertion|Value|Key|Attribute|Import|ModuleNotFound|Timeout|Permission|FileNotFound|ZeroDivision|Runtime|JSONDecode)Error|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ETIMEDOUT|EPERM|EBUSY|EPIPE|ERR_ASSERTION|ERR_MODULE_NOT_FOUND|HTTP\s+[45]\d{2}|panic:)\b)/u
-const RECALL_SKIP_ERR_RE = /(?:\.env|secret|credential|apikey|api_key|token|passwd|password)/iu
-const RECALL_FILE_TICK_RE = /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))`/u
+const RECALL_SKIP_ERR_RE = /(?:\.env|secret|cred(?:ential|s)?|pass(?:wd|word|phrase)?|pwd|api[_-]?key|token|(?:^|[\\/])auth\.(?:json|ya?ml|toml|env|ini)|oauth|jwt|cookie|private(?:[_-]key|\.(?:json|ya?ml|pem|key))|id_(?:rsa|dsa|ecdsa|ed25519)|npmrc|pypirc|netrc|htpasswd|kubeconfig|service[-_]?account|keystore|vault|tfstate|tfvars|\.(?:pem|key|p12|pfx|jks)(?:\.|$))/iu
+const RECALL_FILE_TICK_RE = /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))(?::\d+(?::\d+)?)?`/u
 const RECALL_FILE_PATH_RE = /(?:^|[\s"'`(])((?:src|lib|test|tests|app|packages|scripts|tools|docs|config|cmd|internal|pkg|e2e)\/[A-Za-z0-9_./-]{2,60}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))\b/u
-const RECALL_SKIP_FILE_RE = /(?:\.env|secret|credential|id_rsa|\.pem$|\.key$)/iu
+const RECALL_SKIP_FILE_RE = RECALL_SKIP_ERR_RE
 const OPEN_LOOP_CHECKBOX_RE = /^\s*-\s*\[\s\]\s*([^\r\n]{2,64})/mu
 const OPEN_LOOP_LABEL_RE = /(?:下一步|后续步骤|待处理|Next\s+step)\s*[:：]\s*([^\r\n。！？!?]{2,64})/iu
 
@@ -1251,11 +1338,11 @@ function applyConstraintMessage(state, msg) {
     return
   }
   if (msg?.role !== 'user' || typeof msg.text !== 'string') return
-  const uHash = createHash('sha256').update(msg.text, 'utf16le').digest('hex')
-  let effect = tcLruGet(CONSTRAINT_USER_CACHE, uHash)
+  const uKey = msg.text.length <= 512 ? msg.text : fastHash128(msg.text)
+  let effect = tcLruGet(CONSTRAINT_USER_CACHE, uKey)
   if (effect === undefined) {
     effect = computeUserConstraintEffect(msg.text)
-    tcLruSet(CONSTRAINT_USER_CACHE, uHash, effect)
+    tcLruSet(CONSTRAINT_USER_CACHE, uKey, effect)
   }
   if (effect.reset) {
     state.restrictions.clear()
@@ -2949,20 +3036,21 @@ export function createSessionContextReader(options) {
     }
     if (redacted.at(-1)?.role !== 'assistant') return { ok: false, reason: 'no-final-assistant-text' }
     const hasRecentTopicReset = (() => {
-      for (let i = redacted.length - 1; i >= 0; i -= 1) {
-        if (redacted[i]?.role === 'user') {
-          return TC_TOPIC_RESET_RE.test(redacted[i].text ?? '')
+      for (let i = Math.max(0, redacted.length - 6); i < redacted.length; i += 1) {
+        if (redacted[i]?.role === 'user' && computeUserConstraintEffect(redacted[i].text ?? '').reset) {
+          return true
         }
       }
       return false
     })()
-    if (liveStateForSurface !== null && ((!canReusePrefix && prevSurface !== null) || hasRecentTopicReset)) {
+    if (liveStateForSurface !== null && verified.isCurrent() && ((!canReusePrefix && prevSurface !== null) || hasRecentTopicReset)) {
       liveStateForSurface.lastVerifiedTestCmd = ''
       liveStateForSurface.lastVerifiedTestCmdTurn = -1
       liveStateForSurface.lastVerifiedFileTarget = ''
       liveStateForSurface.lastVerifiedFileTurn = -1
       liveStateForSurface.lastVerifiedErrorTarget = ''
       liveStateForSurface.lastVerifiedErrorTurn = -1
+      if (hasRecentTopicReset) liveStateForSurface.excerptPrefixAnchor = null
     }
     if (liveStateForSurface !== null && events.length > 0 && !exactSurfaceHit && verified.isCurrent()) {
       const lastEv = events[events.length - 1]
@@ -3061,7 +3149,7 @@ export function createSessionContextReader(options) {
       const curTurnNum = Number.isInteger(verified?.turn) ? verified.turn : -1
       const latestCmdInTail = findSafeTestCmd(redacted.slice(-4))
       if (latestCmdInTail !== '') {
-        if (liveStateForRecall !== null && verified.isCurrent()) {
+        if (liveStateForRecall !== null && verified.isCurrent() && curTurnNum >= 0 && curTurnNum >= liveStateForRecall.lastVerifiedTestCmdTurn) {
           liveStateForRecall.lastVerifiedTestCmd = latestCmdInTail
           liveStateForRecall.lastVerifiedTestCmdTurn = curTurnNum
         }
@@ -3070,7 +3158,8 @@ export function createSessionContextReader(options) {
         liveStateForRecall?.lastVerifiedTestCmd &&
         curTurnNum >= 0 &&
         liveStateForRecall.lastVerifiedTestCmdTurn >= 0 &&
-        curTurnNum >= liveStateForRecall.lastVerifiedTestCmdTurn
+        curTurnNum >= liveStateForRecall.lastVerifiedTestCmdTurn &&
+        curTurnNum - liveStateForRecall.lastVerifiedTestCmdTurn <= 6
       ) {
         recalledCmdGlobal = liveStateForRecall.lastVerifiedTestCmd
       }
@@ -3108,7 +3197,7 @@ export function createSessionContextReader(options) {
       // 2-turn RAM carryover on liveStates for recalled file & error entities (guarded by verified.isCurrent()).
       if (liveStateForRecall !== null && curTurnNum >= 0) {
         if (recalledFileTarget !== '') {
-          if (verified.isCurrent()) {
+          if (verified.isCurrent() && curTurnNum >= liveStateForRecall.lastVerifiedFileTurn) {
             liveStateForRecall.lastVerifiedFileTarget = recalledFileTarget
             liveStateForRecall.lastVerifiedFileTurn = curTurnNum
           }
@@ -3116,7 +3205,7 @@ export function createSessionContextReader(options) {
           recalledFileTarget = liveStateForRecall.lastVerifiedFileTarget
         }
         if (recalledErrorTarget !== '') {
-          if (verified.isCurrent()) {
+          if (verified.isCurrent() && curTurnNum >= liveStateForRecall.lastVerifiedErrorTurn) {
             liveStateForRecall.lastVerifiedErrorTarget = recalledErrorTarget
             liveStateForRecall.lastVerifiedErrorTurn = curTurnNum
           }

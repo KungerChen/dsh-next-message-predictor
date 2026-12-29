@@ -381,12 +381,11 @@ export function previewPinnedMacro(template, sampleEntities = {}, maxGraphemes =
     error: typeof sampleEntities?.error === 'string' && sampleEntities.error.trim() !== '' ? sampleEntities.error.trim() : 'TS2322',
   }
   const unknownSet = new Set()
-  const expanded = template.replace(/\{([^{}\r\n]{1,24})\}/gu, (match, name) => {
-    const key = String(name).trim()
-    if (Object.prototype.hasOwnProperty.call(allowed, key)) return allowed[key]
-    unknownSet.add(`{${key}}`)
-    return match
-  })
+  const expanded = template.replace(/\{(cmd|file|error)\}/gu, (match, name) => allowed[name])
+  // Flag malformed/unknown `{...}` placeholders without accepting whitespace inside `{ cmd }`.
+  for (const m of template.matchAll(/\{([^{}\r\n]{1,24})\}/gu)) {
+    if (m[1] !== 'cmd' && m[1] !== 'file' && m[1] !== 'error') unknownSet.add(`{${m[1]}}`)
+  }
   const len = countGraphemes(expanded)
   const cap = Number.isInteger(maxGraphemes) && maxGraphemes > 0 ? maxGraphemes : PINNED_PHRASE_MAX_GRAPHEMES
   return { expanded, unknownTokens: [...unknownSet], tooLong: len > cap, length: len }
@@ -402,8 +401,10 @@ export function pinnedPhraseProblem(text, others) {
   if (typeof text !== 'string') return 'invalid'
   if (text.trim() === '') return 'empty'
   if (text !== text.trim()) return 'not-trimmed'
-  // Slash commands and @-mentions mean something else in the composer.
-  if (text.startsWith('/') || text.startsWith('@')) return 'command'
+  // Slash commands, @-mentions, fullwidth variants, and leading invisible fillers (e.g. Braille blank / ZWJ / Hangul filler).
+  const leadStripped = text.replace(/^[\s\u200B-\u200F\u202A-\u202E\u2060-\u2069\u034F\u180E\u115F\u1160\u2800\u3164\uFFA0\uFEFF]+/u, '')
+  if (leadStripped.length !== text.length) return 'invalid'
+  if (/^[/／@＠]/u.test(leadStripped)) return 'command'
   // A lone surrogate is not text; JSON would also inflate it to six bytes.
   if (/[\uD800-\uDFFF]/u.test(text)) return 'invalid'
   if (countGraphemes(text) > PINNED_PHRASE_MAX_GRAPHEMES) return 'too-long'
@@ -426,7 +427,7 @@ export function validatePinnedImport(raw, existing = []) {
   const trimmed = raw.trim()
   if (trimmed === '') return { ok: false, added: [], skipped: 0, reason: 'empty' }
   let lines
-  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+  if (trimmed.startsWith('[') || (trimmed.startsWith('{') && !/^\{(?:cmd|file|error)\}/u.test(trimmed))) {
     let parsed
     try {
       parsed = JSON.parse(trimmed)
@@ -460,7 +461,7 @@ export function validatePinnedImport(raw, existing = []) {
     next.push(line)
     added.push(line)
   }
-  return { ok: added.length > 0 || skipped === 0, added, skipped, reason: added.length > 0 ? '' : (firstProblem || 'empty') }
+  return { ok: added.length > 0, added, skipped, reason: added.length > 0 ? '' : (firstProblem || 'empty') }
 }
 
 /** List fields: each validates the whole array and returns a fresh copy. */

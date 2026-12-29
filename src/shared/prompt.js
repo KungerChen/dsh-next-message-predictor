@@ -55,10 +55,17 @@ function isBareCliMessageForLang(raw) {
   return LANG_BARE_CLI_RE.test(s)
 }
 
+function countRegexMatches(re, str) {
+  let count = 0
+  re.lastIndex = 0
+  while (re.exec(str) !== null) count += 1
+  return count
+}
+
 function classifyLangText(text) {
   const prose = stripCodeAndPathsForLang(text)
-  const cjk = (prose.match(LANG_CJK_GLOBAL_RE) ?? []).length
-  const latin = (prose.match(LANG_LATIN_WORD_RE) ?? []).length
+  const cjk = countRegexMatches(LANG_CJK_GLOBAL_RE, prose)
+  const latin = countRegexMatches(LANG_LATIN_WORD_RE, prose)
   // English sentence containing short embedded unquoted CJK UI labels (e.g. "Change 确定 to 保存").
   if (cjk > 0 && cjk <= 6 && latin >= 2 && LANG_EN_FUNCTION_WORDS_RE.test(prose) && LANG_EN_START_RE.test(prose.trim()) && latin >= Math.ceil(cjk / 2)) return 'en'
   if (cjk >= 2 && latin < cjk * 3 && !(LANG_EN_FUNCTION_WORDS_RE.test(prose) && latin >= cjk * 2)) return 'zh'
@@ -68,8 +75,8 @@ function classifyLangText(text) {
   if (cjk >= 1 && latin < 2) return 'zh'
   // Fallback to raw text when message was mostly code/paths (skip bare CLI commands so earlier chat language wins).
   if (prose !== text && !isBareCliMessageForLang(text)) {
-    const rawCjk = (text.match(LANG_CJK_GLOBAL_RE) ?? []).length
-    const rawLatin = (text.match(LANG_LATIN_WORD_RE) ?? []).length
+    const rawCjk = countRegexMatches(LANG_CJK_GLOBAL_RE, text)
+    const rawLatin = countRegexMatches(LANG_LATIN_WORD_RE, text)
     if (rawCjk >= 2) return 'zh'
     if (rawLatin >= 2 && rawCjk === 0) return 'en'
   }
@@ -84,24 +91,29 @@ function classifyLangText(text) {
  */
 export function detectConversationLanguage(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return 'zh'
-  const recentUsers = []
-  for (let i = messages.length - 1; i >= 0 && recentUsers.length < 2; i -= 1) {
-    const m = messages[i]
-    if (m?.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '') recentUsers.push(m.text.trim())
-  }
-  const recentNonCli = recentUsers.filter((u) => !isBareCliMessageForLang(u))
-  const recentVerdict = recentNonCli.length > 0 ? classifyLangText(recentNonCli.join(' ')) : ''
-  if (recentVerdict !== '') return recentVerdict
-  // Terse user follow-ups ("1", "ok", "git status"): reverse-scan at most 12 non-CLI user turns (4,000 chars cap) — O(1).
+  // Single reverse scan: test last 2 non-CLI user messages first, then fall back to up to 12 (4000 chars cap).
+  const recentNonCli = []
   const boundedUsers = []
+  let sawUsers = 0
   let totalChars = 0
   for (let i = messages.length - 1; i >= 0 && boundedUsers.length < 12 && totalChars < 4000; i -= 1) {
     const m = messages[i]
     if (m?.role !== 'user' || typeof m.text !== 'string') continue
     const trimmed = m.text.trim()
-    if (trimmed === '' || isBareCliMessageForLang(trimmed)) continue
+    if (trimmed === '') continue
+    sawUsers += 1
+    if (isBareCliMessageForLang(trimmed)) continue
+    if (sawUsers <= 2) recentNonCli.push(trimmed)
     boundedUsers.push(trimmed)
     totalChars += trimmed.length
+    if (sawUsers === 2 && recentNonCli.length > 0) {
+      const recentVerdict = classifyLangText(recentNonCli.join(' '))
+      if (recentVerdict !== '') return recentVerdict
+    }
+  }
+  if (sawUsers === 1 && recentNonCli.length > 0) {
+    const recentVerdict = classifyLangText(recentNonCli[0])
+    if (recentVerdict !== '') return recentVerdict
   }
   if (boundedUsers.length > 0) {
     const boundedVerdict = classifyLangText(boundedUsers.join(' '))

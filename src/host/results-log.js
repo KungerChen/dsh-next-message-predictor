@@ -57,7 +57,7 @@ export function matchScore(suggestion, message) {
   const normalize = (text) => Array.from(String(text ?? '').replace(/\s+/gu, ' ').trim())
   const a = normalize(suggestion)
   const b = normalize(message)
-  if (a.length === 0 || b.length === 0) return { exact: false, prefixChars: 0, editRatio: 0, scoreExact: true, suggestionGraphemes: a.length, userGraphemes: b.length }
+  if (a.length === 0 || b.length === 0) return { exact: false, prefixChars: 0, editRatio: 0, scoreExact: true, intentReversed: false, suggestionGraphemes: a.length, userGraphemes: b.length }
   const shortest = Math.min(a.length, b.length)
   let prefixChars = 0
   while (prefixChars < shortest && a[prefixChars] === b[prefixChars]) prefixChars += 1
@@ -89,7 +89,7 @@ export function matchScore(suggestion, message) {
   const editRatio = 1 - distance / maxLength
   // F06 / N18: Detect negation/permission polarity reversal (e.g. "提交并推送" vs "不要提交并推送")
   // so a 91% character-overlap opposite instruction is never counted as an effective send!
-  const negRe = /(?:不要|先别|别|暂不|禁止|不得|不准|don['’]?t|do not|never)/iu
+  const negRe = /(?:不要|先别|暂不|禁止|不得|不准|(?<![特区分别类识告])别(?![人的处])|don['’]?t|do not|\bnever\b)/iu
   const sugNeg = negRe.test(String(suggestion ?? ''))
   const msgNeg = negRe.test(String(message ?? ''))
   const intentReversed = sugNeg !== msgNeg
@@ -592,6 +592,7 @@ export function createResultsLog(options) {
           await rotateIfNeeded(combinedBytes)
           if (store.recordingStateError || store.recordingStatePending || store.bytes + combinedBytes > maxBytes * 2 || store.pausedSince !== null) {
             store.agg = null
+            store.pendingBatch.length = 0
             if (!store.recordingStateError) await noteRecordingGap()
             return
           }
@@ -717,7 +718,17 @@ export function createResultsLog(options) {
     const suggestionId = typeof input.suggestionId === 'string' ? input.suggestionId : ''
     const isOffer = input.outcome === 'offer'
     const ring = isOffer ? ringOf(input) : []
-    const modelCount = ring.filter((entry) => entry.source === 'model').length
+    let modelCount = 0
+    let contextCount = 0
+    let habitCount = 0
+    let pinnedCount = 0
+    for (let i = 0; i < ring.length; i += 1) {
+      const s = ring[i].source
+      if (s === 'model') modelCount += 1
+      else if (s === 'context') contextCount += 1
+      else if (s === 'habit') habitCount += 1
+      else if (s === 'pinned') pinnedCount += 1
+    }
     const hasCallId = typeof input.callId === 'string' && input.callId !== ''
     const record = {
       kind: 'request',
@@ -740,10 +751,9 @@ export function createResultsLog(options) {
     if (isOffer) {
       // How the ring is made up, as counts only: model candidates, context, habit phrases, pinned phrases.
       record.nm = modelCount
-      const nc = ring.filter((entry) => entry.source === 'context').length
-      if (nc > 0) record.nc = nc
-      record.nh = ring.filter((entry) => entry.source === 'habit').length
-      record.np = ring.filter((entry) => entry.source === 'pinned').length
+      if (contextCount > 0) record.nc = contextCount
+      record.nh = habitCount
+      record.np = pinnedCount
       if (input.fallback === true) record.fb = true
     }
     if (input.cached === true) record.cached = true
@@ -1250,6 +1260,10 @@ export function createResultsLog(options) {
             const source = SOURCES.includes(line.source) ? line.source : entry.defaultSource
             entry.acceptedSource = source
             agg.acceptedBySource[source] = (agg.acceptedBySource[source] ?? 0) + 1
+            if (entry.shownSources instanceof Set && !entry.shownSources.has(source)) {
+              entry.shownSources.add(source)
+              agg.sourceShown[source] = (agg.sourceShown[source] ?? 0) + 1
+            }
             if (entry.trigger === 'auto' || entry.trigger === 'manual') {
               agg.triggerStats[entry.trigger].accepted += 1
             }
@@ -1270,7 +1284,10 @@ export function createResultsLog(options) {
         entry.exact = line.exact === true
         entry.prefix = Number.isFinite(line.prefix) ? line.prefix : null
         entry.edit = Number.isFinite(line.edit) ? line.edit : null
-        if (line.rev === true || line.intentReversed === true) agg.intentReversedCount += 1
+        if (line.rev === true || line.intentReversed === true) {
+          entry.intentReversed = true
+          agg.intentReversedCount += 1
+        }
       } else if (entry === undefined && !agg.outsideOffers.has(line.g)) {
         agg.orphanHashes.add(line.g)
       }
@@ -1317,9 +1334,24 @@ export function createResultsLog(options) {
       const index = Math.min(sortedLatencies.length - 1, Math.max(0, Math.ceil((p / 100) * sortedLatencies.length) - 1))
       return sortedLatencies[index]
     }
-    const acceptedWithMatch = [...agg.offers.values()].filter((entry) => entry.acceptedSource === 'model' && entry.scored)
-    const acceptedUnaltered = acceptedWithMatch.filter((entry) => entry.exact === true).length
-    const matchedPrefixes = acceptedWithMatch.map((entry) => entry.prefix).filter((value) => typeof value === 'number')
+    let modelFirstShownCount = 0
+    let acceptedWithMatchCount = 0
+    let acceptedReversedCount = 0
+    let acceptedUnaltered = 0
+    let matchedPrefixSum = 0
+    let matchedPrefixCount = 0
+    for (const entry of agg.offers.values()) {
+      if (entry.modelFirstShown === true) modelFirstShownCount += 1
+      if (entry.acceptedSource === 'model' && entry.scored) {
+        acceptedWithMatchCount += 1
+        if (entry.intentReversed === true) acceptedReversedCount += 1
+        if (entry.exact === true) acceptedUnaltered += 1
+        if (typeof entry.prefix === 'number') {
+          matchedPrefixSum += entry.prefix
+          matchedPrefixCount += 1
+        }
+      }
+    }
     const recordingPaused = store.pausedSince !== null || store.recordingStateError === true || store.recordingStatePending === true
     const recordingGaps = recordingPaused || store.gaps.some(gap => gap[1] >= windowStart)
     const orphanCount = agg.orphanHashes.size
@@ -1353,7 +1385,7 @@ export function createResultsLog(options) {
       shownWithModel: agg.shownWithModel,
       shownMeasured: agg.shownMeasured,
       shownInferred: agg.shownInferred,
-      modelFirstShownCount: [...agg.offers.values()].filter((entry) => entry.modelFirstShown === true).length,
+      modelFirstShownCount,
       selectionUnknown: agg.selectionUnknown,
       callCount: agg.calls.size,
       callUsage,
@@ -1377,7 +1409,7 @@ export function createResultsLog(options) {
         manual: { ...agg.triggerStats.manual },
       },
       intentReversedCount: agg.intentReversedCount,
-      intentReversedRate: acceptedWithMatch.length === 0 ? null : Math.round((agg.intentReversedCount / acceptedWithMatch.length) * 1000) / 10,
+      intentReversedRate: acceptedWithMatchCount === 0 ? null : Math.round((acceptedReversedCount / acceptedWithMatchCount) * 1000) / 10,
       savedChars,
       estimatedSavedMinutes,
       kvCacheHitRate,
@@ -1387,10 +1419,10 @@ export function createResultsLog(options) {
       closed: agg.outcomes.closed,
       showRate: agg.offerRequests === 0 ? null : Math.round((agg.outcomes.shown / agg.offerRequests) * 1000) / 10,
       acceptRate: agg.shownWithModel === 0 ? null : Math.round((agg.acceptedBySource.model / agg.shownWithModel) * 1000) / 10,
-      acceptedUnalteredRate: acceptedWithMatch.length === 0 ? null : Math.round((acceptedUnaltered / acceptedWithMatch.length) * 1000) / 10,
-      averagePrefixChars: matchedPrefixes.length === 0
+      acceptedUnalteredRate: acceptedWithMatchCount === 0 ? null : Math.round((acceptedUnaltered / acceptedWithMatchCount) * 1000) / 10,
+      averagePrefixChars: matchedPrefixCount === 0
         ? null
-        : Math.round((matchedPrefixes.reduce((sum, value) => sum + value, 0) / matchedPrefixes.length) * 10) / 10,
+        : Math.round((matchedPrefixSum / matchedPrefixCount) * 10) / 10,
       latencyP50: percentile(50),
       latencyP95: percentile(95),
       tokenDays: [...dayTokens.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([day, entry]) => ({ day, ...entry })),

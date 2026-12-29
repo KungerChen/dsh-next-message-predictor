@@ -272,6 +272,7 @@ export function createPredictorService(options) {
     if (ring.length > 9) ring.shift()
   }
   const isCurrentRouteFast = () => {
+    if (effective.config.modelMode === 'session' && !lastRoute) return false
     const key = `${lastRoute?.provider ?? ''}\u0000${lastRoute?.model ?? ''}\u0000${lastRoute?.reasoningEffort ?? ''}`
     const ring = routeLatencyRing.get(key)
     if (ring === undefined || ring.length < 3) return false
@@ -324,19 +325,30 @@ export function createPredictorService(options) {
   const recentDismissedKeysBySession = boundedMap(64)
   /** Privacy-preserving RAM-only accepted phrase affinity (SHA-256 16-hex -> { count, at }, 24h TTL, zero plaintext). */
   const AFFINITY_TTL_MS = 24 * 60 * 60 * 1000
+  const AFFINITY_HALF_LIFE_MS = 6 * 60 * 60 * 1000
   const recentAcceptedByHash = boundedMap(64)
-  const affinityKey = (normKey) => createHash('sha256').update(normKey, 'utf8').digest('hex').slice(0, 16)
+  const affinityKey = (normKey) => {
+    let h1 = 0x811c9dc5
+    let h2 = 0x050c5d1f
+    for (let i = 0; i < normKey.length; i += 1) {
+      const c = normKey.charCodeAt(i)
+      h1 ^= c; h1 = Math.imul(h1, 0x01000193)
+      h2 ^= (c + i); h2 = Math.imul(h2, 0x01000193)
+    }
+    return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0')
+  }
   const affinityBoost = (text) => {
     const key = normalizePhraseKey(text)
     if (key === '') return 0
     const ak = affinityKey(key)
     const entry = recentAcceptedByHash.get(ak)
     if (!entry || !Number.isFinite(entry.count) || entry.count <= 0) return 0
-    if (typeof entry.at !== 'number' || now() - entry.at > AFFINITY_TTL_MS) {
+    const ageMs = typeof entry.at === 'number' ? Math.max(0, now() - entry.at) : AFFINITY_TTL_MS + 1
+    if (ageMs > AFFINITY_TTL_MS) {
       recentAcceptedByHash.delete(ak)
       return 0
     }
-    return Math.min(4, entry.count * 2)
+    return Math.min(2.5, entry.count * 1.25 * Math.pow(0.5, ageMs / AFFINITY_HALF_LIFE_MS))
   }
   /** suggestionId -> { sessionId, texts } lightweight RAM map for recording/clearing dismissed phrase keys (cleared on dispose). */
   const offerTextById = boundedMap(200)
@@ -1715,8 +1727,10 @@ export function createPredictorService(options) {
       latencyMs: elapsedMs,
     })
     if (outcome.kind === 'raw') {
-      lastRoute = { ...route, reasoningEffort: outcome.effort }
-      recordRouteLatency(route, outcome.effort, elapsedMs)
+      const actualRoute = outcome.route?.provider ? outcome.route : route
+      const actualEffort = outcome.effort ?? ''
+      lastRoute = { ...actualRoute, reasoningEffort: actualEffort }
+      recordRouteLatency(actualRoute, actualEffort, elapsedMs)
       diagnostics.record('model-finished', {
         finish: outcome.finishKind,
         elapsedMs,
@@ -2669,6 +2683,9 @@ export function createPredictorService(options) {
     if (offer.fallback === true || body.source === SOURCE_CONTEXT || offer.sources[claimedIndex] === SOURCE_CONTEXT) {
       return refuse('send-unavailable')
     }
+    if (body.source !== undefined && body.source !== offer.sources[claimedIndex]) {
+      return refuse('send-unavailable')
+    }
     const readState = () => adapter.readSessionState(sessionId, signal ?? new AbortController().signal)
     let completion
     let live
@@ -2693,7 +2710,7 @@ export function createPredictorService(options) {
       return refuse('session-state-changed')
     }
     if (results !== null && typeof results.noteSendClaim === 'function') {
-      try { results.noteSendClaim(suggestionId, acceptedChoice(body)) } catch { /* stats only */ }
+      try { results.noteSendClaim(suggestionId, { ...acceptedChoice(body), source: offer.sources[claimedIndex] }) } catch { /* stats only */ }
     }
     diagnostics.count('sendClaims')
     return operationResult(operation, { granted: true, sessionVersion })
@@ -2834,7 +2851,7 @@ export function createPredictorService(options) {
               text: instant[0],
               local: instant.map((t) => ({ text: t, source: SOURCE_CONTEXT })),
               configRevision: revision,
-              expiresAt: now() + OFFER_TTL_MS,
+              expiresAt: Math.min(prewarm.expiresAt, now() + OFFER_TTL_MS),
               sessionVersion: latestSnap,
             },
           })

@@ -360,13 +360,28 @@ function compactJsChunk(source) {
       while (j < nLen && /[\p{ID_Continue}$_\u200C\u200D]/u.test(srcNorm[j])) j += 1
       const word = srcNorm.slice(i, j)
       if (!afterDot && (word === 'true' || word === 'false' || word === 'undefined')) {
-        const declPrev = lastWord === 'const' || lastWord === 'let' || lastWord === 'var' || lastWord === 'function' || lastWord === 'class' || lastWord === 'get' || lastWord === 'set' || lastWord === 'typeof'
-        if (!declPrev) {
+        // Strict value-position whitelist prevents breaking `true?.toString()`, `true ** 2`, `{ true /*c*/: 1 }`,
+        // `{ undefined }`, `class { true; }`, `function f(undefined) {}`, or `catch (undefined) {}`.
+        const prevAllowsValue =
+          lastTokenKind === 'punct' &&
+          (lastNonWsChar === '=' || lastNonWsChar === '?' || lastNonWsChar === ':' || lastNonWsChar === ',' ||
+            lastNonWsChar === '(' || lastNonWsChar === '[' || lastNonWsChar === '!' ||
+            lastTwoChars === '==' || lastTwoChars === '!=' || lastTwoChars === '&&' ||
+            lastTwoChars === '||' || lastTwoChars === '??' || lastTwoChars === '=>') ||
+          (lastTokenKind === 'keyword' && (lastWord === 'return' || lastWord === 'throw' || lastWord === 'yield' || lastWord === 'case'))
+        if (prevAllowsValue) {
           let k = j
-          while (k < nLen && (srcNorm[k] === ' ' || srcNorm[k] === '\t' || srcNorm[k] === '\n')) k += 1
+          while (k < nLen) {
+            const kc = srcNorm[k]
+            if (kc === ' ' || kc === '\t' || kc === '\n') { k += 1; continue }
+            if (kc === '/' && srcNorm[k + 1] === '/') { k += 2; while (k < nLen && srcNorm[k] !== '\n') k += 1; continue }
+            if (kc === '/' && srcNorm[k + 1] === '*') { k += 2; while (k + 1 < nLen && !(srcNorm[k] === '*' && srcNorm[k + 1] === '/')) k += 1; k += 2; continue }
+            break
+          }
           const nextCh = k < nLen ? srcNorm[k] : ''
           const nextCh2 = k + 1 < nLen ? srcNorm[k + 1] : ''
-          if (nextCh !== ':' && nextCh !== '.' && nextCh !== '(' && nextCh !== '[' && !(nextCh === '=' && nextCh2 !== '=')) {
+          const safeAfter = nextCh !== ':' && nextCh !== '.' && nextCh !== '?' && nextCh !== '*' && !(nextCh === '=' && nextCh2 !== '=')
+          if (safeAfter) {
             if (word === 'true') {
               flushSep('!', 'punct')
               out += '!0'
@@ -381,8 +396,6 @@ function compactJsChunk(source) {
               i = j
               continue
             }
-            // Note: avoid `void 0` immediately before `?.`, `&&`, `||`, `??` where precedence differs?
-            // `void 0` is unary: higher precedence than ===, !==, &&, ||, ??, ?:, =, ,
             flushSep('v', 'keyword')
             out += 'void 0'
             recordToken('0', 'number')
@@ -464,36 +477,40 @@ function escapeTemplateLiteral(s) {
     .replace(/\r/g, '\\r')
 }
 
-// V2 UTF-8-byte-aware LZ77 codec (safe 92-char printable ASCII alphabet + 26 single-byte control markers).
+// V3 UTF-8-byte-aware LZ77 codec: 122-char safe continuation alphabet + 15 SHORT2 + 12 SHORT3 + FULL(93*122*122) + LONG4.
 const LZ_ALPHA = (() => {
   let s = ''
-  for (let c = 32; c <= 126; c += 1) {
+  for (let c = 1; c <= 127; c += 1) {
+    if (c === 10 || c === 13 || c === 36 || c === 92 || c === 96) continue
+    s += String.fromCharCode(c)
+  }
+  return s
+})()
+const LZ_PRINT = (() => {
+  let s = ''
+  for (let c = 32; c < 127; c += 1) {
     if (c === 36 || c === 92 || c === 96) continue
     s += String.fromCharCode(c)
   }
   return s
 })()
-const LZ_BASE = LZ_ALPHA.length // 92
+const LZ_BASE = LZ_ALPHA.length // 122
 const LZ_MARK_FULL = '\x01'
-const LZ_MARK_SHORT3 = '\x02'
 const LZ_MARK_LONG4 = '\x03'
-const LZ_SHORT2_CODES = [
-  0x04, 0x05, 0x06, 0x07, 0x08,
-  0x0b, 0x0c,
-  0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
-  0x7f,
-]
+const LZ_SHORT2_CODES = [0x04, 0x05, 0x06, 0x07, 0x08, 0x0b, 0x0c, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15]
+const LZ_SHORT3_CODES = [0x02, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x7f]
 const LZ_SHORT2_CHARS = LZ_SHORT2_CODES.map((c) => String.fromCharCode(c))
-const LZ_SPECIAL_SET = new Set([1, 2, 3, ...LZ_SHORT2_CODES])
-const LZ_SHORT2_MAX_DIST = 299 // (26*92 / 8) | 0
-const LZ_SHORT2_MAX_LEN = 9
-const LZ_SHORT3_MAX_DIST = 423 // (92*92 / 20) | 0
-const LZ_SHORT3_MAX_LEN = 21
-const LZ_FULL_MAX_DIST = 38934 // (92*92*92 / 20) | 0
-const LZ_LONG4_MAX_DIST = 10815 // (92*92*92 / 72) | 0
-const LZ_LONG4_MAX_LEN = 93
+const LZ_SHORT3_CHARS = LZ_SHORT3_CODES.map((c) => String.fromCharCode(c))
+const LZ_SPECIAL_SET = new Set([1, 3, ...LZ_SHORT2_CODES, ...LZ_SHORT3_CODES])
+const LZ_SHORT2_MAX_DIST = Math.floor((LZ_SHORT2_CODES.length * LZ_BASE) / 4) // 457
+const LZ_SHORT2_MAX_LEN = 5
+const LZ_SHORT3_MAX_DIST = Math.floor((LZ_SHORT3_CODES.length * LZ_BASE * LZ_BASE) / 17) // 10506
+const LZ_SHORT3_MAX_LEN = 18
+const LZ_FULL_MAX_DIST = Math.floor((LZ_PRINT.length * LZ_BASE * LZ_BASE) / 17) // 80554
+const LZ_LONG4_MAX_DIST = Math.floor((LZ_BASE * LZ_BASE * LZ_BASE) / 72) // 25219
+const LZ_LONG4_MAX_LEN = 90
 
-/** Deterministic zero-dep UTF-8-byte-gain & surrogate-safe V2 LZ77 compressor for packed locale tables. */
+/** Deterministic zero-dep UTF-8-byte-gain & surrogate-safe V3 LZ77 compressor for packed locale tables. */
 function compressLocaleLz(input) {
   const n = input.length
   const isHigh = (c) => c >= 0xd800 && c <= 0xdbff
@@ -515,25 +532,27 @@ function compressLocaleLz(input) {
     if (len >= 2 && len <= LZ_SHORT2_MAX_LEN && dist <= LZ_SHORT2_MAX_DIST) return 2
     if (len >= 2 && len <= LZ_SHORT3_MAX_LEN && dist <= LZ_SHORT3_MAX_DIST) return 3
     if (len >= 2 && len <= LZ_SHORT3_MAX_LEN && dist <= LZ_FULL_MAX_DIST) return 4
-    if (len >= 22 && len <= LZ_LONG4_MAX_LEN && dist <= LZ_LONG4_MAX_DIST) return 4
+    if (len >= 19 && len <= LZ_LONG4_MAX_LEN && dist <= LZ_LONG4_MAX_DIST) return 4
     return 999
   }
   const encodeToken = (dist, len) => {
     if (len >= 2 && len <= LZ_SHORT2_MAX_LEN && dist <= LZ_SHORT2_MAX_DIST) {
-      const code = (dist - 1) * 8 + (len - 2)
+      const code = (dist - 1) * 4 + (len - 2)
       return LZ_SHORT2_CHARS[(code / LZ_BASE) | 0] + LZ_ALPHA[code % LZ_BASE]
     }
     if (len >= 2 && len <= LZ_SHORT3_MAX_LEN && dist <= LZ_SHORT3_MAX_DIST) {
-      const code = (dist - 1) * 20 + (len - 2)
-      return LZ_MARK_SHORT3 + LZ_ALPHA[(code / LZ_BASE) | 0] + LZ_ALPHA[code % LZ_BASE]
-    }
-    if (len >= 2 && len <= LZ_SHORT3_MAX_LEN && dist <= LZ_FULL_MAX_DIST) {
-      const code = (dist - 1) * 20 + (len - 2)
+      const code = (dist - 1) * 17 + (len - 2)
       const a2 = code % LZ_BASE
       const q1 = (code / LZ_BASE) | 0
-      return LZ_MARK_FULL + LZ_ALPHA[(q1 / LZ_BASE) | 0] + LZ_ALPHA[q1 % LZ_BASE] + LZ_ALPHA[a2]
+      return LZ_SHORT3_CHARS[(q1 / LZ_BASE) | 0] + LZ_ALPHA[q1 % LZ_BASE] + LZ_ALPHA[a2]
     }
-    const code = (dist - 1) * 72 + (len - 22)
+    if (len >= 2 && len <= LZ_SHORT3_MAX_LEN && dist <= LZ_FULL_MAX_DIST) {
+      const code = (dist - 1) * 17 + (len - 2)
+      const a2 = code % LZ_BASE
+      const q1 = (code / LZ_BASE) | 0
+      return LZ_MARK_FULL + LZ_PRINT[(q1 / LZ_BASE) | 0] + LZ_ALPHA[q1 % LZ_BASE] + LZ_ALPHA[a2]
+    }
+    const code = (dist - 1) * 72 + (len - 19)
     const a2 = code % LZ_BASE
     const q1 = (code / LZ_BASE) | 0
     return LZ_MARK_LONG4 + LZ_ALPHA[(q1 / LZ_BASE) | 0] + LZ_ALPHA[q1 % LZ_BASE] + LZ_ALPHA[a2]
@@ -598,7 +617,7 @@ function compressLocaleLz(input) {
   const INF = 0x3fffffff
   const dpCost = new Int32Array(n + 1)
   const dpLen = new Int16Array(n + 1)
-  const dpDist = new Int32Array(n + 1)
+  const dpDist = new Uint32Array(n + 1)
   const matchCache = new Array(n)
   for (let pos = 0; pos < n; pos += 1) {
     if (pos + 2 <= n && !isLow(input.charCodeAt(pos))) {
@@ -723,6 +742,7 @@ for (const relative of INPUTS) {
       const incLines = []
       let prevKey = ''
       for (const k of keys) {
+        if (/[\r\n]/u.test(k)) throw new Error(`locale key contains newline: ${JSON.stringify(k)}`)
         const m = Math.min(35, prevKey.length, k.length)
         let nPref = 0
         while (nPref < m && prevKey.charCodeAt(nPref) === k.charCodeAt(nPref)) nPref += 1
@@ -781,6 +801,188 @@ for (const relative of INPUTS) {
   chunks.push(body)
 }
 
+const SAFE_SHORTEN_RE = /^(?:NMP_(?!LOCALE_|DICTIONARIES$)|OPERATION_|SOURCE_|RESULT_|PINNED_|DEFAULT_|PRESET_|MAX_|MIN_|INITIAL_|CARD_|INPUT_|PLACEHOLDER_|COMPOSING_|GHOST_|SEND_CLAIM_|nmp(?!Bracket$|UnpackLzAll$|LzTables$|Translate$)[A-Z])/
+const TYPE_HELPER_GLOBALS = new Set(['window','document','navigator','globalThis','process','Intl','performance','localStorage','sessionStorage','crypto','MutationObserver','ResizeObserver','AbortController','AbortSignal','URL','TextEncoder','console','fetch','module','exports','require','react','client','requestAnimationFrame','cancelAnimationFrame'])
+
+function transformCodeOutsideStrings(src, fn) {
+  let out = ''
+  let i = 0
+  const n = src.length
+  let mode = 'code'
+  let codeStart = 0
+  const tplBraces = []
+  let regexInClass = false
+  let lastCh = ''
+  let lastWord = ''
+  while (i < n) {
+    const ch = src[i]
+    const next = i + 1 < n ? src[i + 1] : ''
+    if (mode === 'sq' || mode === 'dq') {
+      const q = mode === 'sq' ? "'" : '"'
+      if (ch === '\\' && i + 1 < n) { i += 2; continue }
+      if (ch === q || ch === '\n') { mode = 'code'; codeStart = i + 1; lastCh = q }
+      i += 1
+      continue
+    }
+    if (mode === 'tpl') {
+      if (ch === '\\' && i + 1 < n) { i += 2; continue }
+      if (ch === '$' && next === '{') { tplBraces.push(1); mode = 'code'; codeStart = i + 2; lastCh = '('; i += 2; continue }
+      if (ch === '`') { mode = 'code'; codeStart = i + 1; lastCh = '`' }
+      i += 1
+      continue
+    }
+    if (mode === 'regex') {
+      if (ch === '\\' && i + 1 < n && next !== '\n') { i += 2; continue }
+      if (ch === '[') regexInClass = true
+      else if (ch === ']') regexInClass = false
+      else if ((ch === '/' && !regexInClass) || ch === '\n') { mode = 'code'; codeStart = i + 1; lastCh = '/'; regexInClass = false }
+      i += 1
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`' || (ch === '/' && (lastCh === '' || '(,=:[!&|?;{}~^+-*%<>'.includes(lastCh) || REGEX_PRECEDING_KEYWORDS.has(lastWord)))) {
+      out += fn(src.slice(codeStart, i))
+      if (ch === "'") mode = 'sq'
+      else if (ch === '"') mode = 'dq'
+      else if (ch === '`') mode = 'tpl'
+      else { mode = 'regex'; regexInClass = false }
+      codeStart = i
+      // Copy opening delimiter directly; actual string/regex bytes emitted by tracking span.
+      const spanStart = i
+      i += 1
+      while (i < n && mode !== 'code') {
+        const sc = src[i]
+        const sn = i + 1 < n ? src[i + 1] : ''
+        if (mode === 'sq' || mode === 'dq') {
+          const q = mode === 'sq' ? "'" : '"'
+          if (sc === '\\' && i + 1 < n) { i += 2; continue }
+          if (sc === q || sc === '\n') { mode = 'code'; lastCh = q; lastWord = '' }
+          i += 1
+        } else if (mode === 'tpl') {
+          if (sc === '\\' && i + 1 < n) { i += 2; continue }
+          if (sc === '$' && sn === '{') {
+            out += src.slice(spanStart, i + 2)
+            tplBraces.push(1)
+            mode = 'code'
+            codeStart = i + 2
+            lastCh = '('
+            lastWord = ''
+            i += 2
+            break
+          }
+          if (sc === '`') { mode = 'code'; lastCh = '`'; lastWord = '' }
+          i += 1
+        } else if (mode === 'regex') {
+          if (sc === '\\' && i + 1 < n && sn !== '\n') { i += 2; continue }
+          if (sc === '[') regexInClass = true
+          else if (sc === ']') regexInClass = false
+          else if ((sc === '/' && !regexInClass) || sc === '\n') { mode = 'code'; lastCh = '/'; lastWord = ''; regexInClass = false }
+          i += 1
+        }
+      }
+      if (mode === 'code' && i > spanStart && codeStart === spanStart) {
+        out += src.slice(spanStart, i)
+        codeStart = i
+      }
+      continue
+    }
+    if (tplBraces.length > 0) {
+      if (ch === '{') tplBraces[tplBraces.length - 1] += 1
+      else if (ch === '}') {
+        tplBraces[tplBraces.length - 1] -= 1
+        if (tplBraces[tplBraces.length - 1] === 0) {
+          tplBraces.pop()
+          out += fn(src.slice(codeStart, i)) + '}'
+          mode = 'tpl'
+          const tStart = i + 1
+          i += 1
+          while (i < n && mode === 'tpl') {
+            const sc = src[i]
+            const sn = i + 1 < n ? src[i + 1] : ''
+            if (sc === '\\' && i + 1 < n) { i += 2; continue }
+            if (sc === '$' && sn === '{') {
+              out += src.slice(tStart, i + 2)
+              tplBraces.push(1)
+              mode = 'code'
+              codeStart = i + 2
+              lastCh = '('
+              lastWord = ''
+              i += 2
+              break
+            }
+            if (sc === '`') {
+              out += src.slice(tStart, i + 1)
+              mode = 'code'
+              codeStart = i + 1
+              lastCh = '`'
+              lastWord = ''
+              i += 1
+              break
+            }
+            i += 1
+          }
+          continue
+        }
+      }
+    }
+    if (/[\p{ID_Start}$_]/u.test(ch)) {
+      let j = i + 1
+      while (j < n && /[\p{ID_Continue}$_]/u.test(src[j])) j += 1
+      lastWord = src.slice(i, j)
+      lastCh = lastWord[lastWord.length - 1]
+      i = j
+      continue
+    }
+    if (ch !== ' ' && ch !== '\t' && ch !== '\n') { lastCh = ch; lastWord = '' }
+    i += 1
+  }
+  out += fn(src.slice(codeStart))
+  return out
+}
+
+// Inject micro-helpers safely on compacted non-locale chunks only (never touching __NMP_I18N_KEYS / locales / version / build-id).
+function applyMicroOptimizations(chunksList, rawDecls) {
+  const renameMap = new Map()
+  let rIdx = 0
+  const alpha = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+  const nextShort = () => {
+    const a = rIdx % alpha.length
+    const b = (rIdx / alpha.length) | 0
+    rIdx += 1
+    return b === 0 ? `_$${alpha[a]}` : `_$${alpha[b - 1]}${alpha[a]}`
+  }
+  const allCode = chunksList.filter((c) => !c.startsWith('const __NMP_I18N_KEYS') && !c.startsWith('const NMP_LOCALE_')).join('\n')
+  for (const name of rawDecls.keys()) {
+    if (!SAFE_SHORTEN_RE.test(name)) continue
+    if (new RegExp(`(?:\\.|[{,]\\s*)${name}\\b`).test(allCode)) continue
+    renameMap.set(name, nextShort())
+  }
+  const identRe = renameMap.size > 0
+    ? new RegExp(`\\b(${[...renameMap.keys()].sort((a, b) => b.length - a.length).join('|')})\\b`, 'g')
+    : null
+  const applyTypeAndRename = (code) => {
+    let s = code.replace(/\bArray\.isArray\(/g, '_iA(')
+    s = s.replace(/\btypeof ([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)==='(string|function|object|number)'/g, (m, expr, typ) => {
+      const root = expr.split('.')[0]
+      if (TYPE_HELPER_GLOBALS.has(root)) return m
+      const fn = typ === 'string' ? '_is' : typ === 'function' ? '_if' : typ === 'object' ? '_io' : '_in'
+      return `${fn}(${expr})`
+    })
+    if (identRe !== null) s = s.replace(identRe, (m) => renameMap.get(m) ?? m)
+    return s
+  }
+  return chunksList.map((chunk) => {
+    if (
+      chunk.startsWith('const __NMP_I18N_KEYS') ||
+      chunk.startsWith('const NMP_LOCALE_') ||
+      chunk.startsWith('const PLUGIN_VERSION =') ||
+      chunk.startsWith('const PLUGIN_BUILD_ID =')
+    ) return chunk
+    return transformCodeOutsideStrings(chunk, applyTypeAndRename)
+  })
+}
+
+const optChunks = applyMicroOptimizations(chunks, declared)
+
 const bundle = `// GENERATED by scripts/build-client.mjs — edit src/client/*.js or src/shared/*.js instead.
 // dsh-next-message-predictor ${packageVersion} (browser half).
 window.__ModuleLoader__.load({
@@ -789,8 +991,9 @@ window.__ModuleLoader__.load({
     var module = { exports: {} };
     var exports = module.exports;
     var react = require("react");
+    const _iA=Array.isArray,_is=v=>typeof v==='string',_if=v=>typeof v==='function',_io=v=>typeof v==='object',_in=v=>typeof v==='number';
 
-${chunks.join('\n')}
+${optChunks.join('\n')}
 
     var client = createClient(react);
     module.exports = { inject: client.inject, apply: client.apply };

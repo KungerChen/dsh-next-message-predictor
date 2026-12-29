@@ -20,7 +20,7 @@ import {
   nmpPrefixMatches,
   pinnedPhraseProblem,
 } from '../shared/config.js'
-import { normalizePhraseKey } from '../shared/output-validation.js'
+import { normalizePhraseKey, validateSuggestionText } from '../shared/output-validation.js'
 import {
   OPERATION_ACCEPTED,
   OPERATION_CONFIG_SET,
@@ -236,16 +236,20 @@ export function createClientRuntime(options) {
     const rawPinToast = typeof globalThis.sessionStorage?.getItem === 'function'
       ? globalThis.sessionStorage.getItem(PIN_TOAST_STORAGE_KEY)
       : null
-    if (typeof rawPinToast === 'string' && rawPinToast.length > 0 && rawPinToast.length <= 256) {
+    if (typeof rawPinToast === 'string' && rawPinToast.length > 0) {
       globalThis.sessionStorage?.removeItem?.(PIN_TOAST_STORAGE_KEY)
-      const parsed = JSON.parse(rawPinToast)
-      if (
-        parsed !== null && typeof parsed === 'object' &&
-        Number.isInteger(parsed.count) && parsed.count >= 0 &&
-        Number.isInteger(parsed.max) && parsed.max > 0 &&
-        typeof parsed.expiresAt === 'number' && parsed.expiresAt > now() && parsed.expiresAt <= now() + 10_000
-      ) {
-        setNotice({ kind: 'pin-feedback', reason: 'pinned-ok', count: parsed.count, max: parsed.max, sessionId: '', at: now() })
+      if (rawPinToast.length <= 256) {
+        const parsed = JSON.parse(rawPinToast)
+        if (
+          parsed !== null && typeof parsed === 'object' &&
+          Number.isInteger(parsed.count) && parsed.count >= 0 &&
+          Number.isInteger(parsed.max) && parsed.max > 0 && parsed.max <= 1000 &&
+          parsed.count <= parsed.max &&
+          typeof parsed.expiresAt === 'number' && Number.isFinite(parsed.expiresAt) &&
+          parsed.expiresAt > now() && parsed.expiresAt <= now() + 10_000
+        ) {
+          setNotice({ kind: 'pin-feedback', reason: 'pinned-ok', count: parsed.count, max: parsed.max, sessionId: '', at: now() })
+        }
       }
     }
   } catch { /* storage unavailable */ }
@@ -1020,7 +1024,30 @@ export function createClientRuntime(options) {
       if (nextState.config.habitMinCount !== prev.config.habitMinCount || nextState.config.habitSuggestions !== true) {
         sessionHabitsBySession.clear()
       }
-      if (!prev.ready || JSON.stringify(prev) !== JSON.stringify(nextState)) {
+      const shallowEq = (a, b) => {
+        if (a === b) return true
+        if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+        const ka = Object.keys(a)
+        const kb = Object.keys(b)
+        if (ka.length !== kb.length) return false
+        for (let i = 0; i < ka.length; i += 1) {
+          const k = ka[i]
+          if (a[k] !== b[k]) return false
+        }
+        return true
+      }
+      const sameStatus = prev.ready === true &&
+        prev.revision === nextState.revision &&
+        prev.hostError === nextState.hostError &&
+        prev.provider === nextState.provider &&
+        prev.mode === nextState.mode &&
+        prev.promptVersion === nextState.promptVersion &&
+        prev.hostVersion === nextState.hostVersion &&
+        shallowEq(prev.route, nextState.route) &&
+        shallowEq(prev.budget, nextState.budget) &&
+        shallowEq(prev.localBuild, nextState.localBuild) &&
+        JSON.stringify(prev) === JSON.stringify(nextState)
+      if (!sameStatus) {
         configStore.set(nextState)
       }
       return { ok: true, value }
@@ -1067,7 +1094,7 @@ export function createClientRuntime(options) {
   async function saveConfig(patch) {
     try {
       const before = configStore.getSnapshot()
-      const payload = before.ready === true && Number.isInteger(before.revision) && before.revision > 0
+      const payload = before.ready === true && Number.isInteger(before.revision) && before.revision >= 0
         ? { patch, expectedConfigRevision: before.revision }
         : { patch }
       const body = await rpc(OPERATION_CONFIG_SET, payload, undefined, RPC_TIMEOUT_SAVE_MS)
@@ -1299,9 +1326,14 @@ export function createClientRuntime(options) {
       provisionalOffer.text !== '' &&
       Array.isArray(provisionalOffer.local) &&
       provisionalOffer.local.length > 0 &&
-      provisionalOffer.local.every((e) => e !== null && typeof e === 'object' && typeof e.text === 'string' && e.text !== '' && e.source === SOURCE_CONTEXT) &&
+      provisionalOffer.local.length <= 16 &&
+      provisionalOffer.local[0]?.text === provisionalOffer.text &&
+      provisionalOffer.local.every((e) => e !== null && typeof e === 'object' && typeof e.text === 'string' && e.text !== '' && e.source === SOURCE_CONTEXT && validateSuggestionText(e.text, { maxGraphemes: 160 }).ok) &&
       provisionalOffer.configRevision === configStore.getSnapshot().revision &&
+      Number.isFinite(provisionalOffer.expiresAt) &&
       provisionalOffer.expiresAt > now() &&
+      validSessionVersion(provisionalOffer.sessionVersion) &&
+      sameSessionVersion(provisionalOffer.sessionVersion, next) &&
       latestEnv !== null &&
       query.anchor !== undefined &&
       sameAnchor(latestEnv, query.anchor)

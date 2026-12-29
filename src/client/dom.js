@@ -79,13 +79,17 @@ const PAGE_DIALOG_SELECTORS = [
   '[role="dialog"]',
   '[role="alertdialog"]',
 ]
+const PAGE_DIALOG_SELECTOR_STR = PAGE_DIALOG_SELECTORS.join(', ')
+const POPUP_ROLES = new Set(['menu', 'listbox', 'dialog', 'alertdialog'])
 
 function hasVisiblePopup(root, selector) {
-  return Array.from(root.querySelectorAll(selector)).some((node) =>
-    node.closest('[hidden], [inert], [aria-hidden="true"], [data-nmp-deck], [data-nmp-deck-toggle]') === null &&
-    node.getClientRects().length > 0 &&
-    window.getComputedStyle(node).visibility === 'visible',
-  )
+  const list = root.querySelectorAll(selector)
+  for (let i = 0; i < list.length; i += 1) {
+    const node = list[i]
+    if (node.closest('[hidden], [inert], [aria-hidden="true"], [data-nmp-deck], [data-nmp-deck-toggle]') !== null) continue
+    if (node.getClientRects().length > 0 && window.getComputedStyle(node).visibility === 'visible') return true
+  }
+  return false
 }
 
 /** Whether a visible composer menu or page popup occupies the interaction. */
@@ -94,27 +98,37 @@ export function hasOpenMenuOrDialog(card) {
   if (card !== null && card !== undefined) {
     if (hasVisiblePopup(card, CARD_MENU_SELECTOR)) return true
   }
-  return hasVisiblePopup(document, PAGE_DIALOG_SELECTORS.join(', '))
+  return hasVisiblePopup(document, PAGE_DIALOG_SELECTOR_STR)
 }
 
 /** Detect transient popup changes while a send gesture is waiting on the Host. */
 export function popupChangedDuringSend(records, card) {
-  const pageSelector = PAGE_DIALOG_SELECTORS.join(', ')
   const isOwnDeck = (node) => typeof node?.closest === 'function' && node.closest('[data-nmp-deck], [data-nmp-deck-toggle]') !== null
-  return records.some((record) => {
-    if (isOwnDeck(record.target)) return false
+  for (let r = 0; r < records.length; r += 1) {
+    const record = records[r]
+    if (isOwnDeck(record.target)) continue
     if (record.type === 'attributes') {
       if (record.attributeName === 'aria-expanded') {
-        return card.contains(record.target) && record.target.hasAttribute('aria-haspopup') &&
-          (record.oldValue === 'true' || record.target.getAttribute('aria-expanded') === 'true')
+        if (card.contains(record.target) && record.target.hasAttribute('aria-haspopup') &&
+          (record.oldValue === 'true' || record.target.getAttribute('aria-expanded') === 'true')) return true
+        continue
       }
-      if (record.attributeName === 'role' && ['menu', 'listbox', 'dialog', 'alertdialog'].includes(record.oldValue)) return true
-      return record.target.matches?.(pageSelector)
+      if (record.attributeName === 'role' && POPUP_ROLES.has(record.oldValue)) return true
+      if (record.target.matches?.(PAGE_DIALOG_SELECTOR_STR)) return true
+      continue
     }
-    return [...record.addedNodes, ...record.removedNodes].some((node) =>
-      !isOwnDeck(node) && (node.matches?.(pageSelector) || node.querySelector?.(pageSelector)),
-    )
-  })
+    const added = record.addedNodes
+    for (let i = 0; i < added.length; i += 1) {
+      const node = added[i]
+      if (!isOwnDeck(node) && (node.matches?.(PAGE_DIALOG_SELECTOR_STR) || node.querySelector?.(PAGE_DIALOG_SELECTOR_STR))) return true
+    }
+    const removed = record.removedNodes
+    for (let i = 0; i < removed.length; i += 1) {
+      const node = removed[i]
+      if (!isOwnDeck(node) && (node.matches?.(PAGE_DIALOG_SELECTOR_STR) || node.querySelector?.(PAGE_DIALOG_SELECTOR_STR))) return true
+    }
+  }
+  return false
 }
 
 /** Whether the page is currently visible (not a hidden tab / minimized window). */
@@ -237,21 +251,23 @@ export function lastCompletedTurn(nodes, turnEnds) {
       ? turnEnds.get(turn)
       : undefined
     if (typeof endSeq !== 'number') return null
-    const text = assistantText(node)
-    if (text === '') return null
-    const failed = nodes.some(
-      (other) =>
-        other !== null &&
-        typeof other === 'object' &&
-        (other.kind === 'turn-error' || other.kind === 'turn-max-tokens') &&
-        other.turn === turn,
-    )
+    if (!hasAssistantText(node)) return null
+    let failed = false
+    for (let j = nodes.length - 1; j >= 0; j -= 1) {
+      const other = nodes[j]
+      if (other === null || typeof other !== 'object') continue
+      if (typeof other.turn === 'number' && other.turn < turn) break
+      if ((other.kind === 'turn-error' || other.kind === 'turn-max-tokens') && other.turn === turn) {
+        failed = true
+        break
+      }
+    }
     if (failed) return null
     return {
       turn,
       assistantSeq: typeof node.seq === 'number' ? node.seq : 0,
       completedEventSeq: endSeq,
-      text,
+      text: assistantText(node),
     }
   }
   return null

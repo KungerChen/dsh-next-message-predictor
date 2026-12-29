@@ -14,13 +14,18 @@ export { ABSOLUTE_PATH_RE, SAFE_TEST_CMD_ALLOW_RE, UNSAFE_CMD_SUBCMD_RE, isSafeC
 const PLACEHOLDER_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
 const MACRO_TOKEN_RE = /\{(cmd|file|error)\}/gu
 
-function isSafePathOrErrorEntity(value) {
+const SAFE_ENTITY_FILE_RE = /^[A-Za-z0-9_./-]+$/u
+const SAFE_ENTITY_ERR_RE = /^[A-Za-z0-9_.:/-]+$/u
+const SENSITIVE_ENTITY_RE = /(?:\.env|secret|cred(?:ential|s)?|pass(?:wd|word|phrase)?|pwd|api[_-]?key|token|(?:^|[\\/])auth\.(?:json|ya?ml|toml|env|ini)|oauth|jwt|cookie|private(?:[_-]key|\.(?:json|ya?ml|pem|key))|id_(?:rsa|dsa|ecdsa|ed25519)|npmrc|pypirc|netrc|htpasswd|kubeconfig|service[-_]?account|keystore|vault|tfstate|tfvars|\.(?:pem|key|p12|pfx|jks)(?:\.|$))/iu
+const OPEN_LOOP_DANGEROUS_RE = /(?:^|[\s;|&])(?:rm\s+-[a-z]+|curl|wget|bash|sh|pwsh|powershell|chmod|chown|sudo)(?:[\s;|&]|$)/iu
+
+function isSafePathOrErrorEntity(value, kind = 'error') {
   if (typeof value !== 'string') return false
   const trimmed = value.trim()
   if (trimmed === '' || trimmed.length > 64) return false
-  if (PLACEHOLDER_RE.test(trimmed)) return false
+  if (PLACEHOLDER_RE.test(trimmed) || SENSITIVE_ENTITY_RE.test(trimmed)) return false
   if (trimmed.includes('..') || ABSOLUTE_PATH_RE.test(trimmed)) return false
-  if (/[\r\n`"<>'$()\\]/u.test(trimmed)) return false
+  if (!(kind === 'file' ? SAFE_ENTITY_FILE_RE : SAFE_ENTITY_ERR_RE).test(trimmed)) return false
   if (!validateSuggestionText(trimmed, { maxGraphemes: 64 }).ok) return false
   return redactSecrets(trimmed).redactions === 0
 }
@@ -29,8 +34,8 @@ function cleanEntitiesOf(raw) {
   if (raw === null || typeof raw !== 'object') return { cmd: '', file: '', error: '' }
   return {
     cmd: isSafeCmdEntity(raw.cmd) ? raw.cmd.trim() : '',
-    file: isSafePathOrErrorEntity(raw.file) ? raw.file.trim() : '',
-    error: isSafePathOrErrorEntity(raw.error) ? raw.error.trim() : '',
+    file: isSafePathOrErrorEntity(raw.file, 'file') ? raw.file.trim() : '',
+    error: isSafePathOrErrorEntity(raw.error, 'error') ? raw.error.trim() : '',
   }
 }
 
@@ -126,19 +131,21 @@ export function buildInstantCandidates(input) {
   }
 
   // 2b) Green tests / verified pass -> read-only git diff review + optional edge-case tests.
-  const hasPassCue = (turnStats?.structured?.exitZero ?? 0) > 0 && !/(?:fail(?:ed|ing)?|error|失败|报错)/iu.test(assistantTextEarly)
-    || /\b(?:all\s+tests?\s+pass(?:ed)?|(\d+)\/\1\s+pass(?:ed)?)\b|全部通过|测试(?:已|全部)?通过/iu.test(assistantTextEarly)
-  if (turnStats && turnStats.testRuns > 0 && !needsTest && !hasError && hasPassCue) {
-    rawProposals.push(lang === 'en' ? 'Review the git diff' : '先看一下 git diff')
-    if (!codeRestricted && !restrictions.has('test')) {
-      rawProposals.push(lang === 'en' ? 'Add edge-case tests' : '补充边界测试用例')
+  if (turnStats && turnStats.testRuns > 0 && !needsTest && !hasError) {
+    const hasPassCue = (turnStats?.structured?.exitZero ?? 0) > 0 && !/(?:fail(?:ed|ing)?|error|失败|报错)/iu.test(assistantTextEarly)
+      || /\b(?:all\s+tests?\s+pass(?:ed)?|(\d+)\/\1\s+pass(?:ed)?)\b|全部通过|测试(?:已|全部)?通过/iu.test(assistantTextEarly)
+    if (hasPassCue) {
+      rawProposals.push(lang === 'en' ? 'Review the git diff' : '先看一下 git diff')
+      if (!codeRestricted && !restrictions.has('test')) {
+        rawProposals.push(lang === 'en' ? 'Add edge-case tests' : '补充边界测试用例')
+      }
     }
   }
 
   // 2c) Code review / audit findings -> fix by priority (when code edits allowed).
-  const hasAuditFindings = /(?:^|\n)\s*[-*•]?\s*(?:\*{0,2})?(?:P0|P1|严重风险|缺陷|漏洞|(?<![A-Za-z])(?:bug|issue|warning)(?![A-Za-z]))/iu.test(assistantTextEarly)
-  if ((!turnStats || turnStats.fileWrites === 0) && !codeRestricted && !hasError && !(ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true) && hasAuditFindings && ctx.assistantAskingHighImpact !== true) {
-    rawProposals.push(lang === 'en' ? 'Fix these issues by priority' : '按优先级逐项修复这些问题')
+  if ((!turnStats || turnStats.fileWrites === 0) && !codeRestricted && !hasError && !(ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true) && ctx.assistantAskingHighImpact !== true) {
+    const hasAuditFindings = /(?:^|\n)\s*[-*•]?\s*(?:\*{0,2})?(?:P0|P1|严重风险|缺陷|漏洞|(?<![A-Za-z])(?:bug|issue|warning)(?![A-Za-z]))/iu.test(assistantTextEarly)
+    if (hasAuditFindings) rawProposals.push(lang === 'en' ? 'Fix these issues by priority' : '按优先级逐项修复这些问题')
   }
 
   // 2d) Refactor / extraction -> verify backwards compatibility.
@@ -157,18 +164,20 @@ export function buildInstantCandidates(input) {
   }
 
   // 5) Concrete open-loop checklist / next-step target (validate intact BEFORE accepting — never truncate HTML/negations, never propose high-impact or unilateral choices).
-  if (typeof openLoopTarget === 'string' && !(ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true)) {
+  if (typeof openLoopTarget === 'string' && ctx.assistantAskingHighImpact !== true && !(ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true)) {
     const loopTrim = openLoopTarget.trim()
     const loopMax = lang === 'en' ? 28 : 20
     if (
       loopTrim !== '' &&
       loopTrim.length <= loopMax * 2 &&
       !PLACEHOLDER_RE.test(loopTrim) &&
-      !/[<>`]|\$\(/u.test(loopTrim) &&
+      !/[<>`;|&$~"']/u.test(loopTrim) &&
+      !OPEN_LOOP_DANGEROUS_RE.test(loopTrim) &&
       validateSuggestionText(loopTrim, { maxGraphemes: loopMax }).ok &&
       redactSecrets(loopTrim).redactions === 0 &&
       !isHighImpactSuggestion(loopTrim, { includeBareApprovals: true }) &&
-      !(codeRestricted && extractPositiveActionScopes(loopTrim).has('code'))
+      !(codeRestricted && extractPositiveActionScopes(loopTrim).has('code')) &&
+      !(restrictions.has('doc') && extractPositiveActionScopes(loopTrim).has('doc'))
     ) {
       rawProposals.push(lang === 'en' ? `Next: ${loopTrim}` : `继续处理「${loopTrim}」`)
     }

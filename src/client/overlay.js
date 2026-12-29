@@ -75,10 +75,15 @@ export function nmpIsFullPreviewVisible(textEl) {
   return true
 }
 
-const NMP_WORD_SEGMENTER =
-  typeof Intl === 'object' && typeof Intl.Segmenter === 'function'
-    ? new Intl.Segmenter('zh', { granularity: 'word' })
-    : null
+let _nmpWordSeg
+function getNmpWordSegmenter() {
+  if (_nmpWordSeg === undefined) {
+    _nmpWordSeg = typeof Intl === 'object' && typeof Intl.Segmenter === 'function'
+      ? new Intl.Segmenter('zh', { granularity: 'word' })
+      : null
+  }
+  return _nmpWordSeg
+}
 
 const NMP_OPEN_TO_CLOSE = { '`': '`', '(': ')', '[': ']', '"': '"', "'": "'", '（': '）', '“': '”', '‘': '’', '「': '」', '『': '』', '【': '】', '《': '》' }
 
@@ -117,12 +122,13 @@ export function nmpNextPartialChunk(text) {
     const chars = Array.from(text)
     if (chars.length <= 5) return text
     // Use Intl.Segmenter word boundaries so mixed "检查 config.js" / "运行 `git status`" / "访问 https://example.com" / "(a, b)" / "「配置」" stay intact!
-    if (NMP_WORD_SEGMENTER !== null) {
+    const wordSeg = getNmpWordSegmenter()
+    if (wordSeg !== null) {
       let acc = ''
       let wordCount = 0
       const pairStack = []
       let pairOpenLen = 0
-      const segs = [...NMP_WORD_SEGMENTER.segment(text)]
+      const segs = [...wordSeg.segment(text)]
       let accCodePoints = 0
       for (let i = 0; i < segs.length; i += 1) {
         const seg = segs[i].segment
@@ -974,13 +980,18 @@ export function createOverlayComponent(react, runtime, t) {
           updateCaret()
         }
       }
+      const onSelChange = () => {
+        const curInput = findInput(findCard(anchorRef.current))
+        if (curInput !== null && document.activeElement !== curInput) return
+        scheduleCaret()
+      }
       if (updateCaret() === null) scheduleCaret()
-      document.addEventListener('selectionchange', scheduleCaret)
+      document.addEventListener('selectionchange', onSelChange)
       input?.addEventListener('scroll', scheduleCaret, { passive: true })
       window.addEventListener('resize', scheduleCaret)
       return () => {
         if (rafId !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
-        document.removeEventListener('selectionchange', scheduleCaret)
+        document.removeEventListener('selectionchange', onSelChange)
         input?.removeEventListener('scroll', scheduleCaret)
         window.removeEventListener('resize', scheduleCaret)
       }
@@ -2374,6 +2385,7 @@ export function createOverlayComponent(react, runtime, t) {
             onBlur: () => setDeckFilterFocused(false),
             onChange: (event) => setDeckFilter(event.target.value),
             onKeyDown: (event) => {
+              if (isComposingEvent(event)) return
               if (event.key === 'Escape') {
                 event.preventDefault()
                 event.stopPropagation()
@@ -2385,23 +2397,19 @@ export function createOverlayComponent(react, runtime, t) {
                 return
               }
               const rows = deckRowIndicesRef.current
-              if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
+              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
                 event.preventDefault()
                 event.stopPropagation()
                 if (rows.length > 0) {
                   const pos = rows.indexOf(assist.candidateIndex)
-                  const targetIdx = event.key === 'Home'
-                    ? rows[0]
-                    : event.key === 'End'
-                      ? rows[rows.length - 1]
-                      : event.key === 'ArrowDown'
-                        ? rows[pos >= 0 ? (pos + 1) % rows.length : 0]
-                        : rows[pos >= 0 ? (pos - 1 + rows.length) % rows.length : rows.length - 1]
+                  const targetIdx = event.key === 'ArrowDown'
+                    ? rows[pos >= 0 ? (pos + 1) % rows.length : 0]
+                    : rows[pos >= 0 ? (pos - 1 + rows.length) % rows.length : rows.length - 1]
                   if (runtime.selectCandidateIndex?.(targetIdx)) syncVisibleRefFromStore()
                 }
                 return
               }
-              if (event.key === 'Enter' || event.key === 'Tab') {
+              if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
                 event.preventDefault()
                 event.stopPropagation()
                 if (rows.length === 0) return
