@@ -92,13 +92,28 @@ export function detectConversationLanguage(messages) {
   const recentNonCli = recentUsers.filter((u) => !isBareCliMessageForLang(u))
   const recentVerdict = recentNonCli.length > 0 ? classifyLangText(recentNonCli.join(' ')) : ''
   if (recentVerdict !== '') return recentVerdict
-  // Terse user follow-ups ("1", "ok", "git status"): fall back to earlier user messages, then last assistant reply.
-  const allUsers = messages.filter((m) => m?.role === 'user' && typeof m.text === 'string').map((m) => m.text.trim()).filter(Boolean)
-  const allNonCli = allUsers.filter((u) => !isBareCliMessageForLang(u))
-  const allUsersVerdict = allNonCli.length > 0 ? classifyLangText(allNonCli.join(' ')) : ''
-  if (allUsersVerdict !== '') return allUsersVerdict
-  const lastAssistant = messages.findLast((m) => m?.role === 'assistant' && typeof m.text === 'string')?.text ?? ''
-  return classifyLangText(lastAssistant) === 'en' ? 'en' : 'zh'
+  // Terse user follow-ups ("1", "ok", "git status"): reverse-scan at most 12 non-CLI user turns (4,000 chars cap) — O(1).
+  const boundedUsers = []
+  let totalChars = 0
+  for (let i = messages.length - 1; i >= 0 && boundedUsers.length < 12 && totalChars < 4000; i -= 1) {
+    const m = messages[i]
+    if (m?.role !== 'user' || typeof m.text !== 'string') continue
+    const trimmed = m.text.trim()
+    if (trimmed === '' || isBareCliMessageForLang(trimmed)) continue
+    boundedUsers.push(trimmed)
+    totalChars += trimmed.length
+  }
+  if (boundedUsers.length > 0) {
+    const boundedVerdict = classifyLangText(boundedUsers.join(' '))
+    if (boundedVerdict !== '') return boundedVerdict
+  }
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i]
+    if (m?.role === 'assistant' && typeof m.text === 'string') {
+      return classifyLangText(m.text) === 'en' ? 'en' : 'zh'
+    }
+  }
+  return 'zh'
 }
 
 const SYSTEM_PROMPT_CACHE = new Map()

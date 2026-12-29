@@ -14,7 +14,9 @@ export const OPERATION_UPDATE_APPLY = 'update.apply'
 export const OPERATION_LEDGER_RECOVER = 'ledger.recover'
 export const SEND_CLAIM_TIMEOUT_MS = 2500
 export const OPERATION_STATUS = 'status'
+/* @nmp-host-only-start */
 export const OPERATION_CONFIG_GET = 'config.get'
+/* @nmp-host-only-end */
 export const OPERATION_CONFIG_SET = 'config.set'
 /** O01：客户端回报建议真正展示/被覆盖/过期/视图关闭。 */
 export const OPERATION_OUTCOME = 'outcome'
@@ -24,8 +26,10 @@ export const OPERATION_SESSION_STATE = 'session.state'
 export const OPERATION_SESSION_PAUSE = 'session.pause'
 export const OPERATION_ROUTE_TEST = 'route.test'
 
+/* @nmp-host-only-start */
 export const TRIGGER_AUTO = 'auto'
 export const TRIGGER_MANUAL = 'manual'
+/* @nmp-host-only-end */
 
 export const RESULT_OFFER = 'offer'
 export const RESULT_ABSTAIN = 'abstain'
@@ -43,11 +47,13 @@ export const SOURCE_HABIT = 'habit'
 export const SOURCE_PINNED = 'pinned'
 export const LOCAL_SOURCES = Object.freeze([SOURCE_CONTEXT, SOURCE_HABIT, SOURCE_PINNED])
 export const SUGGESTION_SOURCES = Object.freeze([SOURCE_MODEL, SOURCE_CONTEXT, SOURCE_HABIT, SOURCE_PINNED])
+/* @nmp-host-only-start */
 /** Whitelisted steering intents for Candidate Deck 2.0 (tail-only prompt suffix, 100% KV-cache safe). */
 export const PREDICT_INTENTS = Object.freeze(['continue', 'verify', 'explain', 'shorter'])
 export function normalizePredictIntent(value) {
   return typeof value === 'string' && PREDICT_INTENTS.includes(value) ? value : ''
 }
+/* @nmp-host-only-end */
 /** Longest candidate ring the page accepts (model candidates + local phrases). */
 export const MAX_RING_ENTRIES = 20
 

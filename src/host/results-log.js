@@ -538,52 +538,78 @@ export function createResultsLog(options) {
     }
   }
 
-  /** 追加一行；串行化（同一进程的实例共用一个队列）、失败只记日志；同步 O(1) 增量折叠到内存聚合器。 */
+  /** 追加一行；串行化并微批合并等待中的写入（单批受 maxBytes 约束以保留精确轮换/暂停语义）、失败只记日志；同步 O(1) 增量折叠到内存聚合器。 */
   function append(record) {
+    if (!Array.isArray(store.pendingBatch)) store.pendingBatch = []
+    store.pendingBatch.push({ ts: now(), record })
+    if (store.batchScheduled) return store.queue
+    store.batchScheduled = true
     store.queue = store.queue
       .then(async () => {
-        if (!store.dirReady) {
-          await mkdir(dir, { recursive: true })
-          store.dirReady = true
-        }
-        const ts = now()
-        const writtenObj = { t: ts, ...record }
-        const line = `${JSON.stringify(writtenObj)}\n`
-        const lineBytes = Buffer.byteLength(line)
-        await rotateIfNeeded(lineBytes)
-        if (store.recordingStateError || store.recordingStatePending || store.bytes + lineBytes > maxBytes * 2 || store.pausedSince !== null) {
-          store.agg = null
-          if (!store.recordingStateError) await noteRecordingGap()
-          return
-        }
-        // Full 465ms exponential backoff on transient Windows file locks (AV scan / concurrent reader).
-        try {
-          await appendFileWithRetry(filePath, line, 'utf8')
-        } catch (err) {
-          if (err?.code === 'ENOENT') {
-            store.dirReady = false
+        store.batchScheduled = false
+        while (store.pendingBatch.length > 0) {
+          if (!store.dirReady) {
             await mkdir(dir, { recursive: true })
             store.dirReady = true
-            await appendFileWithRetry(filePath, line, 'utf8')
-          } else {
-            throw err
           }
-        }
-        store.bytes = Math.max(0, store.bytes) + lineBytes
-        store.writeCount += 1
-        if (store.agg !== null) {
-          if (store.agg.scannedLines + 1 >= MAX_SUMMARY_LINES || ts < store.agg.windowStart || line.length > 4096) {
+          // Accumulate a safe micro-batch up to the remaining room before maxBytes so normal
+          // 3-4 event bursts hit disk in 1 syscall without jumping past rotation boundaries.
+          const currentUsed = Number.isFinite(store.bytes) && store.bytes >= 0 ? store.bytes : 0
+          const room = Math.max(1, maxBytes - currentUsed)
+          const entries = []
+          let combinedBytes = 0
+          while (store.pendingBatch.length > 0) {
+            const { ts, record: rec } = store.pendingBatch[0]
+            const obj = { t: ts, ...rec }
+            const line = `${JSON.stringify(obj)}\n`
+            const bytes = Buffer.byteLength(line)
+            if (entries.length > 0 && combinedBytes + bytes > room) break
+            store.pendingBatch.shift()
+            entries.push({ ts, obj, line, bytes })
+            combinedBytes += bytes
+          }
+          if (entries.length === 0) break
+          const combinedLine = entries.length === 1 ? entries[0].line : entries.map((e) => e.line).join('')
+          await rotateIfNeeded(combinedBytes)
+          if (store.recordingStateError || store.recordingStatePending || store.bytes + combinedBytes > maxBytes * 2 || store.pausedSince !== null) {
             store.agg = null
-          } else {
-            foldLineIntoAggregator(store.agg.agg, writtenObj, store.agg.timeZone)
-            store.agg.scannedLines += 1
-            store.agg.currentSize += lineBytes
-            if (store.agg.oldestT === null || ts < store.agg.oldestT) store.agg.oldestT = ts
+            store.pendingBatch.length = 0
+            if (!store.recordingStateError) await noteRecordingGap()
+            return
+          }
+          try {
+            await appendFileWithRetry(filePath, combinedLine, 'utf8')
+          } catch (err) {
+            if (err?.code === 'ENOENT') {
+              store.dirReady = false
+              await mkdir(dir, { recursive: true })
+              store.dirReady = true
+              await appendFileWithRetry(filePath, combinedLine, 'utf8')
+            } else {
+              throw err
+            }
+          }
+          store.bytes = Math.max(0, store.bytes) + combinedBytes
+          store.writeCount += entries.length
+          if (store.agg !== null) {
+            for (const e of entries) {
+              if (store.agg === null) break
+              if (store.agg.scannedLines + 1 >= MAX_SUMMARY_LINES || e.ts < store.agg.windowStart || e.line.length > 4096) {
+                store.agg = null
+              } else {
+                foldLineIntoAggregator(store.agg.agg, e.obj, store.agg.timeZone)
+                store.agg.scannedLines += 1
+                store.agg.currentSize += e.bytes
+                if (store.agg.oldestT === null || e.ts < store.agg.oldestT) store.agg.oldestT = e.ts
+              }
+            }
           }
         }
         if (store.activeReaders === 0) await cleanupOldFiles()
       })
       .catch(async (error) => {
+        store.batchScheduled = false
+        store.pendingBatch.length = 0
         store.agg = null
         logger(`[next-message-predictor] results append failed: ${error instanceof Error ? error.message : String(error)}`)
         await noteRecordingGap()
@@ -968,31 +994,36 @@ export function createResultsLog(options) {
         result.unreadableFiles += 1
         continue
       }
-      const rawLines = text.split('\n')
-      // Inspect first non-empty line timestamp so clock-skew/out-of-order files (or corrupt head lines) never trigger false early-stop!
-      let firstLineInWindow = false
-      if (Number.isFinite(windowStart)) {
-        for (let f = 0; f < rawLines.length; f += 1) {
-          if (rawLines[f] === '') continue
-          const tm = /"t"\s*:\s*(\d+)/u.exec(rawLines[f].slice(0, 120))
-          if (tm === null || Number(tm[1]) >= windowStart) firstLineInWindow = true
-          break
-        }
-      }
+      const rawLen = text.length
+      let pos = rawLen
       let sinceYield = 0
       let consecutiveOld = 0
-      for (let i = rawLines.length - 1; i >= 0; i -= 1) {
-        const line = rawLines[i]
-        if (line === '') continue
-        if (line.length > 4096) {
+      let firstLineInWindow = false
+      if (Number.isFinite(windowStart)) {
+        const firstNl = text.indexOf('\n')
+        const firstLine = firstNl < 0 ? text : text.slice(0, firstNl)
+        if (firstLine !== '') {
+          const tm = /"t"\s*:\s*(\d+)/u.exec(firstLine.slice(0, 120))
+          if (tm === null || Number(tm[1]) >= windowStart) firstLineInWindow = true
+        }
+      }
+      // Reverse-scan with lastIndexOf('\n') so early-stop never allocates strings for skipped older lines.
+      while (pos > 0) {
+        const prevNl = text.lastIndexOf('\n', pos - 1)
+        const lineStart = prevNl + 1
+        const lineLen = pos - lineStart
+        pos = prevNl
+        if (lineLen === 0) continue
+        if (lineLen > 4096) {
           if (Number.isFinite(windowStart)) {
-            const tm = /"t"\s*:\s*(\d+)/u.exec(line.slice(0, 120))
+            const tm = /"t"\s*:\s*(\d+)/u.exec(text.slice(lineStart, lineStart + Math.min(120, lineLen)))
             if (tm !== null && Number(tm[1]) < windowStart) continue
           }
           result.droppedLines += 1
           result.partial = true
           continue
         }
+        const line = text.slice(lineStart, lineStart + lineLen)
         let obj
         try {
           obj = JSON.parse(line)

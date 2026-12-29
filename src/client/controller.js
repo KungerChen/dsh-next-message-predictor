@@ -166,6 +166,8 @@ const INITIAL_ASSIST = {
   sessionVersion: null,
   expiresAt: 0,
   fallback: false,
+  provisional: false,
+  upgrading: false,
   reason: '',
   error: '',
   hintMs: undefined,
@@ -410,7 +412,15 @@ export function createClientRuntime(options) {
   }
   /** Instant Ctrl+Z Post-Adopt Ghost Resurrection buffer (draft-only accepts, RAM-only, 10s window). */
   let lastAcceptedOffer = null
-  const isLocalOnlyId = (id) => typeof id === 'string' && (id.startsWith('local-pin:') || id.startsWith('local-undo:'))
+  /** Advisory 0ms provisional instant offers piggybacked on session.state (RAM-only, bounded 20). */
+  const provisionalByAnchor = new Map()
+  let provisionalInteractionLocked = false
+  const setProvisionalInteractionLocked = (locked) => { provisionalInteractionLocked = locked === true }
+  const isProvisionalLocked = () => {
+    const cur = assistStore.getSnapshot()
+    return provisionalInteractionLocked || cur.matchedPrefix !== '' || cur.candidateIndex > 0
+  }
+  const isLocalOnlyId = (id) => typeof id === 'string' && (id.startsWith('local-pin:') || id.startsWith('local-undo:') || id.startsWith('local-provisional:'))
   const isLocalOnlyOffer = (state) => isLocalOnlyId(state?.suggestionId)
   const sameUndoHostPause = (version, coordinated) =>
     !coordinating() || (
@@ -450,6 +460,7 @@ export function createClientRuntime(options) {
     clearManualFallback(true)
     if (env?.sessionId) offersBySession.delete(env.sessionId)
     if (env) suspendedOffers.delete(turnKeyOf(env))
+    if (key !== '') provisionalByAnchor.delete(key)
     clearTimer()
     setAssist({ ...INITIAL_ASSIST, status, reason, sessionId: env?.sessionId ?? '' })
   }
@@ -1240,6 +1251,9 @@ export function createClientRuntime(options) {
     if (wholeSession) {
       completionArm = null
       pendingBySession.delete(sessionId)
+      for (const pk of provisionalByAnchor.keys()) {
+        if (pk.startsWith(`${sessionId}\u0000`)) provisionalByAnchor.delete(pk)
+      }
     }
     offersBySession.delete(sessionId)
     const activeTurnKey = latestEnv !== null ? turnKeyOf(latestEnv) : ''
@@ -1269,6 +1283,29 @@ export function createClientRuntime(options) {
     const next = { ...value, available: true, pauseAvailable: true, pending: false, reason: '' }
     const cachedOffer = next.cachedOffer
     if (Object.prototype.hasOwnProperty.call(next, 'cachedOffer')) delete next.cachedOffer
+    const provisionalOffer = next.provisionalOffer
+    if (Object.prototype.hasOwnProperty.call(next, 'provisionalOffer')) delete next.provisionalOffer
+    if (
+      !value.paused &&
+      value.terminal === '' &&
+      provisionalOffer &&
+      typeof provisionalOffer.text === 'string' &&
+      provisionalOffer.text !== '' &&
+      Array.isArray(provisionalOffer.local) &&
+      provisionalOffer.local.length > 0 &&
+      provisionalOffer.configRevision === configStore.getSnapshot().revision &&
+      provisionalOffer.expiresAt > now() &&
+      latestEnv !== null &&
+      query.anchor !== undefined &&
+      sameAnchor(latestEnv, query.anchor)
+    ) {
+      const pKey = anchorIdentityKey(latestEnv)
+      if (pKey !== '' && !invalidatedAnchors.has(pKey)) {
+        provisionalByAnchor.delete(pKey)
+        provisionalByAnchor.set(pKey, provisionalOffer)
+        while (provisionalByAnchor.size > 20) provisionalByAnchor.delete(provisionalByAnchor.keys().next().value)
+      }
+    }
     const wasStale = now() - lastSessionCheckAt > Math.max(SESSION_FRESH_MS, pollIntervalMs() * 2 + SESSION_RPC_TIMEOUT_MS)
     knownSessionSnapshot = { query, value }
     lastSessionCheckAt = now()
@@ -1563,17 +1600,59 @@ export function createClientRuntime(options) {
     activeRequest = { id, abort }
     const requestedRevision = configStore.getSnapshot().revision
     const anchor = anchorFor(env)
-    setAssist({
-      ...INITIAL_ASSIST,
-      status: 'requesting',
-      sessionId: env.sessionId,
-      turnId: env.turnId,
-      turnKey: tkey,
-      completedEventSeq: env.completedEventSeq,
-      contextRevision: env.contextRevision,
-      offerDraftRev: env.draftRev,
-      configRevision: requestedRevision,
-    })
+    const provKey = trigger === 'auto' ? anchorIdentityKey(env) : ''
+    const provHit = provKey !== '' ? provisionalByAnchor.get(provKey) : undefined
+    if (provHit !== undefined && provHit.expiresAt > now() && provHit.configRevision === requestedRevision && Array.isArray(provHit.local) && provHit.local.length > 0) {
+      const provCandidates = provHit.local.map((e) => e.text).filter((t) => typeof t === 'string' && t !== '')
+      const provSources = provHit.local.map(() => SOURCE_CONTEXT)
+      if (provCandidates.length > 0) {
+        setAssist({
+          ...INITIAL_ASSIST,
+          status: 'offered',
+          provisional: true,
+          upgrading: true,
+          text: provCandidates[0],
+          candidates: provCandidates,
+          sources: provSources,
+          originalIndices: provCandidates.map((_, idx) => idx),
+          candidateIndex: 0,
+          suggestionId: `local-provisional:${tkey}`,
+          expiresAt: provHit.expiresAt,
+          sessionId: env.sessionId,
+          turnId: env.turnId,
+          turnKey: tkey,
+          completedEventSeq: env.completedEventSeq,
+          contextRevision: env.contextRevision,
+          offerDraftRev: env.draftRev,
+          configRevision: requestedRevision,
+          sessionVersion: sessionVersion ?? null,
+        })
+      } else {
+        setAssist({
+          ...INITIAL_ASSIST,
+          status: 'requesting',
+          sessionId: env.sessionId,
+          turnId: env.turnId,
+          turnKey: tkey,
+          completedEventSeq: env.completedEventSeq,
+          contextRevision: env.contextRevision,
+          offerDraftRev: env.draftRev,
+          configRevision: requestedRevision,
+        })
+      }
+    } else {
+      setAssist({
+        ...INITIAL_ASSIST,
+        status: 'requesting',
+        sessionId: env.sessionId,
+        turnId: env.turnId,
+        turnKey: tkey,
+        completedEventSeq: env.completedEventSeq,
+        contextRevision: env.contextRevision,
+        offerDraftRev: env.draftRev,
+        configRevision: requestedRevision,
+      })
+    }
     let body
     try {
       body = await rpc(OPERATION_PREDICT, {
@@ -1680,6 +1759,32 @@ export function createClientRuntime(options) {
       if (replaced !== null && replaced.record.suggestionId !== result.suggestionId) {
         reportOutcome(replaced.record.suggestionId, replaced.record.sessionId, 'closed')
       }
+      const curState = assistStore.getSnapshot()
+      if (curState.status === 'offered' && curState.provisional === true && curState.turnKey === tkey && isProvisionalLocked()) {
+        // Keep the locked provisional choice visible; stash the real model offer for switch-back/resume.
+        setAssist({ upgrading: false })
+        offersBySession.delete(env.sessionId)
+        offersBySession.set(env.sessionId, {
+          record: {
+            text: result.text,
+            candidates: offerRing(result).map((e) => e.text),
+            sources: offerRing(result).map((e) => e.source),
+            candidateIndex: 0,
+            suggestionId: result.suggestionId,
+            expiresAt: result.expiresAt,
+            sessionId: env.sessionId,
+            turnId: env.turnId,
+            turnKey: tkey,
+            completedEventSeq: env.completedEventSeq,
+            contextRevision: env.contextRevision,
+            configRevision: requestedRevision,
+            sessionVersion: body.sessionVersion ?? null,
+            fallback: result.fallback === true,
+          },
+          at: now(),
+        })
+        return
+      }
       showOffer(current, { ...result, sessionVersion: body.sessionVersion })
       return
     }
@@ -1701,6 +1806,11 @@ export function createClientRuntime(options) {
       // V3.2 #1: abstain / stale-context is equally an authoritative invalidation!
       if (result.reason === 'stale-context') {
         invalidateAnchorNow(env, 'abstained', 'stale-context')
+        return
+      }
+      const curAbs = assistStore.getSnapshot()
+      if (curAbs.status === 'offered' && curAbs.provisional === true && isProvisionalLocked()) {
+        setAssist({ upgrading: false })
         return
       }
       endWithoutOffer({ ...INITIAL_ASSIST, status: 'abstained', reason: result.reason, sessionId: env.sessionId }, 'abstain', result.reason)
@@ -1731,6 +1841,11 @@ export function createClientRuntime(options) {
         void requestPrediction(trigger, currentEnv, 1, attempt, intent)
       }, delay)
       timer?.unref?.()
+      return
+    }
+    const curUnav = assistStore.getSnapshot()
+    if (curUnav.status === 'offered' && curUnav.provisional === true && curUnav.turnKey === tkey && ['timeout', 'transport', 'busy'].includes(result.reason)) {
+      setAssist({ upgrading: false })
       return
     }
     endWithoutOffer({
@@ -2327,7 +2442,7 @@ export function createClientRuntime(options) {
       }
     }
     const state = assistStore.getSnapshot()
-    if (state.status === 'offered') {
+    if (state.status === 'offered' && !(state.provisional === true && activeRequest !== null)) {
       const versionOk = !coordinated.available || currentSessionVersion(state.sessionVersion)
       const sameTurnAndContext =
         state.turnKey === turnKeyOf(env) &&
@@ -2342,7 +2457,7 @@ export function createClientRuntime(options) {
       if (!offerMatches(state, env) || !versionOk) clearWork('idle', 'closed')
       return
     }
-    if (state.status === 'requesting' || state.status === 'waiting') {
+    if (state.status === 'requesting' || state.status === 'waiting' || (state.status === 'offered' && state.provisional === true && activeRequest !== null)) {
       const check = eligibility(env)
       const transientSessionRefresh = !check.ok && check.reason === 'session-state-unavailable' && sessionRead !== null
       if (
@@ -2893,6 +3008,22 @@ export function createClientRuntime(options) {
     } else {
       lastAcceptedOffer = null
     }
+    if (typeof offer?.suggestionId === 'string' && offer.suggestionId.startsWith('local-provisional:')) {
+      // Mid-flight accept of provisional preview: cancel upstream LLM immediately (saves tokens) and emit zero model-metric RPCs.
+      abortInflight()
+      addBounded(acceptedTurns, offer.turnKey)
+      suspendedOffers.delete(offer.turnKey)
+      clearTimer()
+      setAssist({
+        ...INITIAL_ASSIST,
+        status: 'accepted',
+        suggestionId: offer.suggestionId,
+        turnKey: offer.turnKey,
+        turnId: offer.turnId ?? '',
+        sessionId: offer.sessionId ?? '',
+      })
+      return
+    }
     if (typeof offer?.suggestionId === 'string' && offer.suggestionId.startsWith('local-undo:')) {
       // Post-undo local adoption: turn is already accepted on Host; never re-emit terminal RPCs.
       clearTimer()
@@ -3054,6 +3185,13 @@ export function createClientRuntime(options) {
       setAssist({ ...INITIAL_ASSIST, status: 'idle', sessionId: state.sessionId, turnKey: state.turnKey, turnId: state.turnId })
       return true
     }
+    if (state.suggestionId.startsWith('local-provisional:')) {
+      abortInflight()
+      addBounded(dismissedTurns, state.turnKey)
+      clearTimer()
+      setAssist({ ...INITIAL_ASSIST, status: 'dismissed', suggestionId: state.suggestionId, turnKey: state.turnKey, turnId: state.turnId, sessionId: state.sessionId })
+      return true
+    }
     if (state.suggestionId.startsWith('local-undo:')) {
       lastAcceptedOffer = null
       clearTimer()
@@ -3189,6 +3327,7 @@ export function createClientRuntime(options) {
     pendingBySession.clear()
     offersBySession.clear()
     suspendedOffers.clear()
+    provisionalByAnchor.clear()
     runningSessions.clear()
     cachePeekedAnchors.clear()
     backgroundRequestedAnchors.clear()
@@ -3243,6 +3382,7 @@ export function createClientRuntime(options) {
     saveConfig,
     sync,
     detachView,
+    setProvisionalInteractionLocked,
     eligibility,
     predictNow,
     stepPreviousCandidate,

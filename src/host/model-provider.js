@@ -245,6 +245,14 @@ export function createModelProvider(deps) {
     let scanClosedAt = -1
     let trailingNonWs = 0
     let trailingTotal = 0
+    // Depth-1 root-key & value-type fail-fast state machine (zero allocation on hot path).
+    // States: 0=after '{' expect key or '}', 1=reading root key, 2=after key expect ':',
+    //         3=after ':' expect value start, 4=reading value, 5=after value expect '}' (reject ',')
+    let rootState = 0
+    let rootKeyBuf = ''
+    let rootKeyIsMulti = false
+    let rootValStart = ''
+    const allowMulti = call.allowMulti === true
     const checkStreamValidity = () => {
       if (text.length > MAX_STREAM_CHARS) return 'output-response-too-large'
       if (!scanStarted) {
@@ -290,9 +298,85 @@ export function createModelProvider(deps) {
         for (; scanPos < text.length; scanPos += 1) {
           const ch = text[scanPos]
           if (scanInStr) {
-            if (scanEsc) { scanEsc = false }
-            else if (ch === '\\') { scanEsc = true }
-            else if (ch === '"') { scanInStr = false }
+            if (scanEsc) {
+              scanEsc = false
+              if (scanDepth === 1 && rootState === 1) {
+                if (rootKeyBuf.length >= 32) return 'output-unexpected-fields'
+                rootKeyBuf += ch
+              }
+            } else if (ch === '\\') {
+              scanEsc = true
+            } else if (ch === '"') {
+              scanInStr = false
+              if (scanDepth === 1 && rootState === 1) {
+                if (rootKeyBuf === 'suggestion') {
+                  rootKeyIsMulti = false
+                } else if (allowMulti && rootKeyBuf === 'suggestions') {
+                  rootKeyIsMulti = true
+                } else {
+                  return 'output-unexpected-fields'
+                }
+                rootState = 2
+              } else if (scanDepth === 1 && rootState === 4 && rootValStart === '"') {
+                rootState = 5
+              }
+            } else if (scanDepth === 1 && rootState === 1) {
+              if (rootKeyBuf.length >= 32) return 'output-unexpected-fields'
+              rootKeyBuf += ch
+            }
+          } else if (scanDepth === 1) {
+            if (rootState === 0) {
+              if (/\s/u.test(ch)) continue
+              if (ch === '"') { scanInStr = true; rootKeyBuf = ''; rootState = 1 }
+              else if (ch === '{') { scanDepth += 1 }
+              else if (ch === '}') { scanDepth = 0; scanClosedAt = scanPos; scanPos += 1; break }
+              else return 'output-invalid-json'
+            } else if (rootState === 2) {
+              if (/\s/u.test(ch)) continue
+              if (ch === ':') rootState = 3
+              else return 'output-invalid-json'
+            } else if (rootState === 3) {
+              if (/\s/u.test(ch)) continue
+              if (rootKeyIsMulti) {
+                if (ch === '[' || ch === 'n') {
+                  rootValStart = ch
+                  rootState = 4
+                } else {
+                  return 'output-suggestion-not-string'
+                }
+              } else {
+                if (ch === '"' || ch === 'n') {
+                  rootValStart = ch
+                  rootState = 4
+                  if (ch === '"') scanInStr = true
+                } else {
+                  return 'output-suggestion-not-string'
+                }
+              }
+            } else if (rootState === 4) {
+              if (ch === '}') {
+                // Closing brace ends scalar null value cleanly (never early-abort {"suggestion":null} before finish/usage).
+                scanDepth = 0
+                scanClosedAt = scanPos
+                scanPos += 1
+                break
+              }
+              if (rootValStart === '[' && ch === ']') {
+                rootState = 5
+              } else if (rootValStart === 'n') {
+                if (ch === ',') return 'output-unexpected-fields'
+                if (/\s/u.test(ch)) rootState = 5
+              } else if (ch === '"') {
+                scanInStr = true
+              } else if (ch === '{') {
+                scanDepth += 1
+              }
+            } else if (rootState === 5) {
+              if (/\s/u.test(ch)) continue
+              if (ch === ',') return 'output-unexpected-fields'
+              if (ch === '}') { scanDepth = 0; scanClosedAt = scanPos; scanPos += 1; break }
+              return 'output-invalid-json'
+            }
           } else if (ch === '"') {
             scanInStr = true
           } else if (ch === '{') {

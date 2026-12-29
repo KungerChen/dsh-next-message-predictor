@@ -17,7 +17,7 @@ test('Wave 16B: lib/client.js shrinks dramatically (< 520 KB) with LZ77 locales 
   const bundle = await readFile(join(process.cwd(), 'lib', 'client.js'), 'utf8')
   const bytes = Buffer.byteLength(bundle, 'utf8')
   assert.ok(bytes < 520_000, `expected lib/client.js < 520 KB, got ${bytes} bytes`)
-  assert.ok(bundle.includes('__lz: 1'), 'LZ77 compressed locales should be emitted')
+  assert.ok(/__lz:\s*[12]/.test(bundle), 'LZ77 compressed locales should be emitted')
   assert.ok(bundle.includes('__nav:'), 'O(1) __nav peek property should be emitted')
 })
 

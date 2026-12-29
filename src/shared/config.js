@@ -16,8 +16,10 @@ export const ROUTE = '/api/next-message-predictor/rpc'
 /** Wire protocol version carried by every request. */
 export const SCHEMA_VERSION = 1
 
+/* @nmp-host-only-start */
 /** Loader entry id this plugin expects; the settings namespace form uses it. */
 export const ENTRY_ID = 'next-message-predictor'
+/* @nmp-host-only-end */
 
 /**
  * Id of this plugin's global panel: the `main` keyed-slot key and the
@@ -356,6 +358,7 @@ export const PINNED_PHRASE_MAX_GRAPHEMES = 40
  * 占很多字节，这个上限让整张列表的写入请求有确定的上界（见 CONFIG_SET_MIN_BODY_BYTES）。
  */
 export const PINNED_PHRASE_MAX_BYTES = 160
+/* @nmp-host-only-start */
 /** 候选环里本地短语（常说的话 + 固定短语）最多几条，跟在模型候选之后。 */
 export const LOCAL_PHRASES_MAX = 5
 /**
@@ -365,6 +368,7 @@ export const LOCAL_PHRASES_MAX = 5
  * 其他操作仍然按 requestBodyLimitBytes。
  */
 export const CONFIG_SET_MIN_BODY_BYTES = 4096
+/* @nmp-host-only-end */
 
 /**
  * Why a phrase cannot be pinned, or '' when it can.
@@ -428,6 +432,7 @@ export function isValidTimeZone(value) {
   }
 }
 
+/* @nmp-host-only-start */
 /** Resolve the host system IANA time zone (fallback UTC). */
 export function resolveSystemTimeZone() {
   try {
@@ -438,6 +443,7 @@ export function resolveSystemTimeZone() {
   }
   return 'UTC'
 }
+/* @nmp-host-only-end */
 
 /**
  * Coerce and validate a candidate config value.

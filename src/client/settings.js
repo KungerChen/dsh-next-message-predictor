@@ -33,6 +33,7 @@ import { PRESETS, PRESET_IDS, RECOMMENDED_PRESET, RECOMMENDED_ROUTE, matchPreset
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { NMP_LANGUAGE_NAMES, nmpBracket } from './i18n.js'
 import { nmpCodeLabel } from './labels.js'
+import { NMP_CSS_BD, NMP_CSS_BG1, NMP_CSS_FG1, NMP_CSS_FG2, NMP_CSS_FG3, NMP_CSS_HOV, NMP_CSS_CAP } from './overlay.js'
 
 /** Subscribe to a tiny store with the current snapshot. */
 function useStoreSettings(react, store) {
@@ -45,9 +46,9 @@ const FIELD_STYLE = {
   height: '34px',
   padding: '0 10px',
   borderRadius: 'var(--dsw-radius-md, 8px)',
-  border: '1px solid var(--dsw-alias-border-l2)',
-  background: 'var(--dsw-alias-bg-layer-1)',
-  color: 'var(--dsw-alias-label-primary)',
+  border: '1px solid ' + NMP_CSS_BD,
+  background: NMP_CSS_BG1,
+  color: NMP_CSS_FG1,
   fontFamily: 'inherit',
   fontSize: '13px',
   lineHeight: '20px',
@@ -59,16 +60,17 @@ const CARD_STYLE = {
   gap: '12px',
   padding: '14px 16px',
   borderRadius: '12px',
-  border: '1px solid var(--dsw-alias-border-l2)',
+  border: '1px solid ' + NMP_CSS_BD,
   background: 'var(--dsw-alias-bg-layer-2)',
 }
 
-const NMP_TITLE_STYLE = { fontSize: '14px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' }
-const NMP_ROW_TITLE_STYLE = { fontSize: '13px', lineHeight: '20px', color: 'var(--dsw-alias-label-primary)' }
-const NMP_HINT_STYLE = { fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' }
-const NMP_GROUP_STYLE = { fontSize: '12px', fontWeight: 600, letterSpacing: '0.02em', color: 'var(--dsw-alias-label-secondary)' }
-const NMP_LABEL_STYLE = { display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' }
-const NMP_DIVIDER = '1px solid var(--dsw-alias-border-l2)'
+const NMP_TITLE_STYLE = { fontSize: '14px', fontWeight: 600, color: NMP_CSS_FG1 }
+const NMP_ROW_TITLE_STYLE = { fontSize: '13px', lineHeight: '20px', color: NMP_CSS_FG1 }
+const NMP_HINT_STYLE = { fontSize: '12px', lineHeight: '18px', color: NMP_CSS_FG3 }
+const NMP_GROUP_STYLE = { fontSize: '12px', fontWeight: 600, letterSpacing: '0.02em', color: NMP_CSS_FG2 }
+const NMP_LABEL_STYLE = { display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', color: NMP_CSS_FG2 }
+const nmpRowStyle = (gap, extra) => ({ display: 'flex', alignItems: 'center', gap, ...extra })
+const NMP_DIVIDER = '1px solid ' + NMP_CSS_BD
 const NMP_DANGER = 'var(--dsw-alias-accent-danger, #e5484d)'
 const NMP_WARNING = 'var(--dsw-alias-accent-warning, #c77700)'
 const NMP_ACCENT = 'var(--dsw-alias-accent-primary, #4d6bfe)'
@@ -78,10 +80,10 @@ const NMP_KBD_STYLE = {
   minWidth: '18px',
   textAlign: 'center',
   borderRadius: '5px',
-  border: '1px solid var(--dsw-alias-border-l2)',
+  border: '1px solid ' + NMP_CSS_BD,
   borderBottomWidth: '2px',
-  background: 'var(--dsw-alias-bg-layer-1)',
-  color: 'var(--dsw-alias-label-secondary)',
+  background: NMP_CSS_BG1,
+  color: NMP_CSS_FG2,
   fontFamily: 'var(--ds-font-family-code, monospace)',
   fontSize: '11px',
   lineHeight: '18px',
@@ -276,8 +278,8 @@ function createHelpComponent(react) {
           height: '15px',
           marginLeft: '6px',
           borderRadius: '50%',
-          border: `1px solid ${open ? NMP_ACCENT : 'var(--dsw-alias-border-l2)'}`,
-          color: open ? NMP_ACCENT : 'var(--dsw-alias-label-tertiary)',
+          border: `1px solid ${open ? NMP_ACCENT : NMP_CSS_BD}`,
+          color: open ? NMP_ACCENT : NMP_CSS_FG3,
           fontSize: '10px',
           lineHeight: 1,
           fontWeight: 600,
@@ -302,10 +304,10 @@ function createHelpComponent(react) {
                 maxWidth: 'min(300px, calc(100vw - 32px))',
                 padding: '8px 10px',
                 borderRadius: '8px',
-                border: '1px solid var(--dsw-alias-border-l2)',
-                background: 'var(--dsw-alias-bg-layer-1)',
+                border: '1px solid ' + NMP_CSS_BD,
+                background: NMP_CSS_BG1,
                 boxShadow: '0 6px 20px rgba(0, 0, 0, 0.16)',
-                color: 'var(--dsw-alias-label-secondary)',
+                color: NMP_CSS_FG2,
                 fontSize: '12px',
                 lineHeight: '18px',
                 fontWeight: 400,
@@ -410,7 +412,7 @@ export function createSettingsComponent(react, runtime, t) {
         { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
         h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' } },
           h('div', { style: NMP_HINT_STYLE }, t('settings.diagnosticsHint')),
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flex: 'none' } },
+          h('div', { style: nmpRowStyle('6px', { flex: 'none' }) },
             h('button', {
               type: 'button',
               'data-nmp-setting': 'copyDiagnostics',
@@ -441,7 +443,7 @@ export function createSettingsComponent(react, runtime, t) {
         ),
         h(
           'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)', fontFamily: 'var(--ds-font-family-code, monospace)', overflowWrap: 'anywhere' } },
+          { style: { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px', lineHeight: '18px', color: NMP_CSS_FG3, fontFamily: 'var(--ds-font-family-code, monospace)', overflowWrap: 'anywhere' } },
           diagLines.map((line, index) => h('div', { key: index }, line)),
         ),
       ),
@@ -910,7 +912,7 @@ export function createSettingsComponent(react, runtime, t) {
         t(`settings.${field}`),
         h(
           'div',
-          { style: { display: 'flex', alignItems: 'center', gap: '6px', flex: 'none' } },
+          { style: nmpRowStyle('6px', { flex: 'none' }) },
           h('input', {
             type: 'number',
             min: limits.min,
@@ -918,7 +920,7 @@ export function createSettingsComponent(react, runtime, t) {
             step: limits.step,
             'data-nmp-setting': field,
             'aria-label': t(`settings.${field}`),
-            style: { ...FIELD_STYLE, width: '112px', border: `1px solid ${error !== '' ? NMP_DANGER : risky ? NMP_WARNING : 'var(--dsw-alias-border-l2)'}` },
+            style: { ...FIELD_STYLE, width: '112px', border: `1px solid ${error !== '' ? NMP_DANGER : risky ? NMP_WARNING : NMP_CSS_BD}` },
             value: drafts[field] === undefined ? String(config[field]) : drafts[field],
             disabled: busy,
             onChange: (event) => {
@@ -993,7 +995,7 @@ export function createSettingsComponent(react, runtime, t) {
           h(
             'div',
             { style: { display: 'flex', alignItems: 'baseline', gap: '8px', minWidth: 0 } },
-            h('h2', { style: { margin: 0, fontSize: '18px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, t('settings.title')),
+            h('h2', { style: { margin: 0, fontSize: '18px', fontWeight: 600, color: NMP_CSS_FG1 } }, t('settings.title')),
             h(
               'span',
               {
@@ -1003,8 +1005,8 @@ export function createSettingsComponent(react, runtime, t) {
                 style: {
                   padding: '0 7px',
                   borderRadius: '9px',
-                  border: `1px solid ${versionMismatch ? NMP_WARNING : 'var(--dsw-alias-border-l2)'}`,
-                  color: versionMismatch ? NMP_WARNING : 'var(--dsw-alias-label-tertiary)',
+                  border: `1px solid ${versionMismatch ? NMP_WARNING : NMP_CSS_BD}`,
+                  color: versionMismatch ? NMP_WARNING : NMP_CSS_FG3,
                   fontFamily: 'var(--ds-font-family-code, monospace)',
                   fontSize: '11px',
                   lineHeight: '18px',
@@ -1042,7 +1044,7 @@ export function createSettingsComponent(react, runtime, t) {
               )
             : null,
         ),
-        h('p', { style: { margin: 0, fontSize: '13px', lineHeight: '20px', color: 'var(--dsw-alias-label-tertiary)' } }, t('settings.desc')),
+        h('p', { style: { margin: 0, fontSize: '13px', lineHeight: '20px', color: NMP_CSS_FG3 } }, t('settings.desc')),
         versionMismatch
           ? h(
               'p',
@@ -1052,7 +1054,7 @@ export function createSettingsComponent(react, runtime, t) {
           : null,
         updateNote !== '' ? h('p', {
           'data-nmp-setting': 'localUpdateResult', role: 'status',
-          style: { margin: 0, fontSize: '12px', lineHeight: '18px', color: update.phase === 'failed' ? NMP_WARNING : 'var(--dsw-alias-label-secondary)' },
+          style: { margin: 0, fontSize: '12px', lineHeight: '18px', color: update.phase === 'failed' ? NMP_WARNING : NMP_CSS_FG2 },
         }, t(`settings.${updateNote}`)) : null,
         buildNote !== '' && update.phase !== 'checking' && !(update.phase === 'failed' && update.failure === 'restart-required') ? h('div', {
           'data-nmp-setting': 'localBuild', style: { ...NMP_HINT_STYLE, display: 'flex', flexDirection: 'column', gap: '6px' },
@@ -1070,7 +1072,7 @@ export function createSettingsComponent(react, runtime, t) {
     )
 
     if (configState.ready !== true) {
-      rows.push(h('div', { style: { ...CARD_STYLE, fontSize: '13px', color: 'var(--dsw-alias-label-tertiary)' } }, t('settings.loading')))
+      rows.push(h('div', { style: { ...CARD_STYLE, fontSize: '13px', color: NMP_CSS_FG3 } }, t('settings.loading')))
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px', maxWidth: '720px' } }, rows)
     }
 
@@ -1103,8 +1105,8 @@ export function createSettingsComponent(react, runtime, t) {
               padding: '8px 12px',
               borderRadius: '8px',
               fontSize: '13px',
-              border: `1px solid ${message.ok ? 'var(--dsw-alias-border-l2)' : NMP_DANGER}`,
-              color: message.ok ? 'var(--dsw-alias-label-secondary)' : NMP_DANGER,
+              border: `1px solid ${message.ok ? NMP_CSS_BD : NMP_DANGER}`,
+              color: message.ok ? NMP_CSS_FG2 : NMP_DANGER,
             },
           },
           h('span', { style: { minWidth: 0, overflowWrap: 'anywhere' } }, message.text),
@@ -1205,7 +1207,7 @@ export function createSettingsComponent(react, runtime, t) {
           t('settings.shortcut'),
           h(
             'div',
-            { style: { display: 'flex', alignItems: 'center', gap: '8px', flex: 'none' } },
+            { style: nmpRowStyle('8px', { flex: 'none' }) },
             !recording && !isDefaultShortcut
               ? h(
                   'button',
@@ -1214,7 +1216,7 @@ export function createSettingsComponent(react, runtime, t) {
                     'data-nmp-setting': 'shortcutReset',
                     disabled: busy || !enabled,
                     onClick: () => toggle('predictShortcut', DEFAULT_PREDICT_SHORTCUT, 'settings.shortcutSaved'),
-                    style: { ...buttonStyle(busy || !enabled), border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', padding: '0 4px' },
+                    style: { ...buttonStyle(busy || !enabled), border: 'none', background: 'transparent', color: NMP_CSS_FG3, padding: '0 4px' },
                   },
                   t('settings.shortcutReset'),
                 )
@@ -1231,8 +1233,8 @@ export function createSettingsComponent(react, runtime, t) {
                   ...buttonStyle(busy || !enabled),
                   minWidth: '96px',
                   fontFamily: recording ? 'inherit' : 'var(--ds-font-family-code, monospace)',
-                  border: `1px solid ${recording ? NMP_ACCENT : 'var(--dsw-alias-border-l2)'}`,
-                  color: recording ? NMP_ACCENT : 'var(--dsw-alias-label-primary)',
+                  border: `1px solid ${recording ? NMP_ACCENT : NMP_CSS_BD}`,
+                  color: recording ? NMP_ACCENT : NMP_CSS_FG1,
                 },
               },
               recording ? t('settings.shortcutPress') : keyLabel,
@@ -1328,10 +1330,10 @@ export function createSettingsComponent(react, runtime, t) {
                   minWidth: 0,
                   padding: '10px 12px',
                   borderRadius: '10px',
-                  border: `1px solid ${active ? NMP_ACCENT : 'var(--dsw-alias-border-l2)'}`,
+                  border: `1px solid ${active ? NMP_ACCENT : NMP_CSS_BD}`,
                   boxShadow: active ? `inset 0 0 0 1px ${NMP_ACCENT}` : 'none',
-                  background: 'var(--dsw-alias-bg-layer-1)',
-                  color: 'var(--dsw-alias-label-primary)',
+                  background: NMP_CSS_BG1,
+                  color: NMP_CSS_FG1,
                   fontFamily: 'inherit',
                   textAlign: 'left',
                   cursor: busy ? 'default' : active ? 'default' : 'pointer',
@@ -1351,7 +1353,7 @@ export function createSettingsComponent(react, runtime, t) {
                 ),
                 active ? h('span', { style: { fontSize: '11px', lineHeight: '18px', color: NMP_ACCENT, whiteSpace: 'nowrap' } }, t('preset.inUse')) : null,
               ),
-              h('span', { style: { ...NMP_HINT_STYLE, color: 'var(--dsw-alias-label-secondary)' } }, tk(`preset.${id}.desc`)),
+              h('span', { style: { ...NMP_HINT_STYLE, color: NMP_CSS_FG2 } }, tk(`preset.${id}.desc`)),
               h('span', { style: NMP_HINT_STYLE }, presetFacts(id)),
             )
           }),
@@ -1569,7 +1571,7 @@ export function createSettingsComponent(react, runtime, t) {
           'data-nmp-setting': 'pinnedInput',
           'aria-label': t('settings.pinned'),
           placeholder: t('settings.pinnedPlaceholder'),
-          style: { ...FIELD_STYLE, border: `1px solid ${pinnedError !== '' ? NMP_DANGER : 'var(--dsw-alias-border-l2)'}` },
+          style: { ...FIELD_STYLE, border: `1px solid ${pinnedError !== '' ? NMP_DANGER : NMP_CSS_BD}` },
           value: pinnedText,
           maxLength: 200,
           disabled: busy,
@@ -1591,7 +1593,7 @@ export function createSettingsComponent(react, runtime, t) {
       ),
       h(
         'div',
-        { 'data-nmp-setting': 'pinnedMacros', style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+        { 'data-nmp-setting': 'pinnedMacros', style: nmpRowStyle('6px', { flexWrap: 'wrap' }) },
         h('span', { style: { ...NMP_HINT_STYLE, fontSize: '11px' } }, t('settings.pinnedMacroHint')),
         ['{cmd}', '{file}', '{error}'].map((token) =>
           h('button', {
@@ -1613,7 +1615,7 @@ export function createSettingsComponent(react, runtime, t) {
       ),
       h(
         'div',
-        { 'data-nmp-setting': 'pinnedPacks', style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+        { 'data-nmp-setting': 'pinnedPacks', style: nmpRowStyle('6px', { flexWrap: 'wrap' }) },
         h('span', { style: { ...NMP_HINT_STYLE, fontSize: '11px' } }, t('settings.pinnedPacksLabel')),
         h('button', {
           type: 'button',
@@ -1657,7 +1659,7 @@ export function createSettingsComponent(react, runtime, t) {
             pinnedList.map((text, index) =>
               h(
                 'div',
-                { key: `${index}:${text}`, role: 'listitem', 'data-nmp-pinned-row': String(index), style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+                { key: `${index}:${text}`, role: 'listitem', 'data-nmp-pinned-row': String(index), style: nmpRowStyle('6px') },
                 editingPinnedIdx === index
                   ? h('input', {
                       type: 'text',
@@ -1687,7 +1689,7 @@ export function createSettingsComponent(react, runtime, t) {
                   : h('span', {
                       'data-nmp-pinned-text': String(index),
                       onClick: () => startEditPinned(index),
-                      style: { flex: 1, minWidth: 0, fontSize: '13px', lineHeight: '20px', color: 'var(--dsw-alias-label-primary)', overflowWrap: 'anywhere', cursor: busy ? 'default' : 'text' },
+                      style: { flex: 1, minWidth: 0, fontSize: '13px', lineHeight: '20px', color: NMP_CSS_FG1, overflowWrap: 'anywhere', cursor: busy ? 'default' : 'text' },
                     }, text),
                 pinnedButton('data-nmp-pinned-up', index, '↑', t('settings.pinnedUp'), busy || index === 0, () => movePinned(index, -1)),
                 pinnedButton('data-nmp-pinned-down', index, '↓', t('settings.pinnedDown'), busy || index === pinnedList.length - 1, () => movePinned(index, 1)),
@@ -1845,7 +1847,7 @@ export function createSettingsComponent(react, runtime, t) {
                     padding: '6px 10px',
                     borderRadius: '6px',
                     border: `1px solid ${ok ? (isFallback ? NMP_WARNING : NMP_ACCENT) : NMP_DANGER}`,
-                    color: ok ? (isFallback ? NMP_WARNING : 'var(--dsw-alias-label-secondary)') : NMP_DANGER,
+                    color: ok ? (isFallback ? NMP_WARNING : NMP_CSS_FG2) : NMP_DANGER,
                     overflowWrap: 'anywhere',
                   },
                 },
@@ -1929,16 +1931,16 @@ export function createSettingsComponent(react, runtime, t) {
             minWidth: 0,
             padding: '8px 10px',
             borderRadius: '8px',
-            border: '1px solid var(--dsw-alias-border-l2)',
+            border: '1px solid ' + NMP_CSS_BD,
             background: 'var(--dsw-alias-bg-layer-2, transparent)',
             display: 'flex',
             flexDirection: 'column',
             gap: '2px',
           },
         },
-        h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, label),
-        h('div', { style: { fontSize: '16px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)', lineHeight: '22px' } }, value),
-        sub ? h('div', { style: { fontSize: '10px', color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, sub) : null,
+        h('div', { style: { fontSize: '11px', color: NMP_CSS_FG3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, label),
+        h('div', { style: { fontSize: '16px', fontWeight: 600, color: NMP_CSS_FG1, lineHeight: '22px' } }, value),
+        sub ? h('div', { style: { fontSize: '10px', color: NMP_CSS_FG2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, sub) : null,
       )
       const maxDayReqs = Math.max(1, ...days.map((d) => Number(d.requests) || 0))
       const dayBars = days.length > 0
@@ -1958,7 +1960,7 @@ export function createSettingsComponent(react, runtime, t) {
                   width: '100%',
                   height: `${pctH}%`,
                   borderRadius: '3px 3px 1px 1px',
-                  background: reqs > 0 ? NMP_ACCENT : 'var(--dsw-alias-border-l2)',
+                  background: reqs > 0 ? NMP_ACCENT : NMP_CSS_BD,
                   opacity: reqs > 0 ? 0.85 : 0.4,
                 },
               }))
@@ -2046,7 +2048,7 @@ export function createSettingsComponent(react, runtime, t) {
         'aria-valuemin': 0,
         'aria-valuemax': 100,
         title: `${label}: ${valueText}`,
-        style: { flex: 1, height: '4px', borderRadius: '2px', background: 'var(--dsw-alias-border-l2)', overflow: 'hidden' },
+        style: { flex: 1, height: '4px', borderRadius: '2px', background: NMP_CSS_BD, overflow: 'hidden' },
       }, h('div', { style: { width: `${p}%`, height: '100%', background: barColor(p), transition: 'width 150ms ease' } }))
       resultRows.push([
         t('settings.budgetToday'),
@@ -2117,15 +2119,15 @@ export function createSettingsComponent(react, runtime, t) {
           ) : null,
         ) : null,
         message?.scope === 'ledger' ? h('div', {
-          role: 'status', style: { ...NMP_HINT_STYLE, overflowWrap: 'anywhere', color: message.ok ? 'var(--dsw-alias-label-primary)' : NMP_DANGER },
+          role: 'status', style: { ...NMP_HINT_STYLE, overflowWrap: 'anywhere', color: message.ok ? NMP_CSS_FG1 : NMP_DANGER },
         }, message.text) : null,
         resultRows.length > 0
           ? h(
               'div',
               { 'data-nmp-setting': 'results', style: { display: 'grid', gridTemplateColumns: 'minmax(110px, max-content) 1fr', columnGap: '16px', rowGap: '6px', fontSize: '13px', lineHeight: '20px' } },
               resultRows.flatMap(([label, value], index) => [
-                h('div', { key: `l${index}`, style: { color: 'var(--dsw-alias-label-tertiary)' } }, label),
-                h('div', { key: `v${index}`, style: { color: 'var(--dsw-alias-label-primary)' } }, value),
+                h('div', { key: `l${index}`, style: { color: NMP_CSS_FG3 } }, label),
+                h('div', { key: `v${index}`, style: { color: NMP_CSS_FG1 } }, value),
               ]),
             )
           : null,
@@ -2221,7 +2223,7 @@ export function createSettingsComponent(react, runtime, t) {
                       setConfirmRedact(false)
                     }
                   },
-                  style: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '10px 12px', borderRadius: '8px', border: `1px solid ${NMP_DANGER}`, fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
+                  style: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '10px 12px', borderRadius: '8px', border: `1px solid ${NMP_DANGER}`, fontSize: '12px', lineHeight: '18px', color: NMP_CSS_FG2 },
                 },
                 h('div', { id: 'nmp-redact-confirm-title', style: { color: NMP_DANGER, fontWeight: 600 } }, t('settings.redactConfirmTitle')),
                 h('div', null, t('settings.redactConfirmBody')),
@@ -2284,7 +2286,7 @@ export function createSettingsComponent(react, runtime, t) {
                       fontSize: '11px',
                       lineHeight: '16px',
                       border: `1px solid ${ok ? NMP_ACCENT : NMP_WARNING}`,
-                      color: ok ? 'var(--dsw-alias-label-secondary)' : NMP_WARNING,
+                      color: ok ? NMP_CSS_FG2 : NMP_WARNING,
                     },
                   },
                   `${ok ? '✓' : '✗'} ${t(labelKey)}`,
@@ -2316,7 +2318,7 @@ export function createSettingsComponent(react, runtime, t) {
                       setConfirmMainPrefix(false)
                     }
                   },
-                  style: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '10px 12px', borderRadius: '8px', border: `1px solid ${NMP_DANGER}`, fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
+                  style: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '10px 12px', borderRadius: '8px', border: `1px solid ${NMP_DANGER}`, fontSize: '12px', lineHeight: '18px', color: NMP_CSS_FG2 },
                 },
                 h('div', { id: 'nmp-main-prefix-confirm-title', style: { color: NMP_DANGER, fontWeight: 600 } }, t('settings.mainPrefixConfirmTitle')),
                 h('div', null, t('settings.mainPrefixConfirmBody')),
@@ -2423,7 +2425,7 @@ export function createPanelComponent(react, Section) {
           overflowY: 'auto',
           // Clear the window controls where the frame does not already do so (macOS).
           padding: 'max(28px, calc(var(--dsh-frame-top-clearance, 0px) - var(--dsh-frame-chrome-top, 0px) + 12px)) clamp(20px, 4vw, 48px) 40px',
-          color: 'var(--dsw-alias-label-primary)',
+          color: NMP_CSS_FG1,
         },
       },
       h('div', { style: { maxWidth: '720px', margin: '0 auto' } }, h(Section, null)),
@@ -2453,7 +2455,7 @@ function nmpSwitch(h, options) {
         border: 'none',
         borderRadius: '11px',
         cursor: disabled ? 'default' : 'pointer',
-        background: checked ? NMP_ACCENT : 'var(--dsw-alias-border-l2)',
+        background: checked ? NMP_ACCENT : NMP_CSS_BD,
         transition: 'background 120ms ease',
       },
     },
@@ -2494,9 +2496,9 @@ function buttonStyle(busy) {
     height: '30px',
     padding: '0 12px',
     borderRadius: 'var(--dsw-radius-sm, 6px)',
-    border: '1px solid var(--dsw-alias-border-l2)',
-    background: 'var(--dsw-alias-bg-layer-1)',
-    color: 'var(--dsw-alias-label-primary)',
+    border: '1px solid ' + NMP_CSS_BD,
+    background: NMP_CSS_BG1,
+    color: NMP_CSS_FG1,
     fontFamily: 'inherit',
     fontSize: '13px',
     cursor: busy ? 'default' : 'pointer',

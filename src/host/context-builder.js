@@ -1457,7 +1457,18 @@ function clampInt(value, min, max, fallback) {
 
 function textFingerprint(text) {
   if (typeof text !== 'string') return ''
-  return createHash('sha256').update(text).digest('hex').slice(0, 16)
+  // Pure in-RAM prefix-change detector (not a privacy boundary): dual 32-bit FNV-1a + length avoids OpenSSL SHA-256 overhead.
+  const len = text.length
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let i = 0; i < len; i += 1) {
+    const c = text.charCodeAt(i)
+    h1 ^= c
+    h1 = Math.imul(h1, 0x01000193)
+    h2 ^= (c + i)
+    h2 = Math.imul(h2, 0x85ebca6b)
+  }
+  return `${len}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`
 }
 
 function buildExcerptPrefixConfigKey(params) {
@@ -1506,13 +1517,24 @@ export function trimMessages(messages, limits) {
   const turns = splitTurns(list)
   const clipRaw = strategy === 'enhanced' ? smartTruncateText : truncateText
   const clipCache = new Map()
+  let clipCacheCount = 0
   const clip = (text, maxGraphemes, headRatio) => {
-    const key = `${maxGraphemes}\u0000${headRatio}\u0000${text}`
-    let hit = clipCache.get(key)
-    if (hit !== undefined) return hit
-    hit = clipRaw(text, maxGraphemes, headRatio)
-    if (clipCache.size < 256) clipCache.set(key, hit)
-    return hit
+    const innerKey = maxGraphemes * 16 + headRatio
+    let byLimit = clipCache.get(text)
+    if (byLimit !== undefined) {
+      const hit = byLimit.get(innerKey)
+      if (hit !== undefined) return hit
+    }
+    const res = clipRaw(text, maxGraphemes, headRatio)
+    if (clipCacheCount < 256) {
+      if (byLimit === undefined) {
+        byLimit = new Map()
+        clipCache.set(text, byLimit)
+      }
+      byLimit.set(innerKey, res)
+      clipCacheCount += 1
+    }
+    return res
   }
   const prefixAnchorOpt = limits?.prefixAnchor && typeof limits.prefixAnchor === 'object' ? limits.prefixAnchor : null
   const strideTurns = clampInt(prefixAnchorOpt?.strideTurns, 1, 6, 3)
@@ -1590,20 +1612,27 @@ export function trimMessages(messages, limits) {
   const asstPrefixParts = countTokenParts(isEnInput ? '[Assistant] ' : '[助手] ')
   const newline2Parts = countTokenParts('\n\n')
   const getMsgStats = (role, text) => {
-    const key = `${role}\0${text}`
-    let stats = msgStatsCache.get(key)
-    if (stats !== undefined) return stats
+    let byRole = msgStatsCache.get(text)
+    const roleBit = role === 'assistant' ? 1 : 0
+    if (byRole !== undefined) {
+      const cached = byRole.get(roleBit)
+      if (cached !== undefined) return cached
+    }
     const escaped = text.includes('[')
       ? text.replace(isEnInput ? ESC_EN_ROLE_RE : ESC_ZH_ROLE_RE, '$1［$2］')
       : text
     const p = countTokenParts(escaped)
-    const rp = role === 'assistant' ? asstPrefixParts : userPrefixParts
-    stats = {
+    const rp = roleBit === 1 ? asstPrefixParts : userPrefixParts
+    const stats = {
       codePoints: countCodePoints(text),
       cjk: rp.cjk + p.cjk + newline2Parts.cjk,
       other: rp.other + p.other + newline2Parts.other,
     }
-    msgStatsCache.set(key, stats)
+    if (byRole === undefined) {
+      byRole = new Map()
+      msgStatsCache.set(text, byRole)
+    }
+    byRole.set(roleBit, stats)
     return stats
   }
 
@@ -1626,6 +1655,8 @@ export function trimMessages(messages, limits) {
       estimatedTokens: sysTokens + messageTokens + 24,
       messageTokens,
       codePoints,
+      cjk,
+      other,
       userMessages,
     }
   }
@@ -1893,6 +1924,9 @@ export function trimMessages(messages, limits) {
 
     // 2) 更早的用户消息：enhanced 优先保住首轮总目标/持续限制（i === 0）与最新有效限制/解禁/决策轮（由近到远，至少预留 1 条紧邻上轮保证连贯）。
     let currentMeasured = measureFast(current)
+    let runCjk = currentMeasured.cjk
+    let runOther = currentMeasured.other
+    let runCount = current.length
     let usedCodePoints = currentMeasured.codePoints
     let usedTokens = currentMeasured.estimatedTokens
     if (plan.includeEarlierUsers) {
@@ -1964,17 +1998,18 @@ export function trimMessages(messages, limits) {
           ? { text: prevTurn0Entry.userClip, truncated: prevTurn0Entry.userClip.includes(TRUNCATION_MARKER) }
           : clip(turns[i].user, scaled, 0.4)
         const st = getMsgStats('user', clipped.text)
-        if (usedCodePoints + st.codePoints > effMaxCP) continue
-        if (usedTokens + Math.floor(st.cjk * 1.05 + st.other / 3.6) > effMaxTok) continue
+        const nextCP = usedCodePoints + (clipped.text === '' ? 0 : st.codePoints)
+        const nextCjk = runCjk + (clipped.text === '' ? 0 : st.cjk)
+        const nextOther = runOther + (clipped.text === '' ? 0 : st.other)
+        const nextMsgTok = Math.ceil(nextCjk * 1.05 + nextOther / 3.6 + 4)
+        const nextTok = sysTokens + nextMsgTok + 24
+        if (nextCP > effMaxCP || nextTok > effMaxTok || nextTok > targetTokens || runCount + 1 > maxMessages) continue
         users.set(i, clipped.text)
-        const candidate = flatten(users, assistants)
-        const measured = measureFast(candidate)
-        if (!withinLimits(candidate, measured) || measured.estimatedTokens > effMaxTok || measured.codePoints > effMaxCP) {
-          users.delete(i)
-          continue
-        }
-        usedCodePoints = measured.codePoints
-        usedTokens = measured.estimatedTokens
+        runCjk = nextCjk
+        runOther = nextOther
+        runCount += 1
+        usedCodePoints = nextCP
+        usedTokens = nextTok
         added += 1
         if (clipped.truncated) truncated = true
       }
@@ -2005,23 +2040,23 @@ export function trimMessages(messages, limits) {
       if (text === null) continue
       const clipped = clip(text, earlierAssistantChars, finalHeadRatio)
       const st = getMsgStats('assistant', clipped.text)
-      if (usedCodePoints + st.codePoints > secondaryMaxCodePoints || usedTokens + Math.floor(st.cjk * 1.05 + st.other / 3.6) > secondaryTokenLimit) {
+      const nextCP = usedCodePoints + (clipped.text === '' ? 0 : st.codePoints)
+      const nextCjk = runCjk + (clipped.text === '' ? 0 : st.cjk)
+      const nextOther = runOther + (clipped.text === '' ? 0 : st.other)
+      const nextMsgTok = Math.ceil(nextCjk * 1.05 + nextOther / 3.6 + 4)
+      const nextTok = sysTokens + nextMsgTok + 24
+      if (nextCP > secondaryMaxCodePoints || nextTok > secondaryTokenLimit || nextTok > targetTokens || runCount + 1 > maxMessages) {
         consecutiveSkips += 1
         if (consecutiveSkips >= 4) break
         continue
       }
       assistants.set(i, clipped.text)
-      const candidate = flatten(users, assistants)
-      const measured = measureFast(candidate)
-      if (!withinLimits(candidate, measured) || measured.estimatedTokens > secondaryTokenLimit || measured.codePoints > secondaryMaxCodePoints) {
-        assistants.delete(i)
-        consecutiveSkips += 1
-        if (consecutiveSkips >= 4) break
-        continue
-      }
       consecutiveSkips = 0
-      usedCodePoints = measured.codePoints
-      usedTokens = measured.estimatedTokens
+      runCjk = nextCjk
+      runOther = nextOther
+      runCount += 1
+      usedCodePoints = nextCP
+      usedTokens = nextTok
       if (clipped.truncated) truncated = true
     }
 
@@ -2185,16 +2220,19 @@ export function summarizeTurn(events, turnNumber, options = {}) {
   const liveResults = options.liveToolResults instanceof Map ? options.liveToolResults : null
 
   const list = Array.isArray(events) ? events : []
+  const endBound = Number.isInteger(options.endIndex) && options.endIndex >= 0
+    ? Math.min(list.length, options.endIndex + 1)
+    : list.length
   // Scope to the latest turn/start for turnNumber so rewound/re-run turns never double-count earlier attempts.
   let startIndex = 0
-  for (let i = list.length - 1; i >= 0; i -= 1) {
+  for (let i = endBound - 1; i >= 0; i -= 1) {
     const ev = list[i]
     if (ev?.type === 'turn/start' && ev?.data?.turn === turnNumber) {
       startIndex = i
       break
     }
   }
-  for (let i = startIndex; i < list.length; i += 1) {
+  for (let i = startIndex; i < endBound; i += 1) {
     const event = list[i]
     if (event === null || typeof event !== 'object') continue
     if (event.type === 'tool/call') {
@@ -2664,7 +2702,14 @@ export function createSessionContextReader(options) {
       return { ok: false, reason: 'unverified-completion' }
     }
     const events = Array.isArray(snapshot?.events) ? snapshot.events : []
-    const endIndex = events.findIndex((event) => event !== null && typeof event === 'object' && event.seq === seq && event.type === 'turn/end')
+    let endIndex = -1
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const event = events[i]
+      if (event !== null && typeof event === 'object' && event.seq === seq && event.type === 'turn/end') {
+        endIndex = i
+        break
+      }
+    }
     if (endIndex < 0) return { ok: false, reason: 'turn-not-completed' }
     const end = events[endIndex]
     if (end.data?.reason?.kind !== 'completed' || end.data?.turn !== Number(turnId[1])) {
@@ -2674,7 +2719,7 @@ export function createSessionContextReader(options) {
       if (isInvalidatingEvent(events[index])) return { ok: false, reason: 'stale-context' }
     }
     if (!isCurrent()) return { ok: false, reason: 'stale-context' }
-    const turnStats = summarizeTurn(events.slice(0, endIndex + 1), Number(turnId[1]), { liveToolResults: liveState?.liveToolResults })
+    const turnStats = summarizeTurn(events, Number(turnId[1]), { endIndex, liveToolResults: liveState?.liveToolResults })
     return {
       ok: true,
       turn: Number(turnId[1]),
@@ -2911,8 +2956,7 @@ export function createSessionContextReader(options) {
           const log = await sessionQuery.readSession(anchor.sessionId)
           if (Array.isArray(log?.events)) {
             const endIdx = log.events.findIndex((ev) => ev?.seq === anchor.completedEventSeq && ev?.type === 'turn/end')
-            const scoped = endIdx >= 0 ? log.events.slice(0, endIdx + 1) : log.events
-            stats = summarizeTurn(scoped, verified.turn, { liveToolResults: liveState?.liveToolResults })
+            stats = summarizeTurn(log.events, verified.turn, { ...(endIdx >= 0 ? { endIndex: endIdx } : {}), liveToolResults: liveState?.liveToolResults })
           }
         } catch {
           stats = null
@@ -3063,10 +3107,14 @@ export function createSessionContextReader(options) {
           }
         }
       }
-      // Zero-LLM User Style Fingerprint (language-aware: English uses word count, CJK uses char count; requires >= 3 user turns).
-      const userTextsForStyle = redacted
-        .filter((m) => m.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '')
-        .map((m) => m.text.trim())
+      // Zero-LLM User Style Fingerprint: reverse-collect at most last 20 non-empty user messages (O(1) bounded window).
+      const userTextsForStyle = []
+      for (let i = redacted.length - 1; i >= 0 && userTextsForStyle.length < 20; i -= 1) {
+        const m = redacted[i]
+        if (m.role !== 'user' || typeof m.text !== 'string') continue
+        const trimmed = m.text.trim()
+        if (trimmed !== '') userTextsForStyle.push(trimmed)
+      }
       if (userTextsForStyle.length >= 3) {
         if (conversationLanguage === 'en') {
           const wordCounts = userTextsForStyle.map((t) => t.split(/\s+/u).length).sort((a, b) => a - b)

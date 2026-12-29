@@ -101,6 +101,16 @@ function fallbackEligible(result) {
 /** O01：客户端可回报的建议终态。 */
 const OUTCOME_EVENTS = new Set(['shown', 'overwritten', 'expired', 'closed'])
 export const FIXED_TEST_PROVIDER = 'fixed-test'
+// H8: hoisted static RegExps/Sets/Maps for hot-path candidate dedup & reranking.
+const BARE_ACK_HABIT_RE = /^(?:好的|好吧|可以|行|收到|明白|了解|嗯|嗯嗯|ok|okay|yes|yeah|yep|sure|got it|roger)[。．.！!～~]*$/iu
+const NEG_POLARITY_RE = /(?:不要|先别|别|暂不|禁止|不得|不准|\b(?:don['’]?t|do\s+not|never|not|skip|avoid)\b)/iu
+const LEAD_VERB_SYNONYMS = {
+  跑: 'run', run: 'run',
+  看: 'check', check: 'check',
+  修: 'fix', 改: 'fix', fix: 'fix', repair: 'fix',
+}
+const ENTITY_STOP = new Set(['for', 'all', 'set', 'get', 'new', 'let', 'var', 'const', 'true', 'false', 'null', 'void', 'yes', 'no', 'and', 'the', 'not', 'use', 'add', 'run'])
+const BARE_GENERIC_RE = /^(?:继续|继续吧|继续做|往下做|下一步|continue|go on|keep going|next)[。．.!！]*$/iu
 
 /** 有界 Set：超过上限时淘汰最旧元素。 */
 function boundedSet(limit = MAX_TRACKED) {
@@ -243,6 +253,33 @@ export function createPredictorService(options) {
   const requestMemory = new Map()
   /** @type {Map<string, object>} */
   const resultCache = new Map()
+  /** H1: Secondary O(1) index from anchorIdentity -> { manualKeys: Set<string>, autoKey: string }. */
+  const cachedKeysByAnchor = new Map()
+  const anchorIndexKey = (anchor) => `${anchor.sessionId}\u0000${anchor.branchEpoch}\u0000${anchor.turnId}\u0000${anchor.completedEventSeq}`
+  /** H5: Lightweight per-session habit-phrase cache (cleared on invalidateSession / config change / dispose). */
+  const habitCacheBySession = boundedMap(32)
+  const indexCacheKey = (cacheKey, trigger) => {
+    const parts = cacheKey.split('\u0000')
+    if (parts.length < 4) return
+    const ak = `${parts[0]}\u0000${parts[1]}\u0000${parts[3]}\u0000${parts[2]}`
+    let bucket = cachedKeysByAnchor.get(ak)
+    if (bucket === undefined) {
+      bucket = { manualKeys: new Set(), autoKey: '' }
+      cachedKeysByAnchor.set(ak, bucket)
+    }
+    if (trigger === 'auto') bucket.autoKey = cacheKey
+    else bucket.manualKeys.add(cacheKey)
+  }
+  const unindexCacheKey = (cacheKey) => {
+    const parts = cacheKey.split('\u0000')
+    if (parts.length < 4) return
+    const ak = `${parts[0]}\u0000${parts[1]}\u0000${parts[3]}\u0000${parts[2]}`
+    const bucket = cachedKeysByAnchor.get(ak)
+    if (bucket === undefined) return
+    if (bucket.autoKey === cacheKey) bucket.autoKey = ''
+    bucket.manualKeys.delete(cacheKey)
+    if (bucket.autoKey === '' && bucket.manualKeys.size === 0) cachedKeysByAnchor.delete(ak)
+  }
   const dismissedIds = boundedSet()
   const acceptedIds = boundedSet()
   const releasedRequests = boundedSet()
@@ -329,6 +366,7 @@ export function createPredictorService(options) {
     for (const [key, entry] of resultCache) {
       if (entry.expiresAt <= ts || (typeof entry.suggestionId === 'string' && !offerStillValid(entry.suggestionId))) {
         resultCache.delete(key)
+        unindexCacheKey(key)
       }
     }
     const offeredDeletes = []
@@ -641,11 +679,16 @@ export function createPredictorService(options) {
     }
   }
 
-  function cacheOffer(cacheKey, offer) {
+  function cacheOffer(cacheKey, offer, trigger = '') {
     resultCache.set(cacheKey, offer)
+    const inferredTrigger = trigger !== '' ? trigger : (cacheKey.includes('\u0000auto\u0000') ? 'auto' : 'manual')
+    indexCacheKey(cacheKey, inferredTrigger)
     if (resultCache.size > MAX_RESULT_CACHE) {
       const oldest = resultCache.keys().next().value
-      if (oldest !== undefined) resultCache.delete(oldest)
+      if (oldest !== undefined) {
+        resultCache.delete(oldest)
+        unindexCacheKey(oldest)
+      }
     }
     ensureIdleSweep()
   }
@@ -659,9 +702,45 @@ export function createPredictorService(options) {
     if (entry === undefined) return undefined
     if (entry.expiresAt <= now() || (typeof entry.suggestionId === 'string' && !offerStillValid(entry.suggestionId))) {
       resultCache.delete(cacheKey)
+      unindexCacheKey(cacheKey)
       return undefined
     }
     return entry
+  }
+
+  /** H1: O(1) lookup for the best valid cached offer for an anchor (manual attempts newest-first, then auto). */
+  function lookupCachedOfferByAnchor(anchor, snap, allowAuto) {
+    if (resultCache.size === 0 || anchor == null) return undefined
+    const bucket = cachedKeysByAnchor.get(anchorIndexKey(anchor))
+    if (bucket === undefined) return undefined
+    const pauseRev = snap?.pauseRevision ?? 0
+    const turnRev = snap?.turnRevision ?? 0
+    let bestManual = undefined
+    let bestManualAttempt = -1
+    for (const key of bucket.manualKeys) {
+      const found = cachedOffer(key)
+      if (found === undefined || found.kind !== RESULT_OFFER || found.expiresAt <= now()) continue
+      // Verify sessionVersion revision suffix matches if present in key, and pick highest manual attempt.
+      const expectedCheck = `\u0000${pauseRev}\u0000${turnRev}\u0000`
+      if (!key.includes(expectedCheck)) continue
+      const attemptMatch = /\u0000r(\d)\u0000/u.exec(key)
+      const attemptNum = attemptMatch !== null ? Number(attemptMatch[1]) : 0
+      if (attemptNum >= bestManualAttempt) {
+        bestManualAttempt = attemptNum
+        bestManual = found
+      }
+    }
+    if (bestManual !== undefined) return { offer: bestManual, trigger: 'manual' }
+    if (allowAuto && bucket.autoKey !== '') {
+      const autoFound = cachedOffer(bucket.autoKey)
+      if (autoFound !== undefined && autoFound.kind === RESULT_OFFER && autoFound.expiresAt > now()) {
+        const expectedCheck = `\u0000${pauseRev}\u0000${turnRev}\u0000`
+        if (bucket.autoKey.includes(expectedCheck)) {
+          return { offer: autoFound, trigger: 'auto' }
+        }
+      }
+    }
+    return undefined
   }
 
   /** N04 / N18 / R10 / R44: Return only non-expired, still-valid model texts for manual history. */
@@ -773,16 +852,49 @@ export function createPredictorService(options) {
     if (config.habitSuggestions === true) {
       let habits = []
       if (Array.isArray(fullMessages)) {
-        // Reuse already-read session messages in memory with 3x headroom (splitting merged steering turns
-        // and prioritizing same-language phrases) so post-filtering never starves valid habits!
-        const userTexts = fullMessages.filter((m) => m?.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '').map((m) => m.text)
-        habits = findHabitPhrases(userTexts, {
-          maxGraphemes: config.maxSuggestionGraphemes,
-          minCount: config.habitMinCount,
-          maxPhrases: LOCAL_PHRASES_MAX * 3,
-          splitLines: true,
-          conversationLanguage: ctx.conversationLanguage,
-        })
+        // H5: cache habit extraction per session across same-length/same-boundary message arrays.
+        const msgCount = fullMessages.length
+        let firstUserText = ''
+        let lastUserText = ''
+        for (let i = 0; i < msgCount; i += 1) {
+          const m = fullMessages[i]
+          if (m?.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '') {
+            if (firstUserText === '') firstUserText = m.text
+            lastUserText = m.text
+          }
+        }
+        const cachedH = typeof sid === 'string' && sid !== '' ? habitCacheBySession.get(sid) : undefined
+        if (
+          cachedH !== undefined &&
+          cachedH.msgCount === msgCount &&
+          cachedH.minCount === config.habitMinCount &&
+          cachedH.maxGraphemes === config.maxSuggestionGraphemes &&
+          cachedH.lang === (ctx.conversationLanguage ?? '') &&
+          cachedH.firstUserText === firstUserText &&
+          cachedH.lastUserText === lastUserText
+        ) {
+          habits = cachedH.habits
+        } else {
+          const userTexts = fullMessages.filter((m) => m?.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '').map((m) => m.text)
+          habits = findHabitPhrases(userTexts, {
+            maxGraphemes: config.maxSuggestionGraphemes,
+            minCount: config.habitMinCount,
+            maxPhrases: LOCAL_PHRASES_MAX * 3,
+            splitLines: true,
+            conversationLanguage: ctx.conversationLanguage,
+          })
+          if (typeof sid === 'string' && sid !== '') {
+            habitCacheBySession.set(sid, {
+              msgCount,
+              minCount: config.habitMinCount,
+              maxGraphemes: config.maxSuggestionGraphemes,
+              lang: ctx.conversationLanguage ?? '',
+              firstUserText,
+              lastUserText,
+              habits,
+            })
+          }
+        }
       } else if (typeof contextReader.habitPhrases === 'function') {
         try {
           habits = await contextReader.habitPhrases(request.anchor, {
@@ -797,7 +909,6 @@ export function createPredictorService(options) {
         }
       }
       const habitList = Array.isArray(habits) ? habits : []
-      const BARE_ACK_HABIT_RE = /^(?:好的|好吧|可以|行|收到|明白|了解|嗯|嗯嗯|ok|okay|yes|yeah|yep|sure|got it|roger)[。．.！!～~]*$/iu
       const rankedHabits = habitList.length > 1
         ? habitList
             .map((text, idx) => {
@@ -1457,6 +1568,7 @@ export function createPredictorService(options) {
     }
     let outcome
     try {
+      const allowMulti = !(strat.strictSingleField && request.trigger === 'auto' && candidateCount === 1)
       outcome = await modelProvider.produce(mainPrefixReq !== null
         ? {
             system: mainPrefixReq.system,
@@ -1465,6 +1577,7 @@ export function createPredictorService(options) {
             sessionId: mainPrefixReq.sessionId,
             purpose: mainPrefixReq.purpose,
             allowFallback: false,
+            allowMulti,
             config: callConfig,
             route,
             preparedHandle,
@@ -1473,6 +1586,7 @@ export function createPredictorService(options) {
         : {
             system,
             input,
+            allowMulti,
             config: callConfig,
             route,
             preparedHandle,
@@ -1612,7 +1726,6 @@ export function createPredictorService(options) {
       // while collapsing trivial Chinese filler rewrites ("跑下测试" vs "跑一下测试").
       const distinct = []
       const dedupMeta = []
-      const NEG_POLARITY_RE = /(?:不要|先别|别|暂不|禁止|不得|不准|\b(?:don['’]?t|do\s+not|never|not|skip|avoid)\b)/iu
       const extractMeta = (text) => {
         const trimmed = text.trim()
         const negated = NEG_POLARITY_RE.test(trimmed)
@@ -1644,11 +1757,6 @@ export function createPredictorService(options) {
           .replace(/^execute\b/iu, 'run')
           .replace(/^(?:inspect|view)\b/iu, 'check')
         const rawLead = (/^(?:[\u4e00-\u9fff]|[A-Za-z]{2,12})/u.exec(normalizedStripped)?.[0] ?? '').toLowerCase()
-        const LEAD_VERB_SYNONYMS = {
-          跑: 'run', run: 'run',
-          看: 'check', check: 'check',
-          修: 'fix', 改: 'fix', fix: 'fix', repair: 'fix',
-        }
         const leadVerb = LEAD_VERB_SYNONYMS[rawLead] ?? rawLead
         const chars = Array.from(normalizePhraseKey(normalizedStripped || trimmed))
         const bigrams = new Set()
@@ -1692,7 +1800,6 @@ export function createPredictorService(options) {
       // Tail-weighted, word-boundary grounded reranker + RAM-only in-session soft dismissal penalty (0 extra LLM calls).
       let ranked = distinct
       if (distinct.length > 1) {
-        const ENTITY_STOP = new Set(['for', 'all', 'set', 'get', 'new', 'let', 'var', 'const', 'true', 'false', 'null', 'void', 'yes', 'no', 'and', 'the', 'not', 'use', 'add', 'run'])
         const extractEntities = (src) => {
           const out = new Set()
           for (const m of src.matchAll(/`([^`\n]{3,48})`/gu)) {
@@ -1732,7 +1839,6 @@ export function createPredictorService(options) {
         const turnStats = context.turnStats
         const needsTest = turnStats?.inheritedDirty === true || turnStats?.dirtyAfterLastTest === true || (turnStats?.fileWrites > 0 && turnStats?.testRuns === 0)
         const hasError = turnStats?.inheritedError === true || turnStats?.lastErrorUnresolved === true
-        const BARE_GENERIC_RE = /^(?:继续|继续吧|继续做|往下做|下一步|continue|go on|keep going|next)[。．.!！]*$/iu
         const cutoffMs = now() - DISMISS_MEMORY_TTL_MS
         const rawDismissed = recentDismissedKeysBySession.get(request.anchor.sessionId) ?? []
         const activeDismissed = rawDismissed.filter((entry) => entry && typeof entry.key === 'string' && typeof entry.at === 'number' && entry.at > cutoffMs)
@@ -2005,33 +2111,38 @@ export function createPredictorService(options) {
         diagnostics.count('cacheHits')
         return { status: 200, body: predictResponse(request, offerResult) }
       }
-      // Probe full post-restart manual attempt range 0..9 (newest first, across default + intent steered offers) before auto.
-      const maxProbe = 9
-      const intentProbes = ['', ...PREDICT_INTENTS]
-      let activeProd = undefined
-      outerProbe: for (let attempt = maxProbe; attempt >= 0; attempt -= 1) {
-        for (const intent of intentProbes) {
-          const manualProbe = { ...request, trigger: 'manual', attempt, ...(intent !== '' ? { intent } : {}) }
-          const manualKey = cacheKeyFor(manualProbe)
-          const manualCached = cachedOffer(manualKey)
-          if (manualCached !== undefined) return respondHydrated(manualCached)
-          const manualActive = registry.findProduction(manualKey)
-          if (manualActive !== undefined) {
-            activeProd = manualActive
-            break outerProbe
-          }
-        }
+      // H1: fast-exit cacheOnly when both resultCache and active registry are empty.
+      if (resultCache.size === 0 && registry.activeCount() === 0) {
+        return { status: 200, body: predictResponse(request, { kind: RESULT_ABSTAIN, reason: 'cache-miss' }) }
       }
-      const autoProbe = { ...request, trigger: 'auto', attempt: 0 }
-      const autoKey = cacheKeyFor(autoProbe)
+      // Probe full post-restart manual attempt range 0..9 (newest first, across default + intent steered offers) before auto.
       const currentTurnSnap = sessionState.snapshot(sessionId, turn)
       const autoAllowed = currentTurnSnap.terminal !== 'dismissed' &&
         sessionStaleReason(false) === '' &&
         !(resumedAt > 0 && (verification.completedAt ?? 0) <= resumedAt)
-      if (activeProd === undefined && autoAllowed) {
-        const autoCached = cachedOffer(autoKey)
-        if (autoCached !== undefined) return respondHydrated(autoCached)
-        activeProd = registry.findProduction(autoKey)
+      if (resultCache.size > 0) {
+        const indexedHit = lookupCachedOfferByAnchor(request.anchor, initialState, autoAllowed)
+        if (indexedHit !== undefined) return respondHydrated(indexedHit.offer)
+      }
+      let activeProd = undefined
+      if (registry.activeCount() > 0) {
+        const maxProbe = 9
+        const intentProbes = ['', ...PREDICT_INTENTS]
+        outerProbe: for (let attempt = maxProbe; attempt >= 0; attempt -= 1) {
+          for (const intent of intentProbes) {
+            const manualProbe = { ...request, trigger: 'manual', attempt, ...(intent !== '' ? { intent } : {}) }
+            const manualKey = cacheKeyFor(manualProbe)
+            const manualActive = registry.findProduction(manualKey)
+            if (manualActive !== undefined) {
+              activeProd = manualActive
+              break outerProbe
+            }
+          }
+        }
+        if (activeProd === undefined && autoAllowed) {
+          const autoProbe = { ...request, trigger: 'auto', attempt: 0 }
+          activeProd = registry.findProduction(cacheKeyFor(autoProbe))
+        }
       }
       if (activeProd === undefined) {
         return { status: 200, body: predictResponse(request, { kind: RESULT_ABSTAIN, reason: 'cache-miss' }) }
@@ -2563,29 +2674,65 @@ export function createPredictorService(options) {
     }
     let hit = undefined
     let hitTrigger = 'manual'
-    const intentProbes = ['', ...PREDICT_INTENTS]
-    outerPiggyback: for (let attempt = 9; attempt >= 0; attempt -= 1) {
-      for (const intent of intentProbes) {
-        const probeKey = cacheKeyFor({ anchor, trigger: 'manual', attempt, sessionVersion: latestSnap, ...(intent !== '' ? { intent } : {}) })
-        const found = cachedOffer(probeKey)
-        if (found !== undefined && found.kind === RESULT_OFFER && found.expiresAt > now()) {
-          hit = found
-          hitTrigger = 'manual'
-          break outerPiggyback
-        }
-      }
-    }
     const resumedAt = sessionState.resumedAt(sessionId)
     const autoAllowed = latestSnap.terminal === '' && !(resumedAt > 0 && (verification.completedAt ?? 0) <= resumedAt)
-    if (hit === undefined && autoAllowed) {
-      const autoKey = cacheKeyFor({ anchor, trigger: 'auto', attempt: 0, sessionVersion: latestSnap })
-      const autoHit = cachedOffer(autoKey)
-      if (autoHit !== undefined && autoHit.kind === RESULT_OFFER && autoHit.expiresAt > now()) {
-        hit = autoHit
-        hitTrigger = 'auto'
+    if (resultCache.size > 0) {
+      const fastHit = lookupCachedOfferByAnchor(anchor, latestSnap, autoAllowed)
+      if (fastHit !== undefined) {
+        hit = fastHit.offer
+        hitTrigger = fastHit.trigger
       }
     }
     if (hit === undefined || !verification.isCurrent?.() || disposed || requestRevision !== revision) {
+      // Zero-wait advisory provisional preview from prewarmCache (0 LLM, 0 registerOffer, 0 ledger, 0 stats).
+      const prewarm = prewarmCache.get(sessionId)
+      if (
+        !disposed &&
+        requestRevision === revision &&
+        effective.config.enabled === true &&
+        effective.config.manualOnly !== true &&
+        !latestSnap.paused &&
+        latestSnap.terminal === '' &&
+        prewarm !== undefined &&
+        prewarm.turnId === anchor.turnId &&
+        prewarm.completedEventSeq === anchor.completedEventSeq &&
+        prewarm.revision === revision &&
+        prewarm.expiresAt > now() &&
+        prewarm.context?.constraints?.evidenceStatus === 'readable'
+      ) {
+        const pCtx = prewarm.context
+        const dismissCutoff = now() - DISMISS_MEMORY_TTL_MS
+        const dismissedHashed = new Set(
+          (recentDismissedKeysBySession.get(sessionId) ?? [])
+            .filter((e) => e && typeof e.key === 'string' && typeof e.at === 'number' && e.at > dismissCutoff)
+            .map((e) => e.key),
+        )
+        const instant = buildInstantCandidates({
+          constraints: pCtx.constraints,
+          turnStats: pCtx.turnStats,
+          entities: pCtx.contextEntities,
+          openLoopTarget: pCtx.openLoopTarget ?? '',
+          finalAssistantText: Array.isArray(pCtx.messages) ? (pCtx.messages.at(-1)?.text ?? '') : '',
+          conversationLanguage: pCtx.conversationLanguage,
+          maxChars: effective.config.maxSuggestionGraphemes,
+          maxCount: 3,
+        }).filter((t) => {
+          const k = normalizePhraseKey(t)
+          return k !== '' && !dismissedHashed.has(affinityKey(k))
+        })
+        if (instant.length > 0) {
+          return operationResult(operation, {
+            ...latestSnap,
+            provisionalOffer: {
+              text: instant[0],
+              local: instant.map((t) => ({ text: t, source: SOURCE_CONTEXT })),
+              configRevision: revision,
+              expiresAt: now() + OFFER_TTL_MS,
+              sessionVersion: latestSnap,
+            },
+          })
+        }
+      }
       return operationResult(operation, sessionState.snapshot(sessionId, turn))
     }
     if (!sessionState.registerOffer(hit, sessionId, turn, latestSnap, anchor, revision)) {
@@ -2850,6 +2997,8 @@ export function createPredictorService(options) {
         clearPrewarm()
         registry.cancelWhere(() => true)
         resultCache.clear()
+        cachedKeysByAnchor.clear()
+        habitCacheBySession.clear()
         offeredTexts.clear()
         requestMemory.clear()
         offerMetaById.clear()
@@ -2929,8 +3078,12 @@ export function createPredictorService(options) {
     sessionState.invalidateSessionOffers?.(sessionId)
     const prefix = `${sessionId}\u0000`
     for (const key of resultCache.keys()) {
-      if (key.startsWith(prefix)) resultCache.delete(key)
+      if (key.startsWith(prefix)) {
+        resultCache.delete(key)
+        unindexCacheKey(key)
+      }
     }
+    habitCacheBySession.delete(sessionId)
     for (const [reqId, entry] of requestMemory) {
       if (entry?.response?.anchor?.sessionId === sessionId) requestMemory.delete(reqId)
     }
@@ -2953,6 +3106,8 @@ export function createPredictorService(options) {
     unsubscribeSessionState()
     registry.dispose()
     resultCache.clear()
+    cachedKeysByAnchor.clear()
+    habitCacheBySession.clear()
     offeredTexts.clear()
     requestMemory.clear()
     offerMetaById.clear()
