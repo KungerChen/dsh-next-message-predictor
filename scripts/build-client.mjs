@@ -353,14 +353,21 @@ function compactJsChunk(source) {
   if (lineHadTpl || lineBuf.trim() !== '') collapsed += lineBuf
   return collapsed.trimEnd()
 }
-/** Escape one locale value into a single-line JS template literal entry (reversible in src/client/i18n.js). */
-function escapePackedValue(value) {
+/** Escape one locale value into a single packed line (NO template-literal escaping yet — LZ77 compresses first!). */
+function escapePackedLine(value) {
   return String(value)
-    .replace(/\\/g, '\\\\\\\\')
-    .replace(/\r/g, '\\\\r')
-    .replace(/\n/g, '\\\\n')
+    .replace(/\\/g, '\\\\')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+}
+
+/** Escape an already-compressed string for safe embedding inside a JS template literal (`...`). */
+function escapeTemplateLiteral(s) {
+  return s
+    .replace(/\\/g, '\\\\')
     .replace(/`/g, '\\`')
     .replace(/\$\{/g, '\\${')
+    .replace(/\r/g, '\\r')
 }
 
 // Safe 88-char printable ASCII alphabet (no `\`, `` ` ``, `$`, control chars, or non-ASCII -> 1 byte in UTF-8, zero template-literal escaping).
@@ -380,17 +387,27 @@ const LZ_MAX_LEN = LZ_BASE + 4 // 92
 const LZ_SHORT_MAX_DIST = 256
 const LZ_SHORT_MAX_LEN = 33
 
-/** Deterministic zero-dep UTF-8-safe LZ77 compressor for packed locale tables. */
+/** Deterministic zero-dep UTF-16-surrogate-safe LZ77 compressor for packed locale tables. */
 function compressLocaleLz(input) {
   const n = input.length
   const head = new Map()
   let out = ''
   let i = 0
+  const isHigh = (c) => c >= 0xd800 && c <= 0xdbff
+  const isLow = (c) => c >= 0xdc00 && c <= 0xdfff
+  const pushIndex = (k) => {
+    if (k + 4 > n || isLow(input.charCodeAt(k))) return
+    const kk = input.slice(k, k + 4)
+    let arr = head.get(kk)
+    if (arr === undefined) { arr = []; head.set(kk, arr) }
+    if (arr.length >= 16) arr.shift()
+    arr.push(k)
+  }
   while (i < n) {
-    const ch = input[i]
+    const chCode = input.charCodeAt(i)
     let bestLen = 0
     let bestDist = 0
-    if (i + 4 <= n) {
+    if (i + 4 <= n && !isLow(chCode)) {
       const key = input.slice(i, i + 4)
       const candidates = head.get(key)
       if (candidates !== undefined) {
@@ -401,6 +418,9 @@ function compressLocaleLz(input) {
           let len = 4
           const maxL = Math.min(LZ_MAX_LEN, n - i)
           while (len < maxL && input.charCodeAt(pos + len) === input.charCodeAt(i + len)) len += 1
+          // Never end a match on a high surrogate (prevents splitting emoji / CJK Ext-B across UTF-8 writes!).
+          if (len > 0 && isHigh(input.charCodeAt(i + len - 1))) len -= 1
+          if (len < 4) continue
           const dist = i - pos
           if (len > bestLen && (len >= 5 || (dist <= LZ_SHORT_MAX_DIST && len >= 4))) {
             bestLen = len
@@ -411,15 +431,8 @@ function compressLocaleLz(input) {
       }
     }
     if (bestLen >= 4) {
-      // Index skipped positions for stronger compression ratio.
       const end = Math.min(i + bestLen, n - 3)
-      for (let k = i; k < end; k += 1) {
-        const kk = input.slice(k, k + 4)
-        let arr = head.get(kk)
-        if (arr === undefined) { arr = []; head.set(kk, arr) }
-        if (arr.length >= 16) arr.shift()
-        arr.push(k)
-      }
+      for (let k = i; k < end; k += 1) pushIndex(k)
       if (bestDist <= LZ_SHORT_MAX_DIST && bestLen <= LZ_SHORT_MAX_LEN) {
         const code = (bestDist - 1) * 30 + (bestLen - 4)
         out += LZ_MARK_SHORT + LZ_ALPHA[(code / LZ_BASE) | 0] + LZ_ALPHA[code % LZ_BASE]
@@ -429,17 +442,21 @@ function compressLocaleLz(input) {
       }
       i += bestLen
     } else {
-      if (i + 4 <= n) {
-        const key = input.slice(i, i + 4)
-        let arr = head.get(key)
-        if (arr === undefined) { arr = []; head.set(key, arr) }
-        if (arr.length >= 16) arr.shift()
-        arr.push(i)
+      pushIndex(i)
+      const ch = input[i]
+      if (isHigh(chCode) && i + 1 < n && isLow(input.charCodeAt(i + 1))) {
+        out += ch + input[i + 1]
+        i += 2
+      } else if (ch === LZ_MARK_LONG) {
+        out += LZ_MARK_LONG + LZ_MARK_LONG
+        i += 1
+      } else if (ch === LZ_MARK_SHORT) {
+        out += LZ_MARK_LONG + LZ_MARK_SHORT
+        i += 1
+      } else {
+        out += ch
+        i += 1
       }
-      if (ch === LZ_MARK_LONG) out += LZ_MARK_LONG + LZ_MARK_LONG
-      else if (ch === LZ_MARK_SHORT) out += LZ_MARK_LONG + LZ_MARK_SHORT
-      else out += ch
-      i += 1
     }
   }
   return out
@@ -478,13 +495,15 @@ for (const relative of INPUTS) {
     }
     if (declared.has(constName)) throw new Error(`"${constName}" is declared in both ${declared.get(constName)} and ${relative}`)
     declared.set(constName, relative)
-    const packedPlain = packedLocaleKeys.map((k) => escapePackedValue(dict[k])).join('\n')
+    const packedPlain = packedLocaleKeys.map((k) => escapePackedLine(dict[k])).join('\n')
     const compressed = compressLocaleLz(packedPlain)
+    const plainTpl = escapeTemplateLiteral(packedPlain)
+    const compTpl = escapeTemplateLiteral(compressed)
     const navVal = JSON.stringify(dict['settings.nav'] ?? '')
-    if (compressed.length < packedPlain.length) {
-      chunks.push(`// ===== ${relative} (lz77-packed) =====\nconst ${constName} = { __nav: ${navVal}, __lz: 1, __packed: \`${compressed}\` };`)
+    if (Buffer.byteLength(compTpl, 'utf8') < Buffer.byteLength(plainTpl, 'utf8')) {
+      chunks.push(`// ===== ${relative} (lz77-packed) =====\nconst ${constName} = { __nav: ${navVal}, __lz: 1, __packed: \`${compTpl}\` };`)
     } else {
-      chunks.push(`// ===== ${relative} (packed) =====\nconst ${constName} = { __nav: ${navVal}, __packed: \`${packedPlain}\` };`)
+      chunks.push(`// ===== ${relative} (packed) =====\nconst ${constName} = { __nav: ${navVal}, __packed: \`${plainTpl}\` };`)
     }
     continue
   }
@@ -522,12 +541,32 @@ ${chunks.join('\n\n')}
 });
 `
 
-// The concatenated factory must parse; a broken bundle would fail silently in
-// the browser (the plugin simply would not load).
+// The concatenated factory must parse and survive UTF-8 round-trip intact (no lone surrogates!).
+if (Buffer.from(bundle, 'utf8').toString('utf8') !== bundle) {
+  throw new Error('generated bundle failed UTF-8 well-formedness check (lone surrogate detected)')
+}
 try {
   new Function('window', bundle)
 } catch (error) {
   throw new Error(`generated bundle does not parse: ${error instanceof Error ? error.message : String(error)}`)
+}
+// Verify packed locale tables round-trip every single key verbatim through the generated bundle.
+{
+  const win = { __ModuleLoader__: { _loaded: null, load(mod) { this._loaded = mod } } }
+  new Function('window', bundle)(win)
+  const modSrc = win.__ModuleLoader__._loaded.factory.toString()
+  const extractBody = modSrc.slice(modSrc.indexOf('const __NMP_I18N_KEYS'), modSrc.indexOf('function nmpBracket'))
+  const api = new Function('LANGUAGE_AUTO', 'LANGUAGE_IDS', `${extractBody}\nreturn NMP_DICTIONARIES;`)('auto', ['zh','en','ja','ko','es','fr','de','ru','pt'])
+  for (const id of ['zh','en','ja','ko','es','fr','de','ru','pt']) {
+    const mod = await import(pathToFileURL(join(root, `src/client/locales/${id}.js`)).href)
+    const srcDict = mod[`NMP_LOCALE_${id.toUpperCase()}`]
+    const unpacked = api[id]
+    for (const k of packedLocaleKeys) {
+      if (unpacked[k] !== srcDict[k]) {
+        throw new Error(`LZ77 locale round-trip mismatch for ${id}.${k}`)
+      }
+    }
+  }
 }
 
 const RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])

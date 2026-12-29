@@ -164,7 +164,7 @@ export function validatePredictRequest(raw) {
       }),
       trigger: raw.trigger,
       attempt: raw.trigger === TRIGGER_MANUAL && Number.isInteger(raw.attempt) ? raw.attempt : 0,
-      ...(normalizePredictIntent(raw.intent) !== '' ? { intent: normalizePredictIntent(raw.intent) } : {}),
+      ...(raw.trigger === TRIGGER_MANUAL && normalizePredictIntent(raw.intent) !== '' ? { intent: normalizePredictIntent(raw.intent) } : {}),
       ...(raw.cacheOnly === true ? { cacheOnly: true } : {}),
     },
   }

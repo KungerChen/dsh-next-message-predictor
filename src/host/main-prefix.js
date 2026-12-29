@@ -49,6 +49,59 @@ function normalizeReasoningEffort(effort) {
   return norm
 }
 
+const TOOLS_TOKEN_CACHE = new WeakMap()
+const CONTENT_TOKEN_CACHE = new WeakMap()
+
+function estimateToolsTokens(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return 0
+  // Only cache deeply immutable tool lists to prevent stale counts after in-place schema mutation.
+  if (Object.isFrozen(tools)) {
+    const cached = TOOLS_TOKEN_CACHE.get(tools)
+    if (cached !== undefined) return cached
+    let tokens
+    try { tokens = estimateTokens(JSON.stringify(tools)) } catch { tokens = 200 }
+    TOOLS_TOKEN_CACHE.set(tools, tokens)
+    return tokens
+  }
+  try { return estimateTokens(JSON.stringify(tools)) } catch { return 200 }
+}
+
+function estimateCachedMessageContentTokens(content) {
+  if (Array.isArray(content)) {
+    const cached = CONTENT_TOKEN_CACHE.get(content)
+    if (cached !== undefined && cached.length === content.length) {
+      let match = true
+      for (let i = 0; i < content.length; i += 1) {
+        const b = content[i]
+        const prev = cached.items[i]
+        if (b !== prev.ref || (b && typeof b === 'object' && (b.text !== prev.text || b.content !== prev.content))) {
+          match = false
+          break
+        }
+      }
+      if (match) return cached.tokens
+    }
+    const tokens = estimateMessageContentTokens(content)
+    const allSimple = content.every((b) => b === null || typeof b !== 'object' || (typeof b.text === 'string' && typeof b.content !== 'object') || (typeof b.content === 'string' && typeof b.text !== 'object'))
+    if (allSimple) {
+      CONTENT_TOKEN_CACHE.set(content, {
+        length: content.length,
+        tokens,
+        items: content.map((b) => ({ ref: b, text: b?.text, content: b?.content })),
+      })
+    }
+    return tokens
+  }
+  return estimateMessageContentTokens(content)
+}
+
+function findLastAssistant(derived) {
+  for (let i = derived.length - 1; i >= 0; i -= 1) {
+    if (derived[i]?.role === 'assistant') return derived[i]
+  }
+  return undefined
+}
+
 export function buildMainPrefixRequest(input) {
   const {
     session,
@@ -96,38 +149,6 @@ export function buildMainPrefixRequest(input) {
   if (!Array.isArray(derived) || derived.length === 0) {
     return { ok: false, reason: 'prefix-ineligible:empty-derived-messages' }
   }
-
-const TOOLS_TOKEN_CACHE = new WeakMap()
-const CONTENT_TOKEN_CACHE = new WeakMap()
-
-function estimateToolsTokens(tools) {
-  if (!Array.isArray(tools) || tools.length === 0) return 0
-  const cached = TOOLS_TOKEN_CACHE.get(tools)
-  if (cached !== undefined && cached.len === tools.length) return cached.tokens
-  let tokens
-  try { tokens = estimateTokens(JSON.stringify(tools)) } catch { tokens = 200 }
-  TOOLS_TOKEN_CACHE.set(tools, { len: tools.length, tokens })
-  return tokens
-}
-
-function estimateCachedMessageContentTokens(content) {
-  if (content !== null && typeof content === 'object') {
-    const cached = CONTENT_TOKEN_CACHE.get(content)
-    const len = Array.isArray(content) ? content.length : -1
-    if (cached !== undefined && cached.len === len) return cached.tokens
-    const tokens = estimateMessageContentTokens(content)
-    CONTENT_TOKEN_CACHE.set(content, { len, tokens })
-    return tokens
-  }
-  return estimateMessageContentTokens(content)
-}
-
-function findLastAssistant(derived) {
-  for (let i = derived.length - 1; i >= 0; i -= 1) {
-    if (derived[i]?.role === 'assistant') return derived[i]
-  }
-  return undefined
-}
 
   // Extract parent route from requestContext or final assistant message source
   const lastAssistant = findLastAssistant(derived)

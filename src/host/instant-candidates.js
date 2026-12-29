@@ -1,32 +1,45 @@
-// Zero-latency (<2ms) Contextual Instant Follow-Up Engine & Pinned Macro Expander (Wave 16C).
+// Zero-latency (<2ms) Contextual Instant Follow-Up Engine & Pinned Macro Expander (Wave 16C + 17A hardened).
 //
 // Pure JS, zero external dependencies, zero LLM calls, zero persistence.
 // Uses ONLY already-redacted signals extracted by context-builder.js.
-// Every emitted candidate passes both validateSuggestionText and classifyDisplayDecision
+// Every emitted candidate passes validateSuggestionText and classifyDisplayDecision
 // so active restrictions, high-impact approval safety, and choice neutrality stay airtight.
 
 import { validateSuggestionText } from '../shared/output-validation.js'
-import { classifyDisplayDecision } from './semantic-filter.js'
+import { classifyDisplayDecision, extractPositiveActionScopes, isHighImpactSuggestion } from './semantic-filter.js'
 import { redactSecrets } from './context-builder.js'
 
 const PLACEHOLDER_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
 const MACRO_TOKEN_RE = /\{(cmd|file|error)\}/gu
+const SAFE_CMD_CHARS_RE = /^[A-Za-z0-9_.:/@ -]+$/u
+const ABSOLUTE_PATH_RE = /^(?:[\\/~]|[A-Za-z]:[\\/])/u
 
-function isCleanEntity(value) {
+function isSafeCmdEntity(value) {
   if (typeof value !== 'string') return false
   const trimmed = value.trim()
   if (trimmed === '' || trimmed.length > 64) return false
   if (PLACEHOLDER_RE.test(trimmed)) return false
-  if (/[\r\n`"']/u.test(trimmed)) return false
+  if (trimmed.includes('..') || !SAFE_CMD_CHARS_RE.test(trimmed)) return false
+  return redactSecrets(trimmed).redactions === 0
+}
+
+function isSafePathOrErrorEntity(value) {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (trimmed === '' || trimmed.length > 64) return false
+  if (PLACEHOLDER_RE.test(trimmed)) return false
+  if (trimmed.includes('..') || ABSOLUTE_PATH_RE.test(trimmed)) return false
+  if (/[\r\n`"<>'$()\\]/u.test(trimmed)) return false
+  if (!validateSuggestionText(trimmed, { maxGraphemes: 64 }).ok) return false
   return redactSecrets(trimmed).redactions === 0
 }
 
 function cleanEntitiesOf(raw) {
   if (raw === null || typeof raw !== 'object') return { cmd: '', file: '', error: '' }
   return {
-    cmd: isCleanEntity(raw.cmd) ? raw.cmd.trim() : '',
-    file: isCleanEntity(raw.file) ? raw.file.trim() : '',
-    error: isCleanEntity(raw.error) ? raw.error.trim() : '',
+    cmd: isSafeCmdEntity(raw.cmd) ? raw.cmd.trim() : '',
+    file: isSafePathOrErrorEntity(raw.file) ? raw.file.trim() : '',
+    error: isSafePathOrErrorEntity(raw.error) ? raw.error.trim() : '',
   }
 }
 
@@ -34,7 +47,7 @@ function cleanEntitiesOf(raw) {
  * Expand `{cmd}`, `{file}`, and `{error}` macros in a user's pinned phrase.
  * - Plain strings without macros pass through untouched.
  * - If any referenced placeholder lacks a clean entity for this turn, returns '' (skip silently).
- * - Never leaks raw `{cmd}` / `{file}` / `{error}` or redacted values.
+ * - Never leaks raw `{cmd}` / `{file}` / `{error}` or redacted/injected values.
  */
 export function expandPinnedMacro(template, rawEntities) {
   if (typeof template !== 'string' || template === '') return ''
@@ -59,6 +72,7 @@ export function expandPinnedMacro(template, rawEntities) {
 /**
  * Synthesize 1–3 ultra-relevant instant follow-up suggestions from redacted turn facts.
  * Strictly zero-send (treated as local `SOURCE_CONTEXT` candidates).
+ * Fails closed when `constraints.evidenceStatus !== 'readable'`.
  */
 export function buildInstantCandidates(input) {
   const {
@@ -72,9 +86,11 @@ export function buildInstantCandidates(input) {
     maxCount = 3,
   } = input ?? {}
 
+  const ctx = constraints !== null && typeof constraints === 'object' ? constraints : { evidenceStatus: 'missing' }
+  if (ctx.evidenceStatus !== 'readable') return []
+
   const lang = conversationLanguage === 'en' ? 'en' : 'zh'
   const entities = cleanEntitiesOf(rawEntities)
-  const ctx = constraints !== null && typeof constraints === 'object' ? constraints : { evidenceStatus: 'readable' }
   const restrictions = ctx.restrictions instanceof Set
     ? ctx.restrictions
     : new Set(Array.isArray(ctx.restrictions) ? ctx.restrictions : [])
@@ -124,12 +140,21 @@ export function buildInstantCandidates(input) {
     rawProposals.push(lang === 'en' ? 'Compare the tradeoffs of these options?' : '对比一下各方案的优缺点？')
   }
 
-  // 5) Concrete open-loop checklist / next-step target.
-  const safeLoop = isCleanEntity(openLoopTarget) ? openLoopTarget.trim() : ''
-  if (safeLoop !== '') {
-    const snippet = Array.from(safeLoop).slice(0, lang === 'en' ? 28 : 20).join('').trim()
-    if (snippet !== '') {
-      rawProposals.push(lang === 'en' ? `Next: ${snippet}` : `继续处理「${snippet}」`)
+  // 5) Concrete open-loop checklist / next-step target (validate intact BEFORE accepting — never truncate HTML/negations, never propose high-impact or unilateral choices).
+  if (typeof openLoopTarget === 'string' && !(ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true)) {
+    const loopTrim = openLoopTarget.trim()
+    const loopMax = lang === 'en' ? 28 : 20
+    if (
+      loopTrim !== '' &&
+      loopTrim.length <= loopMax * 2 &&
+      !PLACEHOLDER_RE.test(loopTrim) &&
+      !/[<>`]|\$\(/u.test(loopTrim) &&
+      validateSuggestionText(loopTrim, { maxGraphemes: loopMax }).ok &&
+      redactSecrets(loopTrim).redactions === 0 &&
+      !isHighImpactSuggestion(loopTrim, { includeBareApprovals: true }) &&
+      !(codeRestricted && extractPositiveActionScopes(loopTrim).has('code'))
+    ) {
+      rawProposals.push(lang === 'en' ? `Next: ${loopTrim}` : `继续处理「${loopTrim}」`)
     }
   }
 

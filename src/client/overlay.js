@@ -277,13 +277,12 @@ export function nmpMeasureCaretPosition(anchor, input, expectedDraft, lineHeight
   }
   if (!rect || rect.height <= 0) return null
   let dir = cachedBox?.direction
-  let padLeft = cachedBox?.paddingLeft
-  let padRight = cachedBox?.paddingRight
-  let padBottom = cachedBox?.paddingBottom
+  let padLeft = cachedBox?.padLeft ?? cachedBox?.paddingLeft
+  let padRight = cachedBox?.padRight ?? cachedBox?.paddingRight
+  let padBottom = cachedBox?.padBottom ?? cachedBox?.paddingBottom
   let borderLeft = cachedBox?.borderLeft
   let borderRight = cachedBox?.borderRight
   let borderBottom = cachedBox?.borderBottom
-  let scrollbarW = cachedBox?.scrollbarW
   if (cachedBox === null || cachedBox === undefined) {
     const cs = window.getComputedStyle(input)
     dir = cs.direction
@@ -293,8 +292,8 @@ export function nmpMeasureCaretPosition(anchor, input, expectedDraft, lineHeight
     borderLeft = Number.parseFloat(cs.borderLeftWidth) || 0
     borderRight = Number.parseFloat(cs.borderRightWidth) || 0
     borderBottom = Number.parseFloat(cs.borderBottomWidth) || 0
-    scrollbarW = input.clientWidth > 0 ? Math.max(0, input.offsetWidth - borderLeft - borderRight - input.clientWidth) : 0
   }
+  const scrollbarW = input.clientWidth > 0 ? Math.max(0, input.offsetWidth - borderLeft - borderRight - input.clientWidth) : 0
   if (dir === 'rtl') return null
   const inputRect = input.getBoundingClientRect()
   const anchorRect = anchor.getBoundingClientRect()
@@ -481,6 +480,7 @@ export function createOverlayComponent(react, runtime, t) {
     const anchorRef = useRef(null)
     const textRef = useRef(null)
     const deckRef = useRef(null)
+    const deckRowIndicesRef = useRef([])
     const deckPointerPosRef = useRef({ x: -1, y: -1 })
     const deckScrollbarDragRef = useRef(false)
     const deckScrollbarCleanupRef = useRef(null)
@@ -562,6 +562,10 @@ export function createOverlayComponent(react, runtime, t) {
       let portalScheduled
       let compositionEndTimer
       let menuOpen = hasOpenMenuOrDialog(card)
+      const initInput = findInput(card)
+      let writable = readEditorWritable(initInput)
+      let hasInput = initInput !== null
+      const signalsStoreGetComposing = () => runtime.signalsStore.getSnapshot().composing === true
       const syncComposing = () => runtime.noteComposing(readComposing(findInput(card)))
       const onMutation = (records) => {
         const input = findInput(card)
@@ -576,17 +580,21 @@ export function createOverlayComponent(react, runtime, t) {
         if (scheduled !== undefined) return
         scheduled = setTimeout(() => {
           scheduled = undefined
+          const curInput = findInput(card)
           const nextMenuOpen = hasOpenMenuOrDialog(card)
+          const nextWritable = readEditorWritable(curInput)
+          const nextHasInput = curInput !== null
           const prevComposing = signalsStoreGetComposing()
           syncComposing()
-          const nextComposing = readComposing(findInput(card))
-          if (nextMenuOpen !== menuOpen || nextComposing !== prevComposing) {
+          const nextComposing = readComposing(curInput)
+          if (nextMenuOpen !== menuOpen || nextComposing !== prevComposing || nextWritable !== writable || nextHasInput !== hasInput) {
             menuOpen = nextMenuOpen
+            writable = nextWritable
+            hasInput = nextHasInput
             runtime.noteDomMutation()
           }
         }, 80)
       }
-      const signalsStoreGetComposing = () => runtime.signalsStore.getSnapshot().composing === true
       const INLINE_SKIP_TAGS = new Set(['SPAN', 'P', 'CODE', 'PRE', 'LI', 'A', 'STRONG', 'EM', 'BR', 'SVG', 'PATH', 'B', 'I', 'U', 'S'])
       const POPUP_SEL = '[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]'
       const onPortalMutation = (records) => {
@@ -713,7 +721,7 @@ export function createOverlayComponent(react, runtime, t) {
           (pendingInteraction !== undefined && pendingInteraction !== null) || hasOpenMenuOrDialog(card),
         windowVisible: pageVisible(),
         windowFocused: pageFocused(),
-        focused: editorHasFocus(input),
+        focused: editorHasFocus(input) || (deckOpenRef.current && (deckFilterFocused || deckRef.current?.contains?.(document.activeElement) === true)),
         inputMissing: input === null,
       }
       setEnv((previous) => (sameEnv(previous, nextEnv) ? previous : nextEnv))
@@ -722,7 +730,7 @@ export function createOverlayComponent(react, runtime, t) {
       sessionId, candidate, nodeCount, running, sessionBlank, sessionRemoved, awaitingFirstTurn, subagent,
       draft, draftRev, occurrences, attachmentIds, claim, phase, queue,
       signals.composing, signals.menuTick, pendingInteraction,
-      configState, sessionState,
+      configState, sessionState, deckOpen, deckFilterFocused,
     ])
 
     const isPrefixMatched =
@@ -759,11 +767,18 @@ export function createOverlayComponent(react, runtime, t) {
     const [hoverChunkIdx, setHoverChunkIdx] = useState(-1)
     const [deckOpen, setDeckOpen] = useState(false)
     const [deckFilter, setDeckFilter] = useState('')
+    const [deckFilterFocused, setDeckFilterFocused] = useState(false)
     const [deckRect, setDeckRect] = useState(null)
     const deckOpenRef = useRef(false)
     deckOpenRef.current = deckOpen
     const fullPreviewRef = useRef(false)
     fullPreviewRef.current = fullPreview
+    useEffect(() => {
+      if (!deckOpen) {
+        setDeckFilter('')
+        setDeckFilterFocused(false)
+      }
+    }, [deckOpen])
     useEffect(() => {
       if (notice.kind !== 'none' && notice.kind !== 'send-feedback') return undefined
       const delayMs = isRetryableNoticeReason ? 6000 : 3500
@@ -868,7 +883,7 @@ export function createOverlayComponent(react, runtime, t) {
       const updateCaret = () => {
         const curCard = findCard(anchorRef.current)
         const curInput = findInput(curCard)
-        const next = nmpMeasureCaretPosition(anchorRef.current, curInput, draft, geometry.lineHeightPx, geometry.boxMetrics ?? null)
+        const next = nmpMeasureCaretPosition(anchorRef.current, curInput, draft, geometry.lineHeightPx, geometry)
         setCaretPos((prev) => (
           prev && next &&
           Math.abs(prev.topPx - next.topPx) < 0.5 &&
@@ -1252,31 +1267,31 @@ export function createOverlayComponent(react, runtime, t) {
             return
           }
           if (readComposing(input) || hasOpenMenuOrDialog(ownCard)) return
+          if (event.key === '/' && (typeof visibleRef.current.matchedPrefix !== 'string' || visibleRef.current.matchedPrefix === '')) {
+            const filterEl = deckRef.current?.querySelector?.('[data-nmp-deck-filter]')
+            if (filterEl && typeof filterEl.focus === 'function') {
+              event.preventDefault()
+              event.stopPropagation()
+              filterEl.focus()
+              return
+            }
+          }
+          const rows = deckRowIndicesRef.current
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault()
             event.stopPropagation()
             deckPointerPosRef.current = { x: -1, y: -1 }
-            if (event.key === 'ArrowDown') {
+            if (rows.length > 0) {
               const cur = visibleRef.current
-              if (typeof cur.matchedPrefix === 'string' && cur.matchedPrefix !== '') {
-                const res = runtime.predictNow()
-                if (res?.local === true) syncVisibleRefFromStore()
-              } else if (cur.candidates.length > 1) {
-                const nextIdx = (cur.candidateIndex + 1) % cur.candidates.length
-                runtime.selectCandidateIndex?.(nextIdx)
-                syncVisibleRefFromStore()
-              }
-            } else if (runtime.stepPreviousCandidate()) {
-              syncVisibleRefFromStore()
+              const pos = rows.indexOf(cur.candidateIndex)
+              const nextIdx = event.key === 'ArrowDown'
+                ? rows[pos >= 0 ? (pos + 1) % rows.length : 0]
+                : rows[pos >= 0 ? (pos - 1 + rows.length) % rows.length : rows.length - 1]
+              if (runtime.selectCandidateIndex?.(nextIdx)) syncVisibleRefFromStore()
             }
             return
           }
           if (event.key === 'Home' || event.key === 'End') {
-            const cur = visibleRef.current
-            const inCont = typeof cur.matchedPrefix === 'string' && cur.matchedPrefix !== ''
-            const rows = inCont
-              ? cur.candidates.reduce((acc, text, idx) => { if (nmpPrefixMatches(text, cur.matchedPrefix)) acc.push(idx); return acc }, [])
-              : cur.candidates.map((_, idx) => idx)
             if (rows.length > 0) {
               event.preventDefault()
               event.stopPropagation()
@@ -1287,27 +1302,27 @@ export function createOverlayComponent(react, runtime, t) {
             return
           }
           if (/^[1-9]$/u.test(event.key)) {
-            const cur = visibleRef.current
-            const inCont = typeof cur.matchedPrefix === 'string' && cur.matchedPrefix !== ''
-            if (!inCont) {
-              const slot = Number(event.key) - 1
-              if (slot < cur.candidates.length) {
-                event.preventDefault()
-                event.stopPropagation()
-                if (slot !== cur.candidateIndex && !runtime.selectCandidateIndex?.(slot)) {
-                  setDeckOpen(false)
-                  return
-                }
+            const slot = Number(event.key) - 1
+            if (slot < rows.length) {
+              event.preventDefault()
+              event.stopPropagation()
+              const targetIdx = rows[slot]
+              if (targetIdx !== visibleRef.current.candidateIndex && !runtime.selectCandidateIndex?.(targetIdx)) {
                 setDeckOpen(false)
-                const latestPainted = syncVisibleRefFromStore()
-                adoptRef.current?.(event, latestPainted, true)
                 return
               }
+              setDeckOpen(false)
+              const latestPainted = syncVisibleRefFromStore()
+              adoptRef.current?.(event, latestPainted, true)
+              return
             }
           }
           if (event.key === 'Enter' || event.key === 'Tab') {
             event.preventDefault()
             event.stopPropagation()
+            if (rows.length === 0) return
+            const cur = visibleRef.current
+            if (!rows.includes(cur.candidateIndex)) runtime.selectCandidateIndex?.(rows[0])
             setDeckOpen(false)
             const latestPainted = syncVisibleRefFromStore()
             adoptRef.current?.(event, latestPainted, true)
@@ -2198,6 +2213,12 @@ export function createOverlayComponent(react, runtime, t) {
     const deckRowIndices = trimmedDeckFilter === ''
       ? baseDeckIndices
       : baseDeckIndices.filter((idx) => (assist.candidates[idx] ?? '').toLowerCase().includes(trimmedDeckFilter))
+    deckRowIndicesRef.current = deckRowIndices
+    useEffect(() => {
+      if (deckOpen && deckRowIndices.length > 0 && !deckRowIndices.includes(assist.candidateIndex)) {
+        if (runtime.selectCandidateIndex?.(deckRowIndices[0])) syncVisibleRefFromStore()
+      }
+    }, [deckOpen, trimmedDeckFilter, assist.candidateIndex, assist.candidates.length])
     const renderFilteredText = (text) => {
       if (trimmedDeckFilter === '') return text
       const pos = text.toLowerCase().indexOf(trimmedDeckFilter)
@@ -2289,7 +2310,7 @@ export function createOverlayComponent(react, runtime, t) {
               zIndex: 9999,
             },
           },
-          env?.turnId ? h('div', {
+          env?.turnId && !isContinuation ? h('div', {
             'data-nmp-intent-bar': '',
             style: {
               display: 'flex',
@@ -2334,12 +2355,49 @@ export function createOverlayComponent(react, runtime, t) {
             'aria-label': t('ghost.deckFilterPlaceholder'),
             onMouseDown: (event) => event.stopPropagation(),
             onClick: (event) => event.stopPropagation(),
+            onFocus: () => setDeckFilterFocused(true),
+            onBlur: () => setDeckFilterFocused(false),
             onChange: (event) => setDeckFilter(event.target.value),
             onKeyDown: (event) => {
               if (event.key === 'Escape') {
+                event.preventDefault()
                 event.stopPropagation()
                 if (deckFilter !== '') setDeckFilter('')
-                else setDeckOpen(false)
+                else {
+                  findInput(findCard(anchorRef.current))?.focus?.()
+                  setDeckOpen(false)
+                }
+                return
+              }
+              const rows = deckRowIndicesRef.current
+              if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
+                event.preventDefault()
+                event.stopPropagation()
+                if (rows.length > 0) {
+                  const pos = rows.indexOf(assist.candidateIndex)
+                  const targetIdx = event.key === 'Home'
+                    ? rows[0]
+                    : event.key === 'End'
+                      ? rows[rows.length - 1]
+                      : event.key === 'ArrowDown'
+                        ? rows[pos >= 0 ? (pos + 1) % rows.length : 0]
+                        : rows[pos >= 0 ? (pos - 1 + rows.length) % rows.length : rows.length - 1]
+                  if (runtime.selectCandidateIndex?.(targetIdx)) syncVisibleRefFromStore()
+                }
+                return
+              }
+              if (event.key === 'Enter' || event.key === 'Tab') {
+                event.preventDefault()
+                event.stopPropagation()
+                if (rows.length === 0) return
+                const targetIdx = rows.includes(assist.candidateIndex) ? assist.candidateIndex : rows[0]
+                if (targetIdx !== assist.candidateIndex && !runtime.selectCandidateIndex?.(targetIdx)) return
+                const input = findInput(findCard(anchorRef.current))
+                if (input && !editorHasFocus(input)) input.focus?.()
+                setDeckOpen(false)
+                setDeckFilter('')
+                const latestPainted = syncVisibleRefFromStore()
+                adoptRef.current?.(event, latestPainted, true)
               }
             },
             style: {
@@ -2355,6 +2413,17 @@ export function createOverlayComponent(react, runtime, t) {
               outline: 'none',
             },
           }) : null,
+          deckRowIndices.length === 0 && trimmedDeckFilter !== ''
+            ? h('div', {
+                'data-nmp-deck-empty': '',
+                style: {
+                  padding: '8px',
+                  fontSize: '11px',
+                  color: 'var(--dsw-alias-label-tertiary)',
+                  textAlign: 'center',
+                },
+              }, t('ghost.none'))
+            : null,
           deckRowIndices.map((idx, rowNum) => {
             const candText = assist.candidates[idx]
             const active = idx === assist.candidateIndex

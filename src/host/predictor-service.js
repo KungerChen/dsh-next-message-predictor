@@ -33,6 +33,7 @@ import {
   OPERATION_SESSION_STATE,
   OPERATION_ROUTE_TEST,
   OPERATION_STATUS,
+  PREDICT_INTENTS,
   RESULT_ABSTAIN,
   RESULT_OFFER,
   RESULT_STALE,
@@ -60,7 +61,7 @@ import { createRequestRegistry } from './request-registry.js'
 import { classifyDisplayDecision, semanticViolation } from './semantic-filter.js'
 import { createSessionState, upgradeSessionState } from './session-state.js'
 import { sanitizeReasonCode } from './usage-accounting.js'
-import { findHabitPhrases, trimMessages } from './context-builder.js'
+import { clearContextCaches, findHabitPhrases, trimMessages } from './context-builder.js'
 import { buildMainPrefixRequest } from './main-prefix.js'
 
 const REQUEST_MEMORY_MS = 30 * 1000
@@ -649,8 +650,9 @@ export function createPredictorService(options) {
   function dispatchKeyFor(request) {
     const { anchor } = request
     const base = `${anchor.sessionId}\u0000${anchor.branchEpoch}\u0000${anchor.completedEventSeq}\u0000${anchor.turnId}\u0000${request.trigger}`
-    // “换一条”是同一回合的第 2、3 次手动预测，各自记账、各自缓存。
-    return request.trigger === 'manual' && request.attempt > 0 ? `${base}\u0000r${request.attempt}` : base
+    // “换一条”是同一回合的第 2、3 次手动预测，各自记账、各自缓存；intent steering 同样独立记账。
+    const withAttempt = request.trigger === 'manual' && request.attempt > 0 ? `${base}\u0000r${request.attempt}` : base
+    return request.trigger === 'manual' && request.intent ? `${withAttempt}\u0000i:${request.intent}` : withAttempt
   }
 
   function cacheKeyFor(request) {
@@ -800,8 +802,8 @@ export function createPredictorService(options) {
       : expandedPinned
     for (const text of rankedPinned) add(text, SOURCE_PINNED)
     // Zero-latency contextual instant follow-ups fill remaining slots behind explicit user habits & pins
-    // (and lead automatically when the user has no pins/habits), strictly redacted, safety-filtered & zero-send.
-    if (out.length < LOCAL_PHRASES_MAX && (ctx.evidenceStatus === 'readable' || ctx.contextEntities !== undefined)) {
+    // (and lead automatically when the user has no pins/habits); strictly gated on evidenceStatus === 'readable'.
+    if (out.length < LOCAL_PHRASES_MAX && ctx.evidenceStatus === 'readable') {
       const instantList = buildInstantCandidates({
         constraints: ctx,
         turnStats: ctx.turnStats,
@@ -1282,7 +1284,7 @@ export function createPredictorService(options) {
     // Upgrade 1 (Prefix-Preserving Manual Fit): If manualSuffix pushed a fittable request over targetInputTokens,
     // first try capping `earlier` list to newest 3 items so the anchored transcript prefix stays 100% byte-identical (KV-cache hit)!
     if (mainPrefixReq === null && targetInputTokens > 0 && finalInputTokens > targetInputTokens && earlier.length > 3) {
-      const compactSuffix = buildManualSuffix(earlier.slice(-3), { candidates: candidateCount, formatOverride: candidateCount > 1, conversationLanguage })
+      const compactSuffix = buildManualSuffix(earlier.slice(-3), { candidates: candidateCount, formatOverride: candidateCount > 1, conversationLanguage, intent: request.intent })
       const compactInput = `${baseInput}${compactSuffix}`
       const compactTokens = actualSystemTokens + estimateTokens(compactInput) + 24
       if (compactTokens < finalInputTokens) {
@@ -1358,6 +1360,8 @@ export function createPredictorService(options) {
           finalAssistantText: context.messages.at(-1)?.text ?? '',
           conversationLanguage,
           turnStats: context.turnStats,
+          contextEntities: context.contextEntities,
+          openLoopTarget: context.openLoopTarget,
         },
         fullMessages: context.fullMessages,
       }
@@ -1962,18 +1966,21 @@ export function createPredictorService(options) {
         diagnostics.count('cacheHits')
         return { status: 200, body: predictResponse(request, offerResult) }
       }
-      // Probe full post-restart manual attempt range 0..9 (newest first) before auto.
+      // Probe full post-restart manual attempt range 0..9 (newest first, across default + intent steered offers) before auto.
       const maxProbe = 9
+      const intentProbes = ['', ...PREDICT_INTENTS]
       let activeProd = undefined
-      for (let attempt = maxProbe; attempt >= 0; attempt -= 1) {
-        const manualProbe = { ...request, trigger: 'manual', attempt }
-        const manualKey = cacheKeyFor(manualProbe)
-        const manualCached = cachedOffer(manualKey)
-        if (manualCached !== undefined) return respondHydrated(manualCached)
-        const manualActive = registry.findProduction(manualKey)
-        if (manualActive !== undefined) {
-          activeProd = manualActive
-          break
+      outerProbe: for (let attempt = maxProbe; attempt >= 0; attempt -= 1) {
+        for (const intent of intentProbes) {
+          const manualProbe = { ...request, trigger: 'manual', attempt, ...(intent !== '' ? { intent } : {}) }
+          const manualKey = cacheKeyFor(manualProbe)
+          const manualCached = cachedOffer(manualKey)
+          if (manualCached !== undefined) return respondHydrated(manualCached)
+          const manualActive = registry.findProduction(manualKey)
+          if (manualActive !== undefined) {
+            activeProd = manualActive
+            break outerProbe
+          }
         }
       }
       const autoProbe = { ...request, trigger: 'auto', attempt: 0 }
@@ -2818,6 +2825,7 @@ export function createPredictorService(options) {
     offerTextById.clear()
     recentDismissedKeysBySession.clear()
     suggestionDispatches.clear()
+    clearContextCaches()
     diagnostics.record('service-dispose')
   }
 

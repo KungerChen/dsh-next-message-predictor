@@ -361,15 +361,17 @@ export function createPersistentLedger(options) {
     }
   }
 
-  function scheduleDeferredPersist() {
+  function scheduleDeferredPersist(delayMs = settlePersistDelayMs) {
     store.persistPending = true
     if (store.deferTimer !== undefined) return
     store.deferTimer = setTimeout(() => {
       store.deferTimer = undefined
-      if (store.persistPending !== true || store.modelPaused === true) return
-      const p = store.mutations.then(() => persist())
+      // Check state INSIDE the serialized mutations queue so concurrent reserve() / modelPaused never causes double fsync or writes over paused ledger.
+      const p = store.mutations.then(() => {
+        if (store.persistPending === true && store.modelPaused !== true) return persist()
+      })
       store.mutations = p.catch(() => {})
-    }, settlePersistDelayMs)
+    }, delayMs)
     store.deferTimer?.unref?.()
   }
 
@@ -763,8 +765,8 @@ export function createPersistentLedger(options) {
     await ensureLoaded()
     if (store.modelPaused === true) return { ok: false, reason: 'ledger-paused' }
     // Coalesce a healthy pending deferred settlement into reserve()'s single fsync (saving 20-60ms on NTFS).
-    // Only flush eagerly when recovering from a real prior disk-write failure.
-    if (store.persistFailed === true) await flushPendingPersist()
+    // Flush eagerly on prior disk-write failure OR unflushed startup recovery (no deferTimer armed).
+    if (store.persistFailed === true || (store.persistPending === true && store.deferTimer === undefined)) await flushPendingPersist()
     // A failed reserve rolls the memory state back to the previous one. Only a
     // settlement that was already waiting before this reserve still needs a write;
     // otherwise the rollback matches the disk again and claiming "pending" would
@@ -824,6 +826,10 @@ export function createPersistentLedger(options) {
       if (prevDay === undefined) delete state.budgetDays[day]
       else state.budgetDays[day] = prevDay
       store.persistPending = pendingBeforeReserve
+      // Re-arm deferred settlement flush after a transient write failure during reserve() coalesce.
+      if (pendingBeforeReserve && deferSettlePersist && store.modelPaused !== true) {
+        scheduleDeferredPersist(Math.max(settlePersistDelayMs, 1000))
+      }
       return { ok: false, reason: 'ledger-write-failed' }
     }
     // Key rollback backup by unique reservationId (not dispatchKey) so an aborted-but-unwinding

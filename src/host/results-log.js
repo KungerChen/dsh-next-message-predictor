@@ -688,8 +688,10 @@ export function createResultsLog(options) {
     }
     if (hasCallId) record.c = hashId(input.callId)
     if (isOffer) {
-      // How the ring is made up, as counts only: model candidates, habit phrases, pinned phrases.
+      // How the ring is made up, as counts only: model candidates, context, habit phrases, pinned phrases.
       record.nm = modelCount
+      const nc = ring.filter((entry) => entry.source === 'context').length
+      if (nc > 0) record.nc = nc
       record.nh = ring.filter((entry) => entry.source === 'habit').length
       record.np = ring.filter((entry) => entry.source === 'pinned').length
       if (input.fallback === true) record.fb = true
@@ -800,8 +802,11 @@ export function createResultsLog(options) {
       line.source = source
       line.index = index
       if (!choiceProvided) line.choiceUnknown = true
-      const accText = entry?.ring?.[index]?.text
-      if (typeof accText === 'string' && accText.length > 0) line.accLen = accText.length
+      const accEntry = entry?.ring?.[index]
+      const accLen = typeof accEntry?.text === 'string' && accEntry.text.length > 0
+        ? accEntry.text.length
+        : (Number.isFinite(accEntry?.len) && accEntry.len > 0 ? accEntry.len : 0)
+      if (accLen > 0) line.accLen = accLen
       if (entry !== undefined) entry.accepted = { index, source, choiceUnknown: !choiceProvided }
     }
     if (entry !== undefined) {
@@ -890,7 +895,10 @@ export function createResultsLog(options) {
       if (other.sessionId !== sessionId || other.matched) continue
       if (otherId === chosen.id || (entry.turnKey !== '' && other.turnKey === entry.turnKey) || other.at <= entry.at) {
         other.matched = true
-        other.ring = other.ring.map((candidate) => ({ source: candidate.source }))
+        other.ring = other.ring.map((candidate) => ({
+          source: candidate.source,
+          len: typeof candidate.text === 'string' ? candidate.text.length : (Number.isFinite(candidate.len) ? candidate.len : 0),
+        }))
       }
     }
     const line = { kind: 'match', g: entry.hash }
@@ -1132,7 +1140,7 @@ export function createResultsLog(options) {
             disposition: null,
             acceptedSource: null,
             modelCount: Number.isInteger(line.nm) ? line.nm : legacyHabit ? 0 : 1,
-            defaultSource: legacyHabit ? 'habit' : Number.isInteger(line.nm) && line.nm === 0 ? (line.nh > 0 ? 'habit' : 'pinned') : 'model',
+            defaultSource: legacyHabit ? 'habit' : Number.isInteger(line.nm) && line.nm === 0 ? (line.nh > 0 ? 'habit' : line.np > 0 ? 'pinned' : line.nc > 0 ? 'context' : 'pinned') : 'model',
             exact: null,
             prefix: null,
             edit: null,

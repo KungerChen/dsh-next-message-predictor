@@ -168,16 +168,14 @@ export function measureEditor(anchor, card, input) {
     lineHeight: style.lineHeight,
     lineHeightPx,
     letterSpacing: style.letterSpacing,
-    boxMetrics: {
-      paddingLeft,
-      paddingRight,
-      paddingBottom,
-      borderLeft,
-      borderRight,
-      borderBottom,
-      scrollbarW,
-      direction: style.direction,
-    },
+    // Flat primitive box metrics so shallow sameEnv() comparison never re-renders on identical resize/scroll frames.
+    padLeft: paddingLeft,
+    padRight: paddingRight,
+    padBottom: paddingBottom,
+    borderLeft,
+    borderRight,
+    borderBottom,
+    direction: style.direction,
   }
 }
 

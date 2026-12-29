@@ -546,6 +546,14 @@ const MAX_REDACT_CACHE_BYTES = 4 * 1024 * 1024
 const REDACT_CACHE = new Map()
 let redactCacheBytes = 0
 
+/** Clear module-level SHA-256 redaction & constraint LRU caches on plugin dispose (zero stale RAM retention). */
+export function clearContextCaches() {
+  REDACT_CACHE.clear()
+  redactCacheBytes = 0
+  CONSTRAINT_USER_CACHE.clear()
+  CONSTRAINT_ASST_CACHE.clear()
+}
+
 function redactCacheGet(hash) {
   const entry = REDACT_CACHE.get(hash)
   if (entry === undefined) return undefined
@@ -778,7 +786,7 @@ export function redactSecrets(text) {
   const useCache = text.length >= 24 && text.length <= 262_144
   let cacheHash = ''
   if (useCache) {
-    cacheHash = createHash('sha256').update(text).digest('hex')
+    cacheHash = createHash('sha256').update(text, 'utf16le').digest('hex')
     const cached = redactCacheGet(cacheHash)
     if (cached !== undefined) {
       return cached.clean === true ? { text, redactions: 0 } : { text: cached.text, redactions: cached.redactions }
@@ -1079,7 +1087,7 @@ const TC_NEG_RE = /(?:不要|别|先别|暂不|不(?!(?:错|过|管|妨|急|用�
 const TC_REMINDER_STRIP_RE = /(?:(?:别|不要)忘(?:记|了)?|\bdon['’]?t\s+(?:forget|hesitate|wait)\s+to\b)[^，,。；;\n]*/giu
 const TC_OVERRIDE_ZH_STRIP_RE = /(?:不用|无需|不需要|先不|别|不要)(?:跑|管|等)?(?:测试|检查|单测|校验|构建|报错|日志)[^，,。；;\n]{0,6}(?:直接|马上|立刻|就|去|帮我)[^，,。；;\n]*/giu
 const TC_OVERRIDE_EN_STRIP_RE = /\b(?:skip|without|don['’]?t\s+(?:run|wait\s+for|bother\s+with)?)\b[^,.;\n]{1,24}\s+(?:and|then)\s+[^,.;\n]*/giu
-const TC_PROHIBIT_FAST_RE = /不|别|勿|禁|只|仅|先|暂|\b(?:no|not|don|never|avoid|skip|without|review|read)/iu
+const TC_PROHIBIT_FAST_RE = /不|别|勿|禁|只|仅|先|暂|无需|\b(?:no|not|don|never|avoid|skip|without|review|read|only)/iu
 const TC_UNLOCK_FAST_RE = /可以|允许|批准|现在|按|\b(?:go|approved|ok|can)/iu
 const TC_ZH_PROHIBIT = `(?:不要|别|先别|暂不|暂时不|不能|不可以|不用|无需|不需要|不准|禁止|不得|切勿|先不)`
 const TC_ZH_BRIDGE = `[\\s、A-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,20}`
@@ -1211,7 +1219,7 @@ export function extractTurnConstraints(messages, options = {}) {
 
   for (const msg of list) {
     if (msg?.role === 'assistant' && typeof msg.text === 'string') {
-      const aHash = createHash('sha256').update(msg.text).digest('hex')
+      const aHash = createHash('sha256').update(msg.text, 'utf16le').digest('hex')
       let asksChoice = tcLruGet(CONSTRAINT_ASST_CACHE, aHash)
       if (asksChoice === undefined) {
         asksChoice = TC_CHOICE_PROMPT_RE.test(msg.text)
@@ -1226,7 +1234,7 @@ export function extractTurnConstraints(messages, options = {}) {
       continue
     }
     if (msg?.role !== 'user' || typeof msg.text !== 'string') continue
-    const uHash = createHash('sha256').update(msg.text).digest('hex')
+    const uHash = createHash('sha256').update(msg.text, 'utf16le').digest('hex')
     let effect = tcLruGet(CONSTRAINT_USER_CACHE, uHash)
     if (effect === undefined) {
       effect = computeUserConstraintEffect(msg.text)
@@ -1936,7 +1944,7 @@ export function trimMessages(messages, limits) {
           : clip(turns[i].user, scaled, 0.4)
         const st = getMsgStats('user', clipped.text)
         if (usedCodePoints + st.codePoints > effMaxCP) continue
-        if (usedTokens + Math.max(1, Math.ceil(st.cjk * 1.05 + st.other / 3.6 + 2)) > effMaxTok) continue
+        if (usedTokens + Math.floor(st.cjk * 1.05 + st.other / 3.6) > effMaxTok) continue
         users.set(i, clipped.text)
         const candidate = flatten(users, assistants)
         const measured = measureFast(candidate)
@@ -1976,7 +1984,7 @@ export function trimMessages(messages, limits) {
       const clipped = clip(text, earlierAssistantChars, finalHeadRatio)
       const st = getMsgStats('assistant', clipped.text)
       if (usedCodePoints + st.codePoints > secondaryMaxCodePoints) continue
-      if (usedTokens + Math.max(1, Math.ceil(st.cjk * 1.05 + st.other / 3.6 + 2)) > secondaryTokenLimit) continue
+      if (usedTokens + Math.floor(st.cjk * 1.05 + st.other / 3.6) > secondaryTokenLimit) continue
       assistants.set(i, clipped.text)
       const candidate = flatten(users, assistants)
       const measured = measureFast(candidate)
@@ -2766,7 +2774,8 @@ export function createSessionContextReader(options) {
               /^(?:npm|pnpm|yarn|bun|npx|pytest|uv|poetry|go|cargo|dotnet|mvn|gradle|deno|swift|flutter|rspec|phpunit|ctest|node|vitest|jest|tsc|eslint|ruff|mypy|playwright|make)\b/iu.test(cand) &&
               TEST_RUNNER_CMD_RE.test(cand) &&
               !PURE_PRINT_CMD_RE.test(cand) &&
-              !/\[REDACTED|\[USER\]|[;&|<>`]|\b[A-Za-z_]\w*=/u.test(cand) &&
+              /^[A-Za-z0-9_.:/@ -]+$/u.test(cand) &&
+              !cand.includes('..') &&
               redactSecrets(cand).redactions === 0
             ) {
               return cand
@@ -2786,12 +2795,12 @@ export function createSessionContextReader(options) {
         if (recalledErrorTarget === '') {
           const errHit = /(?:FAIL\s+([A-Za-z0-9_./-]{3,48})|\b(TS\d{4}|error\[E\d+\])\b)/u.exec(txt)
           const errCand = (errHit?.[1] ?? errHit?.[2] ?? '').trim()
-          if (errCand !== '' && !/\[REDACTED|\[USER\]/u.test(errCand) && redactSecrets(errCand).redactions === 0) recalledErrorTarget = errCand
+          if (errCand !== '' && !errCand.includes('..') && !/^(?:[\\/~]|[A-Za-z]:[\\/])/u.test(errCand) && !/\[REDACTED|\[USER\]/u.test(errCand) && redactSecrets(errCand).redactions === 0) recalledErrorTarget = errCand
         }
         if (recalledFileTarget === '') {
           const fileHit = /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?js|tsx?|py|go|rs|java|css|html|json|md))`/u.exec(txt)
           const fileCand = (fileHit?.[1] ?? '').trim()
-          if (fileCand !== '' && !/\[REDACTED|\[USER\]/u.test(fileCand) && redactSecrets(fileCand).redactions === 0) recalledFileTarget = fileCand
+          if (fileCand !== '' && !fileCand.includes('..') && !/^(?:[\\/~]|[A-Za-z]:[\\/])/u.test(fileCand) && !/\[REDACTED|\[USER\]/u.test(fileCand) && redactSecrets(fileCand).redactions === 0) recalledFileTarget = fileCand
         }
       }
       const finalTail = (redacted.at(-1)?.text ?? '').slice(-400)

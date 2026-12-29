@@ -148,6 +148,7 @@ const INITIAL_ASSIST = {
    */
   candidates: NO_CANDIDATES,
   sources: NO_CANDIDATES,
+  originalIndices: NO_CANDIDATES,
   candidateIndex: 0,
   /** Exact plain-text draft prefix matching the active offer during type-ahead / multi-step partial adoption. */
   matchedPrefix: '',
@@ -478,6 +479,7 @@ export function createClientRuntime(options) {
       text: state.text,
       candidates: state.candidates,
       sources: state.sources,
+      ...(Array.isArray(state.originalIndices) && state.originalIndices.length === state.candidates.length ? { originalIndices: state.originalIndices } : {}),
       candidateIndex: state.candidateIndex,
       suggestionId: state.suggestionId,
       expiresAt: state.expiresAt,
@@ -573,6 +575,7 @@ export function createClientRuntime(options) {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered' || state.suggestionId === '' || isLocalOnlyOffer(state)) return
     const index = Number.isInteger(state.candidateIndex) ? state.candidateIndex : 0
+    const originalIndex = Array.isArray(state.originalIndices) && Number.isInteger(state.originalIndices[index]) ? state.originalIndices[index] : index
     const source = state.sources[index] ?? SOURCE_MODEL
     const opp = opportunities.get(state.turnKey)
     const ts = now()
@@ -605,8 +608,8 @@ export function createClientRuntime(options) {
       suggestionId: state.suggestionId,
       sessionId: state.sessionId,
       event: 'shown',
-      index,
-      originalIndex: index,
+      index: originalIndex,
+      originalIndex,
       source,
     }).catch(() => {})
   }
@@ -789,6 +792,9 @@ export function createClientRuntime(options) {
         }
       }
     }
+    const originalIndices = Array.isArray(result.originalIndices) && result.originalIndices.length === candidates.length
+      ? result.originalIndices
+      : candidates.map((_, i) => i)
     const candidateIndex = Number.isInteger(result.candidateIndex) && result.candidateIndex >= 0 && result.candidateIndex < candidates.length ? result.candidateIndex : 0
     setAssist({
       ...INITIAL_ASSIST,
@@ -796,6 +802,7 @@ export function createClientRuntime(options) {
       text: candidates[candidateIndex] ?? result.text,
       candidates,
       sources,
+      originalIndices,
       candidateIndex,
       matchedPrefix: typeof result.matchedPrefix === 'string' ? result.matchedPrefix : '',
       suggestionId: result.suggestionId,
@@ -1197,6 +1204,7 @@ export function createClientRuntime(options) {
     const pauseChanged = known !== null && (!sameHost || value.pauseRevision !== known.value.pauseRevision)
     const terminalChanged = sameTurn && value.turnRevision !== known.value.turnRevision
     const next = { ...value, available: true, pauseAvailable: true, pending: false, reason: '' }
+    const wasStale = now() - lastSessionCheckAt > SESSION_FRESH_MS
     knownSessionSnapshot = { query, value }
     lastSessionCheckAt = now()
     const sessionStateChanged = !previous.available || !previous.pauseAvailable || previous.pending || previous.reason ||
@@ -1218,7 +1226,9 @@ export function createClientRuntime(options) {
         workInvalidated = true
       }
     }
-    if (latestEnv !== null && (sessionStateChanged || workInvalidated || active.status === 'waiting')) sync(latestEnv)
+    if (latestEnv !== null && (sessionStateChanged || workInvalidated || wasStale || active.status === 'waiting' || completionArm !== null || pendingBySession.has(query.sessionId) || offersBySession.has(query.sessionId))) {
+      sync(latestEnv)
+    }
     return true
   }
 
@@ -1338,7 +1348,7 @@ export function createClientRuntime(options) {
     return true
   }
 
-  function scheduleAuto(env, tkey, triggerPath = 'immediate-foreground') {
+  function scheduleAuto(env, tkey, triggerPath = 'immediate-foreground', armedIdleAt = null) {
     clearTimer()
     registerOpportunity(env, triggerPath)
     setAssist({
@@ -1352,10 +1362,9 @@ export function createClientRuntime(options) {
       configRevision: configStore.getSnapshot().revision,
     })
     const delay = Math.max(0, Number(configStore.getSnapshot().config.triggerDelayMs) || 0)
-    // Overlap session.state RTT with triggerDelayMs instead of waiting sequentially after session.state returns.
-    const elapsedSinceIdle = completionArm !== null && completionArm.turnKey === tkey && typeof completionArm.idleAt === 'number'
-      ? Math.max(0, now() - completionArm.idleAt)
-      : 0
+    // Overlap session.state RTT with triggerDelayMs using captured idleAt (bounded 0..5000ms).
+    const rawElapsed = typeof armedIdleAt === 'number' ? now() - armedIdleAt : 0
+    const elapsedSinceIdle = rawElapsed >= 0 && rawElapsed <= 5000 ? rawElapsed : 0
     const remainingDelay = Math.max(0, delay - elapsedSinceIdle)
     timer = setTimeout(() => {
       timer = undefined
@@ -1466,7 +1475,7 @@ export function createClientRuntime(options) {
             endWithoutOffer({ ...INITIAL_ASSIST, status: 'failed', reason: 'transport', error: textOf(error), sessionId: env.sessionId })
             return
           }
-          void requestPrediction(trigger, currentEnv, 1, attempt)
+          void requestPrediction(trigger, currentEnv, 1, attempt, intent)
         }, RETRY_DELAY_MS)
         timer?.unref?.()
         return
@@ -1818,7 +1827,7 @@ export function createClientRuntime(options) {
         if (!Array.isArray(list)) return
         for (let i = 0; i < list.length; i += 1) {
           const p = list[i]
-          if (typeof p !== 'string' || !nmpPrefixMatches(p, draftStr)) continue
+          if (typeof p !== 'string' || /\{(?:cmd|file|error)\}/u.test(p) || !nmpPrefixMatches(p, draftStr)) continue
           const k = normalizePhraseKey(p)
           if (k === '' || seenKeys.has(k)) continue
           seenKeys.add(k)
@@ -2253,8 +2262,9 @@ export function createClientRuntime(options) {
       // composer after the completed turn appears. Keep the existing bounded
       // arm only while this is the sole blocker; user actions still cancel it.
       if (check.reason === 'input-frozen' && eligibility({ ...env, phase: 'plain' }).ok) return
+      const armedIdleAt = completionArm?.idleAt ?? null
       completionArm = null
-      if (check.ok) scheduleAuto(env, tkey)
+      if (check.ok) scheduleAuto(env, tkey, 'immediate-foreground', armedIdleAt)
       // B01：失焦/不可见时先记下，聚焦后补发（Host 仍有 30 分钟窗口）。
       else if (check.reason === 'window-inactive') rememberPending({ ...env, turnKey: tkey })
       return
@@ -2343,14 +2353,28 @@ export function createClientRuntime(options) {
       if (status !== 'requesting' && status !== 'offered') setNotice({ kind: 'none', reason, sessionId, at: now() })
       return { ok: false, reason }
     }
-    // Explicit intent steering from Candidate Deck 2.0 dispatches a steered manual prediction directly.
+    // Explicit intent steering from Candidate Deck 2.0 goes through full manual guardrails (empty-draft only, manualLimit, acceptedTurns, manualFallback & predicting notice).
     if (requestedIntent !== '' && env !== null && env.turnId !== '') {
-      const steerCheck = eligibility(env, { allowMatchedPrefix: true })
+      const steerCheck = eligibility(env)
       if (!steerCheck.ok) return refuse(steerCheck.reason)
       const tkey = turnKeyOf(env)
-      const nextAttempt = servedManual.get(tkey) ?? 0
+      if (acceptedTurns.has(tkey)) return refuse('turn-accepted')
+      const used = servedManual.get(tkey) ?? 0
+      if (used >= manualLimit()) return refuse('manual-limit')
+      if (used >= 10) return refuse('manual-limit')
+      clearManualFallback(true)
+      if (status === 'offered' && currentAssist.suggestionId !== '' && !isLocalOnlyOffer(currentAssist)) {
+        manualFallback = { record: offerRecord(currentAssist) }
+        clearOffer('idle')
+      }
+      suppressedTurns.delete(tkey)
+      dismissedTurns.delete(tkey)
+      suspendedOffers.delete(tkey)
+      clearTimer()
+      completionArm = null
+      setNotice({ kind: 'predicting', reason: '', sessionId, at: now() })
       abortInflight()
-      void requestPrediction('manual', env, 0, nextAttempt, requestedIntent)
+      void requestPrediction('manual', env, 0, used, requestedIntent)
       return { ok: true, local: false, intent: requestedIntent }
     }
     // During active prefix continuation, Alt+\ cycles locally through candidates matching the typed prefix.
@@ -2375,7 +2399,7 @@ export function createClientRuntime(options) {
     // explicit manual Alt+\ opens (or cycles) a draft-only 0ms local-pin ring without calling Host or LLM.
     if (env !== null && env.turnId === '' && semanticEmpty(env)) {
       const pinned = Array.isArray(configStore.getSnapshot().config.pinnedPhrases)
-        ? configStore.getSnapshot().config.pinnedPhrases.filter((p) => typeof p === 'string' && p.trim() !== '')
+        ? configStore.getSnapshot().config.pinnedPhrases.filter((p) => typeof p === 'string' && p.trim() !== '' && !/\{(?:cmd|file|error)\}/u.test(p))
         : []
       if (pinned.length > 0) {
         const blankCheck = eligibility(env, { allowBlankTurn: true })
@@ -2626,13 +2650,16 @@ export function createClientRuntime(options) {
     if (!canRunBuild() || config.sendOnTab !== true || !validSessionVersion(sessionVersion) ||
       !currentSessionVersion(sessionVersion)) return 'session-state-changed'
     if (capabilities.sendClaim !== true) return 'send-unavailable'
+    const origIdx = Array.isArray(painted.originalIndices) && Number.isInteger(painted.originalIndices[painted.candidateIndex])
+      ? painted.originalIndices[painted.candidateIndex]
+      : painted.candidateIndex
     try {
       const body = await rpc(OPERATION_SEND_CLAIM, {
         suggestionId: painted.suggestionId,
         sessionId: painted.sessionId,
         expectedConfigRevision: revision,
         sessionVersion,
-        ...(Number.isInteger(painted.candidateIndex) ? { index: painted.candidateIndex } : {}),
+        ...(Number.isInteger(origIdx) ? { index: origIdx } : {}),
         ...(typeof painted.sources?.[painted.candidateIndex] === 'string' ? { source: painted.sources[painted.candidateIndex] } : {}),
       }, signal, SEND_CLAIM_TIMEOUT_MS)
       if (signal.aborted || disposed) return 'session-state-changed'
@@ -2672,12 +2699,16 @@ export function createClientRuntime(options) {
     const matchedPrefix = state.matchedPrefix !== '' && env.draft === state.matchedPrefix && nmpPrefixMatches(state.text, env.draft)
       ? state.matchedPrefix
       : ''
+    const originalIndex = Array.isArray(state.originalIndices) && Number.isInteger(state.originalIndices[state.candidateIndex])
+      ? state.originalIndices[state.candidateIndex]
+      : state.candidateIndex
     return {
       text: state.text,
       insertText: matchedPrefix !== '' ? state.text.slice(matchedPrefix.length) : state.text,
       matchedPrefix,
       partial: matchedPrefix !== '',
       index: state.candidateIndex,
+      originalIndex,
       source: state.sources[state.candidateIndex] ?? SOURCE_MODEL,
       suggestionId: state.suggestionId,
       turnKey: state.turnKey,
@@ -2746,13 +2777,14 @@ export function createClientRuntime(options) {
       turnId: offer.turnId ?? '',
       sessionId: offer.sessionId ?? '',
     })
+    const reportedAcceptedIndex = Number.isInteger(offer.originalIndex) ? offer.originalIndex : offer.index
     reportTerminal(OPERATION_ACCEPTED, {
       schemaVersion: SCHEMA_VERSION,
       operation: OPERATION_ACCEPTED,
       suggestionId: offer.suggestionId,
       sessionId: offer.sessionId ?? '',
       // Which entry of the ring was taken, for the statistics by source.
-      ...(Number.isInteger(offer.index) ? { index: offer.index } : {}),
+      ...(Number.isInteger(reportedAcceptedIndex) ? { index: reportedAcceptedIndex } : {}),
       ...(typeof offer.source === 'string' ? { source: offer.source } : {}),
     })
   }
@@ -2774,7 +2806,7 @@ export function createClientRuntime(options) {
     })
   }
 
-  /** Remove one candidate from the active ring without killing the whole turn's offer (Deck 2.0). */
+  /** Remove one candidate from the active ring without killing the whole turn's offer (Deck 2.0), preserving original Host indices & continuation matches. */
   function dismissCandidate(index) {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered' || !Array.isArray(state.candidates) || !Number.isInteger(index) || index < 0 || index >= state.candidates.length) {
@@ -2783,18 +2815,35 @@ export function createClientRuntime(options) {
     if (state.candidates.length <= 1) {
       return dismissCurrent(latestEnv)
     }
+    const baseOrig = Array.isArray(state.originalIndices) && state.originalIndices.length === state.candidates.length
+      ? state.originalIndices
+      : state.candidates.map((_, i) => i)
     const nextCandidates = state.candidates.filter((_, i) => i !== index)
     const nextSources = Array.isArray(state.sources) ? state.sources.filter((_, i) => i !== index) : []
-    const nextIndex = state.candidateIndex >= nextCandidates.length
+    const nextOriginalIndices = baseOrig.filter((_, i) => i !== index)
+    let nextIndex = state.candidateIndex >= nextCandidates.length
       ? 0
       : (state.candidateIndex > index ? state.candidateIndex - 1 : state.candidateIndex)
-    setAssist({
+    if (typeof state.matchedPrefix === 'string' && state.matchedPrefix !== '') {
+      if (!nmpPrefixMatches(nextCandidates[nextIndex], state.matchedPrefix)) {
+        const matchIdx = nextCandidates.findIndex((c) => nmpPrefixMatches(c, state.matchedPrefix))
+        if (matchIdx < 0) return dismissCurrent(latestEnv)
+        nextIndex = matchIdx
+      }
+    }
+    const nextAssist = {
       ...state,
       text: nextCandidates[nextIndex],
       candidates: nextCandidates,
       sources: nextSources,
+      originalIndices: nextOriginalIndices,
       candidateIndex: nextIndex,
-    })
+    }
+    setAssist(nextAssist)
+    if (suspendedOffers.has(state.turnKey)) {
+      const prevSusp = suspendedOffers.get(state.turnKey)
+      suspendedOffers.set(state.turnKey, { ...prevSusp, record: offerRecord(nextAssist) })
+    }
     return true
   }
 
@@ -2818,13 +2867,16 @@ export function createClientRuntime(options) {
     suspendedOffers.delete(state.turnKey)
     clearTimer()
     setAssist({ ...INITIAL_ASSIST, status: 'dismissed', suggestionId: state.suggestionId, turnKey: state.turnKey, turnId: state.turnId, sessionId: state.sessionId })
+    const reportedDismissIndex = Array.isArray(state.originalIndices) && Number.isInteger(state.originalIndices[state.candidateIndex])
+      ? state.originalIndices[state.candidateIndex]
+      : state.candidateIndex
     reportTerminal(OPERATION_DISMISS, {
       schemaVersion: SCHEMA_VERSION,
       operation: OPERATION_DISMISS,
       suggestionId: state.suggestionId,
       sessionId: state.sessionId,
       turnKey: state.turnKey,
-      ...(Number.isInteger(state.candidateIndex) ? { index: state.candidateIndex } : {}),
+      ...(Number.isInteger(reportedDismissIndex) ? { index: reportedDismissIndex } : {}),
       ...(typeof state.sources?.[state.candidateIndex] === 'string' ? { source: state.sources[state.candidateIndex] } : {}),
     })
     return true

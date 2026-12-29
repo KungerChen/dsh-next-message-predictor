@@ -11,7 +11,8 @@ const GRAPHEME_SEGMENTER =
     ? new Intl.Segmenter('zh', { granularity: 'grapheme' })
     : null
 
-const SIMPLE_GRAPHEME_RE = /^[\u0020-\u007E\u3000-\u30FF\u3400-\u9FFF\uAC00-\uD7A3\uFF00-\uFFEF]*$/u
+// Exclude NFD Japanese combining voiced/semi-voiced marks (\u3099, \u309A, \uFF9E, \uFF9F).
+const SIMPLE_GRAPHEME_RE = /^[\u0020-\u007E\u3000-\u3098\u309B-\u30FF\u3400-\u9FFF\uAC00-\uD7A3\uFF00-\uFF9D\uFFA0-\uFFEF]*$/u
 
 /** Count user-visible grapheme clusters (never split emoji or CJK extensions). */
 export function countGraphemes(text) {
