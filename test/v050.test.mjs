@@ -365,7 +365,7 @@ test('fallback: no model call means no credit and no allowance used, and the exa
     const limits = { current: { dailyRequestLimit: 1, dailyTokenBudget: 500000 } }
     const ledger = openLedger(home, limits)
     const modelProvider = modelSaying((call) => say(`建议${call}`))
-    const service = makeService({ contextReader: contextReaderWith([]), modelProvider, ledger, config: { pinnedPhrases: ['Ship it'], manualLimit: 2 } })
+    const service = makeService({ contextReader: contextReaderWith([]), modelProvider, ledger, config: { pinnedPhrases: ['Check the logs'], manualLimit: 2 } })
     assert.equal((await service.handle(predict('a0'))).body.result.kind, 'offer')
     assert.equal(ledger.snapshot().requests, 1, 'the daily request limit is now reached')
     for (const [requestId, attempt] of [['m0', 0], ['m1', 1]]) {
@@ -388,7 +388,7 @@ test('fallback: no model call means no credit and no allowance used, and the exa
 
 test('fallback: once the model was asked, the call was spent even if the user then gets their own phrases', async () => {
   const modelProvider = modelSaying(() => say(null))
-  const service = makeService({ contextReader: contextReaderWith([]), modelProvider, config: { pinnedPhrases: ['Ship it'], manualLimit: 1 } })
+  const service = makeService({ contextReader: contextReaderWith([]), modelProvider, config: { pinnedPhrases: ['Check the logs'], manualLimit: 1 } })
   assert.equal((await service.handle(predict('m0', { trigger: 'manual' }))).body.result.fallback, true)
   const second = await service.handle(predict('m1', { trigger: 'manual', attempt: 1 }))
   // The single manual call is used up; the phrases are still offered, without another model call.

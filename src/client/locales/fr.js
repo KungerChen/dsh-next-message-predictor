@@ -515,4 +515,5 @@ export const NMP_LOCALE_FR = {
   "settings.insightReversed": "{n}% des acceptations ont inversé l'intention ; le manuel réduit les écarts.",
   "settings.sourceHabit": "Habitude",
   "settings.sourcePinned": "Épinglée",
+  "settings.sourceContext": "Contexte",
 }

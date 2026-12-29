@@ -83,7 +83,8 @@ test('Wave 20C: context-builder tail recall picks last match & allows pytest :: 
   reader2.noteEvent(live2, events2[3])
   const r2 = await reader2.read({ sessionId: 's-20c-recall-2', turnId: 't1a3', completedEventSeq: 4, branchEpoch: 'v1' }, DEFAULT_CONFIG)
   assert.equal(r2.ok, true)
-  assert.equal(r2.contextEntities.error, 'CONFLICT (content)')
+  // Wave 21: conflict markers must NOT overwrite a real recalled error code in contextEntities.error.
+  assert.equal(r2.contextEntities.error, 'ERR_TEST_FAILURE')
 })
 
 test('Wave 20C: computeTelemetryInsights surfaces undoable intentReversed insight & avoids duplicating preferManual', () => {

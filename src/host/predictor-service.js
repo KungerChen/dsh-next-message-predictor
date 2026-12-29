@@ -243,6 +243,7 @@ export function createPredictorService(options) {
   let revision = configRevision(effective.config)
   let lastCommittedRevision = revision
   let lastRoute = null
+  const lastRouteBySession = boundedMap(32)
   // 调用方传入的是同一份配置的校验结果；合并去重，写入新配置后整体替换。
   let configErrors = [...new Set([...(Array.isArray(options.configErrors) ? options.configErrors : []), ...effective.errors])]
   if (ledger !== null && typeof ledger.ensureLoaded === 'function') {
@@ -271,13 +272,26 @@ export function createPredictorService(options) {
     ring.push(ms)
     if (ring.length > 9) ring.shift()
   }
-  const isCurrentRouteFast = () => {
-    if (effective.config.modelMode === 'session' && !lastRoute) return false
-    const key = `${lastRoute?.provider ?? ''}\u0000${lastRoute?.model ?? ''}\u0000${lastRoute?.reasoningEffort ?? ''}`
+  const routeKeyFor = (sessionId) => {
+    if (effective.config.modelMode === 'fixed' && effective.config.fixedProvider && effective.config.fixedModel) {
+      return `${effective.config.fixedProvider}\u0000${effective.config.fixedModel}\u0000${effective.config.reasoningEffort ?? ''}`
+    }
+    const sr = sessionId ? lastRouteBySession.get(sessionId) : null
+    if (sr) return `${sr.provider ?? ''}\u0000${sr.model ?? ''}\u0000${sr.reasoningEffort ?? ''}`
+    if (effective.config.modelMode === 'session' && !lastRoute) return ''
+    return `${lastRoute?.provider ?? ''}\u0000${lastRoute?.model ?? ''}\u0000${lastRoute?.reasoningEffort ?? ''}`
+  }
+  const currentRouteP50 = (sessionId) => {
+    const key = routeKeyFor(sessionId)
+    if (key === '') return null
     const ring = routeLatencyRing.get(key)
-    if (ring === undefined || ring.length < 3) return false
+    if (ring === undefined || ring.length < 3) return null
     const sorted = [...ring].sort((a, b) => a - b)
-    return sorted[sorted.length >> 1] < 450
+    return sorted[sorted.length >> 1]
+  }
+  const isCurrentRouteFast = (sessionId) => {
+    const p50 = currentRouteP50(sessionId)
+    return p50 !== null && p50 < 450
   }
   const indexCacheKey = (cacheKey, trigger) => {
     const parts = cacheKey.split('\u0000')
@@ -323,7 +337,7 @@ export function createPredictorService(options) {
   /** RAM-only per-session soft dismissal memory ({ key, at }, 15 min TTL, max 5 per session, cleared on dispose). */
   const DISMISS_MEMORY_TTL_MS = 15 * 60 * 1000
   const recentDismissedKeysBySession = boundedMap(64)
-  /** Privacy-preserving RAM-only accepted phrase affinity (SHA-256 16-hex -> { count, at }, 24h TTL, zero plaintext). */
+  /** Privacy-preserving RAM-only accepted phrase affinity (64-bit FNV-1a 16-hex -> { count, at }, 24h TTL, zero plaintext). */
   const AFFINITY_TTL_MS = 24 * 60 * 60 * 1000
   const AFFINITY_HALF_LIFE_MS = 6 * 60 * 60 * 1000
   const recentAcceptedByHash = boundedMap(64)
@@ -900,6 +914,7 @@ export function createPredictorService(options) {
         .filter((e) => e && typeof e.key === 'string' && typeof e.at === 'number' && e.at > dismissCutoff)
         .map((e) => e.key),
     )
+    const habitOut = []
     if (config.habitSuggestions === true) {
       let habits = []
       if (Array.isArray(fullMessages)) {
@@ -983,7 +998,17 @@ export function createPredictorService(options) {
             .sort((a, b) => b.score - a.score || a.idx - b.idx)
             .map((entry) => entry.text)
         : habitList
-      for (const text of rankedHabits) add(text, SOURCE_HABIT)
+      for (const text of rankedHabits) habitOut.push(text)
+    }
+    const hasPassPhase = ctx.turnStats?.testRuns > 0 && !needsTest && !hasError
+    const hasConflictPhase = /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(finalAssistantText) &&
+      !/(?:\bno\s+(?:merge\s+)?conflicts?\b|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(finalAssistantText)
+    const hasStrongPhase = hasError || needsTest || hasConflictPhase || ctx.assistantAskingHighImpact === true || (ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true)
+    if (habitOut.length > 1 && (hasPassPhase || hasConflictPhase)) {
+      habitOut.sort((a, b) => {
+        const s = (t) => (hasPassPhase && /(?:diff|review|pr\b|提交|总结|排查)/iu.test(t) ? 2 : 0) + (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(t) ? 3 : 0)
+        return s(b) - s(a)
+      })
     }
     const rawPinned = Array.isArray(config.pinnedPhrases) ? config.pinnedPhrases : []
     // Expand dynamic context-variable macros (`{cmd}`, `{file}`, `{error}`), silently skipping unresolved macros.
@@ -1000,7 +1025,7 @@ export function createPredictorService(options) {
     }
     // Language-, workflow-, affinity-, and dismissal-aware pinned phrase reranking (preserves user order in Chinese chats so English CLI pins like `npm run check` stay in place).
     const lang = ctx.conversationLanguage === 'en' ? 'en' : ctx.conversationLanguage === 'zh' ? 'zh' : ''
-    const rankedPinned = expandedPinned.length > 1 && (lang === 'en' || needsTest || hasError || localDismissedKeys.size > 0 || recentAcceptedByHash.size > 0)
+    const rankedPinned = expandedPinned.length > 1 && (lang === 'en' || needsTest || hasError || hasPassPhase || hasConflictPhase || localDismissedKeys.size > 0 || recentAcceptedByHash.size > 0)
       ? expandedPinned
           .map((text, idx) => {
             if (typeof text !== 'string') return { text, idx, score: -100 }
@@ -1009,6 +1034,8 @@ export function createPredictorService(options) {
             if (lang === 'en') score += hasCjk ? -2 : 2
             if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
             if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
+            if (hasPassPhase && /(?:diff|review|pr\b|提交|总结)/iu.test(text)) score += 2
+            if (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(text)) score += 3
             if (localDismissedKeys.size > 0 && localDismissedKeys.has(affinityKey(normalizePhraseKey(text)))) score -= 4
             score += affinityBoost(text)
             return { text, idx, score }
@@ -1016,25 +1043,35 @@ export function createPredictorService(options) {
           .sort((a, b) => b.score - a.score || a.idx - b.idx)
           .map((entry) => entry.text)
       : expandedPinned
-    for (const text of rankedPinned) add(text, macroExpandedTexts.has(text) ? SOURCE_CONTEXT : SOURCE_PINNED)
-    // Zero-latency contextual instant follow-ups fill remaining slots behind explicit user habits & pins
-    // (and lead automatically when the user has no pins/habits); strictly gated on evidenceStatus === 'readable'.
-    if (out.length < LOCAL_PHRASES_MAX && ctx.evidenceStatus === 'readable') {
-      const instantList = buildInstantCandidates({
-        constraints: ctx,
-        turnStats: ctx.turnStats,
-        entities: ctx.contextEntities,
-        openLoopTarget: ctx.openLoopTarget ?? '',
-        finalAssistantText,
-        conversationLanguage: ctx.conversationLanguage,
-        maxChars: config.maxSuggestionGraphemes,
-        maxCount: 3,
-      })
-      for (const text of instantList) {
-        if (localDismissedKeys.size > 0 && localDismissedKeys.has(affinityKey(normalizePhraseKey(text)))) continue
-        add(text, SOURCE_CONTEXT)
-      }
+    // Reserve 1–2 slots for strong-phase instant candidates or macro-expanded phrases so heavy pin/habit users still see context-aware zero-latency help.
+    const instantCandidates = ctx.evidenceStatus === 'readable'
+      ? buildInstantCandidates({
+          constraints: ctx,
+          turnStats: ctx.turnStats,
+          entities: ctx.contextEntities,
+          openLoopTarget: ctx.openLoopTarget ?? '',
+          finalAssistantText,
+          conversationLanguage: ctx.conversationLanguage,
+          maxChars: config.maxSuggestionGraphemes,
+          maxCount: 3,
+        }).filter((text) => !(localDismissedKeys.size > 0 && localDismissedKeys.has(affinityKey(normalizePhraseKey(text)))))
+      : []
+    const macroList = rankedPinned.filter((t) => macroExpandedTexts.has(t))
+    const regularPinned = rankedPinned.filter((t) => !macroExpandedTexts.has(t))
+    const reservedCount = hasStrongPhase ? Math.min(2, instantCandidates.length + macroList.length) : (macroList.length > 0 ? 1 : 0)
+    const userBudget = Math.max(1, LOCAL_PHRASES_MAX - reservedCount)
+    for (const text of habitOut) {
+      if (out.length >= userBudget) break
+      add(text, SOURCE_HABIT)
     }
+    for (const text of regularPinned) {
+      if (out.length >= userBudget) break
+      add(text, SOURCE_PINNED)
+    }
+    for (const text of macroList) add(text, SOURCE_CONTEXT)
+    for (const text of instantCandidates) add(text, SOURCE_CONTEXT)
+    for (const text of habitOut) add(text, SOURCE_HABIT)
+    for (const text of regularPinned) add(text, SOURCE_PINNED)
     return out
   }
 
@@ -1730,6 +1767,9 @@ export function createPredictorService(options) {
       const actualRoute = outcome.route?.provider ? outcome.route : route
       const actualEffort = outcome.effort ?? ''
       lastRoute = { ...actualRoute, reasoningEffort: actualEffort }
+      if (request.anchor?.sessionId) {
+        lastRouteBySession.set(request.anchor.sessionId, { ...actualRoute, reasoningEffort: actualEffort })
+      }
       recordRouteLatency(actualRoute, actualEffort, elapsedMs)
       diagnostics.record('model-finished', {
         finish: outcome.finishKind,
@@ -2807,7 +2847,7 @@ export function createPredictorService(options) {
         effective.config.enabled === true &&
         effective.config.manualOnly !== true &&
         autoAllowed &&
-        !isCurrentRouteFast() &&
+        !isCurrentRouteFast(sessionId) &&
         !latestSnap.paused &&
         latestSnap.terminal === '' &&
         prewarm !== undefined &&
@@ -3123,6 +3163,7 @@ export function createPredictorService(options) {
     if (!disposed) {
       if (nextRevision !== revision) {
         lastRoute = null
+        lastRouteBySession.clear()
         clearPrewarm()
         registry.cancelWhere(() => true)
         resultCache.clear()
@@ -3182,6 +3223,7 @@ export function createPredictorService(options) {
       mode: providerMode(effective.config),
       route,
       modelMode: effective.config.modelMode,
+      routeP50: currentRouteP50(''),
       promptVersion: PROMPT_VERSION,
       capabilities: { ...capabilities, sessionState: true, sendClaim: adapter.sendClaimAvailable?.() === true, cachePeek: true, routeTest: true },
       mainPrefixStatus: {
@@ -3238,6 +3280,7 @@ export function createPredictorService(options) {
     cachedKeysByAnchor.clear()
     habitCacheBySession.clear()
     routeLatencyRing.clear()
+    lastRouteBySession.clear()
     offeredTexts.clear()
     requestMemory.clear()
     offerMetaById.clear()

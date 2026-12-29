@@ -194,7 +194,7 @@ export function validateSuggestionText(raw, options) {
   if (/[\r\n\u0085\u2028\u2029]/u.test(text)) return { ok: false, reason: 'multiline' }
   if (CONTROL_RE.test(text) || hasLoneSurrogate(text)) return { ok: false, reason: 'control-character' }
   if (PROTOCOL_MARKER_RE.test(text)) return { ok: false, reason: 'protocol-marker' }
-  if (HTML_TAG_RE.test(text)) return { ok: false, reason: 'html-tag' }
+  if (text.includes('<') && HTML_TAG_RE.test(text)) return { ok: false, reason: 'html-tag' }
   // A long payload is rejected, never truncated: truncation can cut a negation,
   // an object, or a qualifier out of the candidate.
   if (countGraphemes(text) > maxGraphemes) return { ok: false, reason: 'too-long' }

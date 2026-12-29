@@ -17,7 +17,7 @@ const MACRO_TOKEN_RE = /\{(cmd|file|error)\}/gu
 const SAFE_ENTITY_FILE_RE = /^[A-Za-z0-9_./-]+$/u
 const SAFE_ENTITY_ERR_RE = /^[A-Za-z0-9_.:/-]+$/u
 const SENSITIVE_ENTITY_RE = /(?:\.env|secret|cred(?:ential|s)?|pass(?:wd|word|phrase)?|pwd|api[_-]?key|token|(?:^|[\\/])auth\.(?:json|ya?ml|toml|env|ini)|oauth|jwt|cookie|private(?:[_-]key|\.(?:json|ya?ml|pem|key))|id_(?:rsa|dsa|ecdsa|ed25519)|npmrc|pypirc|netrc|htpasswd|kubeconfig|service[-_]?account|keystore|vault|tfstate|tfvars|\.(?:pem|key|p12|pfx|jks)(?:\.|$))/iu
-const OPEN_LOOP_DANGEROUS_RE = /(?:^|[\s;|&])(?:rm\s+-[a-z]+|curl|wget|bash|sh|pwsh|powershell|chmod|chown|sudo)(?:[\s;|&]|$)/iu
+const OPEN_LOOP_DANGEROUS_RE = /(?:^|[\s;|&])(?:rm\s+-[a-z]+|curl|wget|bash|sh|pwsh|powershell|chmod|chown|sudo|python3?|node|cmd\s+\/c|env\s+[A-Za-z_]|xargs|source|export)(?:[\s;|&]|$)/iu
 
 function isSafePathOrErrorEntity(value, kind = 'error') {
   if (typeof value !== 'string') return false
@@ -106,7 +106,10 @@ export function buildInstantCandidates(input) {
 
   // 1) Unresolved error / non-zero exit (respects readonly/no-code restrictions).
   const assistantTextEarly = typeof finalAssistantText === 'string' ? finalAssistantText : ''
-  if (/(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(assistantTextEarly)) {
+  if (
+    /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(assistantTextEarly) &&
+    !/(?:\bno\s+(?:merge\s+)?conflicts?\b|\bno\s+<<<<<<<\b|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(assistantTextEarly)
+  ) {
     rawProposals.push(
       codeRestricted
         ? (lang === 'en' ? 'Inspect the conflicting files' : '查看冲突文件')
@@ -147,7 +150,10 @@ export function buildInstantCandidates(input) {
         rawProposals.push(lang === 'en' ? 'Add edge-case tests' : '补充边界测试用例')
       }
     }
-    if (/(?:ready\s+for\s+(?:a\s+)?pr|pull\s+request|合并请求|准备提\s*PR)/iu.test(assistantTextEarly)) {
+    if (
+      /(?:ready\s+for\s+(?:a\s+)?pr|pull\s+request|合并请求|准备提\s*PR)/iu.test(assistantTextEarly) &&
+      !/(?:\b(?:do\s+not|don['’]?t)\s+open\s+(?:a\s+)?(?:pr|pull\s+request)\b|\balready\s+merged\b|暂不提\s*PR|不要提\s*PR|已合并)/iu.test(assistantTextEarly)
+    ) {
       rawProposals.push(lang === 'en' ? 'Draft a concise PR summary' : '整理一份简洁的 PR 说明')
     }
   }

@@ -515,4 +515,5 @@ export const NMP_LOCALE_KO = {
   "settings.insightReversed": "채택의 {n}%에서 의도가 반전되었습니다. 수동 전용 전환을 권장합니다.",
   "settings.sourceHabit": "습관",
   "settings.sourcePinned": "고정",
+  "settings.sourceContext": "컨텍스트",
 }

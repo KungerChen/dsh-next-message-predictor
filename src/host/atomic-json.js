@@ -102,14 +102,31 @@ export async function unlinkWithRetry(file) {
   }
 }
 
+const ensuredDirs = new Set()
+
 /** Same-directory replacement; a failed write leaves the previous file intact. */
 export async function writeJsonAtomic(file, value) {
+  const dir = dirname(file)
   const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`
   let handle
   let created = false
   try {
-    await mkdir(dirname(file), { recursive: true })
-    handle = await open(temp, 'wx')
+    if (!ensuredDirs.has(dir)) {
+      await mkdir(dir, { recursive: true })
+      ensuredDirs.add(dir)
+    }
+    try {
+      handle = await open(temp, 'wx')
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        ensuredDirs.delete(dir)
+        await mkdir(dir, { recursive: true })
+        ensuredDirs.add(dir)
+        handle = await open(temp, 'wx')
+      } else {
+        throw error
+      }
+    }
     created = true
     await handle.writeFile(`${JSON.stringify(value)}\n`, 'utf8')
     await handle.sync()

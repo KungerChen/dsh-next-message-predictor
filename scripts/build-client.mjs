@@ -477,10 +477,10 @@ function escapeTemplateLiteral(s) {
     .replace(/\r/g, '\\r')
 }
 
-// V3 UTF-8-byte-aware LZ77 codec: 122-char safe continuation alphabet + 15 SHORT2 + 12 SHORT3 + FULL(93*122*122) + LONG4.
+// V4 UTF-8-byte-aware LZ77 codec: 123-char safe continuation alphabet (\x00..127) + optional CJK len=1 SHORT2 + 15 SHORT2 + 12 SHORT3 + FULL + LONG4.
 const LZ_ALPHA = (() => {
   let s = ''
-  for (let c = 1; c <= 127; c += 1) {
+  for (let c = 0; c <= 127; c += 1) {
     if (c === 10 || c === 13 || c === 36 || c === 92 || c === 96) continue
     s += String.fromCharCode(c)
   }
@@ -510,9 +510,11 @@ const LZ_FULL_MAX_DIST = Math.floor((LZ_PRINT.length * LZ_BASE * LZ_BASE) / 17) 
 const LZ_LONG4_MAX_DIST = Math.floor((LZ_BASE * LZ_BASE * LZ_BASE) / 72) // 25219
 const LZ_LONG4_MAX_LEN = 90
 
-/** Deterministic zero-dep UTF-8-byte-gain & surrogate-safe V3 LZ77 compressor for packed locale tables. */
-function compressLocaleLz(input) {
+/** Deterministic zero-dep UTF-8-byte-gain & surrogate-safe V4 LZ77 compressor for packed locale tables. */
+function compressLocaleLz(input, allowLen1 = false) {
   const n = input.length
+  const s2MinLen = allowLen1 ? 1 : 2
+  const s2MaxLen = allowLen1 ? 4 : 5
   const isHigh = (c) => c >= 0xd800 && c <= 0xdbff
   const isLow = (c) => c >= 0xdc00 && c <= 0xdfff
   const prefBytes = new Int32Array(n + 1)
@@ -529,15 +531,15 @@ function compressLocaleLz(input) {
     }
   }
   const tokenCostFor = (dist, len) => {
-    if (len >= 2 && len <= LZ_SHORT2_MAX_LEN && dist <= LZ_SHORT2_MAX_DIST) return 2
+    if (len >= s2MinLen && len <= s2MaxLen && dist <= LZ_SHORT2_MAX_DIST) return 2
     if (len >= 2 && len <= LZ_SHORT3_MAX_LEN && dist <= LZ_SHORT3_MAX_DIST) return 3
     if (len >= 2 && len <= LZ_SHORT3_MAX_LEN && dist <= LZ_FULL_MAX_DIST) return 4
     if (len >= 19 && len <= LZ_LONG4_MAX_LEN && dist <= LZ_LONG4_MAX_DIST) return 4
     return 999
   }
   const encodeToken = (dist, len) => {
-    if (len >= 2 && len <= LZ_SHORT2_MAX_LEN && dist <= LZ_SHORT2_MAX_DIST) {
-      const code = (dist - 1) * 4 + (len - 2)
+    if (len >= s2MinLen && len <= s2MaxLen && dist <= LZ_SHORT2_MAX_DIST) {
+      const code = (dist - 1) * 4 + (len - s2MinLen)
       return LZ_SHORT2_CHARS[(code / LZ_BASE) | 0] + LZ_ALPHA[code % LZ_BASE]
     }
     if (len >= 2 && len <= LZ_SHORT3_MAX_LEN && dist <= LZ_SHORT3_MAX_DIST) {
@@ -613,16 +615,25 @@ function compressLocaleLz(input) {
     if (bestLen < LZ_LONG4_MAX_LEN) tryList(head2.get(input.slice(pos, pos + 2)), 2)
     return { gain: bestGain, len: bestLen, dist: bestDist }
   }
-  // Optimal backward DP over exact UTF-8 byte cost (zero decoder change, 100% V2 LZ77 compatible).
+  // Optimal backward DP over exact UTF-8 byte cost (V4 LZ77 with optional CJK len=1 SHORT2).
   const INF = 0x3fffffff
   const dpCost = new Int32Array(n + 1)
   const dpLen = new Int16Array(n + 1)
   const dpDist = new Uint32Array(n + 1)
   const matchCache = new Array(n)
+  const lastChar1 = allowLen1 ? new Map() : null
   for (let pos = 0; pos < n; pos += 1) {
-    if (pos + 2 <= n && !isLow(input.charCodeAt(pos))) {
-      const cands = []
-      let bestByCost = [0, 0, 0] // placeholder unused
+    const curCh = input.charCodeAt(pos)
+    const cands = []
+    if (allowLen1 && curCh >= 0x800 && !isHigh(curCh) && !isLow(curCh)) {
+      const prev1 = lastChar1.get(curCh)
+      if (prev1 !== undefined) {
+        const dist1 = pos - prev1
+        if (dist1 > 0 && dist1 <= LZ_SHORT2_MAX_DIST) cands.push(1, dist1, 2)
+      }
+      lastChar1.set(curCh, pos)
+    }
+    if (pos + 2 <= n && !isLow(curCh)) {
       const limit = Math.max(0, pos - LZ_FULL_MAX_DIST)
       const tryListDP = (list, startLen) => {
         if (list === undefined) return
@@ -639,7 +650,7 @@ function compressLocaleLz(input) {
           const tiers = [len]
           if (len > 2) tiers.push(len - 1)
           if (len > LZ_SHORT3_MAX_LEN) tiers.push(LZ_SHORT3_MAX_LEN)
-          if (len > LZ_SHORT2_MAX_LEN) tiers.push(LZ_SHORT2_MAX_LEN)
+          if (len > s2MaxLen) tiers.push(s2MaxLen)
           for (let ti = 0; ti < tiers.length; ti += 1) {
             const cl = tiers[ti]
             if (cl < 2 || isHigh(input.charCodeAt(pos + cl - 1))) continue
@@ -652,9 +663,8 @@ function compressLocaleLz(input) {
       }
       if (pos + 4 <= n) tryListDP(head4.get(input.slice(pos, pos + 4)), 4)
       tryListDP(head2.get(input.slice(pos, pos + 2)), 2)
-      if (cands.length > 0) matchCache[pos] = cands
-      void bestByCost
     }
+    if (cands.length > 0) matchCache[pos] = cands
     pushIndex(pos)
   }
   dpCost[n] = 0
@@ -691,7 +701,7 @@ function compressLocaleLz(input) {
   let out = ''
   for (let i = 0; i < n; ) {
     const len = dpLen[i]
-    if (len >= 2) {
+    if (len >= s2MinLen) {
       out += encodeToken(dpDist[i], len)
       i += len
       continue
@@ -764,12 +774,13 @@ for (const relative of INPUTS) {
     if (declared.has(constName)) throw new Error(`"${constName}" is declared in both ${declared.get(constName)} and ${relative}`)
     declared.set(constName, relative)
     const packedPlain = packedLocaleKeys.map((k) => escapePackedLine(dict[k])).join('\n')
-    const compressed = compressLocaleLz(packedPlain)
+    const isCjkLen1 = id === 'zh' || id === 'ja' || id === 'ko'
+    const compressed = compressLocaleLz(packedPlain, isCjkLen1)
     const plainTpl = escapeTemplateLiteral(packedPlain)
     const compTpl = escapeTemplateLiteral(compressed)
     const navVal = JSON.stringify(dict['settings.nav'] ?? '')
     if (Buffer.byteLength(compTpl, 'utf8') < Buffer.byteLength(plainTpl, 'utf8')) {
-      chunks.push(`const ${constName} = { __nav: ${navVal}, __lz: 2, __packed: \`${compTpl}\` };`)
+      chunks.push(`const ${constName} = { __nav: ${navVal}, __lz: 2,${isCjkLen1 ? ' __l1: 1,' : ''} __packed: \`${compTpl}\` };`)
     } else {
       chunks.push(`const ${constName} = { __nav: ${navVal}, __packed: \`${plainTpl}\` };`)
     }
@@ -801,7 +812,7 @@ for (const relative of INPUTS) {
   chunks.push(body)
 }
 
-const SAFE_SHORTEN_RE = /^(?:(?!PLUGIN_|NMP_LOCALE_|NMP_DICTIONARIES$|__NMP_)[A-Z][A-Z0-9_]{6,}|nmp(?!Bracket$|UnpackLzAll$|LzTables$|Translate$|HostDictionaries$)[A-Z]\w+)/
+const SAFE_SHORTEN_RE = /^(?:(?!PLUGIN_|NMP_LOCALE_|NMP_DICTIONARIES$|__NMP_|createClient$)[A-Z][A-Z0-9_]{6,}|(?!createClient$|nmpBracket$|nmpUnpackLzAll$|nmpLzTables$|nmpTranslate$|nmpHostDictionaries$)[a-z][a-zA-Z0-9_]{5,})/
 const TYPE_HELPER_GLOBALS = new Set(['window','document','navigator','globalThis','process','Intl','performance','localStorage','sessionStorage','crypto','MutationObserver','ResizeObserver','AbortController','AbortSignal','URL','TextEncoder','console','fetch','module','exports','require','react','client','requestAnimationFrame','cancelAnimationFrame'])
 
 function transformCodeOutsideStrings(src, fn) {
@@ -950,11 +961,28 @@ function applyMicroOptimizations(chunksList, rawDecls) {
     rIdx += 1
     return b === 0 ? `_$${alpha[a]}` : `_$${alpha[b - 1]}${alpha[a]}`
   }
-  const allCode = chunksList.filter((c) => !c.startsWith('const __NMP_I18N_KEYS') && !c.startsWith('const NMP_LOCALE_')).join('\n')
+  const isSkippedChunk = (chunk) => (
+    chunk.startsWith('const __NMP_I18N_KEYS') ||
+    chunk.startsWith('const NMP_LOCALE_') ||
+    chunk.startsWith('const PLUGIN_VERSION =') ||
+    chunk.startsWith('const PLUGIN_BUILD_ID =') ||
+    chunk.includes('function nmpUnpackLzAll') ||
+    chunk.includes('function nmpBracket')
+  )
+  const allCode = chunksList.filter((c) => !isSkippedChunk(c)).join('\n')
+  const SAFE_SKIP_NAMES = new Set(['module','exports','require','console','window','document','navigator','globalThis','process','performance','localStorage','sessionStorage','crypto','fetch','createClient','LANGUAGE_AUTO','LANGUAGE_IDS','nmpBracket','nmpUnpackLzAll','nmpLzTables','nmpTranslate','nmpHostDictionaries','NMP_HOST_DICTIONARIES'])
+  for (const c of chunksList) {
+    if (!isSkippedChunk(c)) continue
+    for (const m of c.matchAll(/^(?:async\s+)?(?:const|let|var|function\*?|class)\s+([A-Za-z_$][\w$]*)/gm)) {
+      SAFE_SKIP_NAMES.add(m[1])
+    }
+    if (c.includes('function nmpUnpackLzAll') || c.includes('function nmpBracket')) {
+      for (const m of c.matchAll(/\b([A-Z][A-Z0-9_]{5,}|nmp[A-Z]\w*)\b/g)) SAFE_SKIP_NAMES.add(m[1])
+    }
+  }
   for (const name of rawDecls.keys()) {
-    if (!SAFE_SHORTEN_RE.test(name)) continue
-    if (new RegExp(`(?<!\\.)\\.${name}\\b|[{,]\\s*${name}\\s*:|\\{\\s*${name}\\s*[,}]`).test(allCode)) continue
-    if (!/^[A-Z0-9_]+$/.test(name) && new RegExp(`[{,]\\s*${name}\\s*[,}]`).test(allCode)) continue
+    if (!SAFE_SHORTEN_RE.test(name) || SAFE_SKIP_NAMES.has(name)) continue
+    if (new RegExp(`(?<!\\.)\\.${name}\\b|[{,]\\s*${name}\\s*:|(?<!\\$)\\{\\s*${name}\\s*[,}]`).test(allCode)) continue
     renameMap.set(name, nextShort())
   }
   const identRe = renameMap.size > 0
@@ -962,6 +990,15 @@ function applyMicroOptimizations(chunksList, rawDecls) {
     : null
   const applyTypeAndRename = (code) => {
     let s = code.replace(/\bArray\.isArray\(/g, '_iA(')
+    s = s.replace(/\bNumber\.isFinite\(/g, '_nf(')
+    s = s.replace(/\bNumber\.isInteger\(/g, '_ni(')
+    s = s.replace(/\bMath\.max\(/g, '_mx(')
+    s = s.replace(/\bMath\.min\(/g, '_mn(')
+    s = s.replace(/\bMath\.round\(/g, '_mr(')
+    s = s.replace(/\bObject\.freeze\(/g, '_of(')
+    s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.preventDefault\(\);(\1)\.stopPropagation\(\)/g, '_ps($1)')
+    s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.preventDefault\(\)/g, '_pd($1)')
+    s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.stopPropagation\(\)/g, '_sp($1)')
     s = s.replace(/\btypeof ([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)==='(string|function|object|number)'/g, (m, expr, typ) => {
       const root = expr.split('.')[0]
       if (TYPE_HELPER_GLOBALS.has(root)) return m
@@ -972,13 +1009,9 @@ function applyMicroOptimizations(chunksList, rawDecls) {
     return s
   }
   return chunksList.map((chunk) => {
-    if (
-      chunk.startsWith('const __NMP_I18N_KEYS') ||
-      chunk.startsWith('const NMP_LOCALE_') ||
-      chunk.startsWith('const PLUGIN_VERSION =') ||
-      chunk.startsWith('const PLUGIN_BUILD_ID =')
-    ) return chunk
-    return transformCodeOutsideStrings(chunk, applyTypeAndRename)
+    if (isSkippedChunk(chunk)) return chunk
+    const replaced = chunk.includes("'data-nmp-setting':") ? chunk.replace(/'data-nmp-setting':/g, '[_ds]:') : chunk
+    return transformCodeOutsideStrings(replaced, applyTypeAndRename)
   })
 }
 
@@ -992,7 +1025,7 @@ window.__ModuleLoader__.load({
     var module = { exports: {} };
     var exports = module.exports;
     var react = require("react");
-    const _iA=Array.isArray,_is=v=>typeof v==='string',_if=v=>typeof v==='function',_io=v=>typeof v==='object',_in=v=>typeof v==='number';
+    const _iA=Array.isArray,_is=v=>typeof v==='string',_if=v=>typeof v==='function',_io=v=>typeof v==='object',_in=v=>typeof v==='number',_nf=Number.isFinite,_ni=Number.isInteger,_mx=Math.max,_mn=Math.min,_mr=Math.round,_of=Object.freeze,_pd=e=>e?.preventDefault?.(),_sp=e=>e?.stopPropagation?.(),_ps=e=>{e?.preventDefault?.();e?.stopPropagation?.()},_ds='data-nmp-setting';
 
 ${optChunks.join('\n')}
 

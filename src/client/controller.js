@@ -353,10 +353,13 @@ export function createClientRuntime(options) {
   const sessionHabitsBySession = new Map()
   /** Privacy-preserving FNV-1a hashed frecency ({ c: count, t: timestamp }) for accepted local phrases (zero plaintext persisted). */
   const LOCAL_RECENCY_STORAGE_KEY = 'nmp.local-recency.v1'
+  const LOCAL_DEMOTE_STORAGE_KEY = 'nmp.local-demote.v1'
   const CFG_REV_STORAGE_KEY = 'nmp.cfg-rev.v1'
   const LOCAL_RECENCY_LIMIT = 50
+  const LOCAL_DEMOTE_LIMIT = 20
+  const LOCAL_DEMOTE_TTL_MS = 30 * 60 * 1000
   const FRECENCY_HALF_LIFE_MS = 7 * 24 * 60 * 60 * 1000
-  let lastKnownCfgRev = -1
+  let lastKnownCfgToken = ''
   const hashRecencyKey = (key) => {
     let h = 0x811c9dc5
     for (let i = 0; i < key.length; i += 1) {
@@ -366,7 +369,7 @@ export function createClientRuntime(options) {
     return (h >>> 0).toString(36)
   }
   const parseRecencyEntry = (v) => {
-    const maxT = now() + 86_400_000
+    const maxT = now()
     if (Number.isFinite(v) && v > 0) return { c: 1, t: Math.min(maxT, v) }
     if (v !== null && typeof v === 'object' && !Array.isArray(v) && Number.isFinite(v.c) && v.c > 0 && Number.isFinite(v.t) && v.t > 0) {
       return { c: Math.min(999, Math.floor(v.c)), t: Math.min(maxT, v.t) }
@@ -376,6 +379,72 @@ export function createClientRuntime(options) {
   const RECENCY_KEY_RE = /^[0-9a-z]{1,8}$/u
   const frecencyScore = (entry) => (entry ? Math.log2(entry.c + 1) * FRECENCY_HALF_LIFE_MS + entry.t : 0)
   const localPhraseRecency = new Map()
+  const localPhraseDemote = new Map()
+  const mergeDemoteJson = (rawDemote) => {
+    if (typeof rawDemote !== 'string' || rawDemote.length === 0 || rawDemote.length > 4096) return
+    try {
+      const parsed = JSON.parse(rawDemote)
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      const curNow = now()
+      const cutoff = curNow - LOCAL_DEMOTE_TTL_MS
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!RECENCY_KEY_RE.test(k) || !Number.isFinite(v) || v <= cutoff) continue
+        const clamped = Math.min(curNow, v)
+        const prev = localPhraseDemote.get(k) ?? 0
+        if (clamped > prev) localPhraseDemote.set(k, clamped)
+      }
+      for (const [k, t] of localPhraseDemote) {
+        if (t <= cutoff) localPhraseDemote.delete(k)
+      }
+      if (localPhraseDemote.size > LOCAL_DEMOTE_LIMIT) {
+        const kept = [...localPhraseDemote.entries()].sort((a, b) => a[1] - b[1]).slice(-LOCAL_DEMOTE_LIMIT)
+        localPhraseDemote.clear()
+        for (const [k, t] of kept) localPhraseDemote.set(k, t)
+      }
+    } catch { /* ignore malformed storage */ }
+  }
+  const persistDemote = () => {
+    try {
+      if (typeof globalThis.localStorage?.setItem === 'function') {
+        const obj = Object.create(null)
+        for (const [k, v] of localPhraseDemote) obj[k] = v
+        globalThis.localStorage.setItem(LOCAL_DEMOTE_STORAGE_KEY, JSON.stringify(obj))
+      }
+    } catch { /* ignore storage errors */ }
+  }
+  const noteLocalDemote = (phrase) => {
+    const norm = normalizePhraseKey(phrase)
+    if (norm === '') return
+    const hk = hashRecencyKey(norm)
+    if (!RECENCY_KEY_RE.test(hk)) return
+    try {
+      if (typeof globalThis.localStorage?.getItem === 'function') {
+        mergeDemoteJson(globalThis.localStorage.getItem(LOCAL_DEMOTE_STORAGE_KEY))
+      }
+    } catch { /* ignore */ }
+    localPhraseDemote.delete(hk)
+    localPhraseDemote.set(hk, now())
+    while (localPhraseDemote.size > LOCAL_DEMOTE_LIMIT) localPhraseDemote.delete(localPhraseDemote.keys().next().value)
+    persistDemote()
+  }
+  const clearLocalDemote = (phrase) => {
+    const norm = normalizePhraseKey(phrase)
+    if (norm === '') return
+    const hk = hashRecencyKey(norm)
+    if (localPhraseDemote.delete(hk)) persistDemote()
+  }
+  const isLocalDemoted = (phrase) => {
+    const norm = normalizePhraseKey(phrase)
+    if (norm === '') return false
+    const hk = hashRecencyKey(norm)
+    const at = localPhraseDemote.get(hk)
+    if (!at) return false
+    if (now() - at > LOCAL_DEMOTE_TTL_MS) {
+      localPhraseDemote.delete(hk)
+      return false
+    }
+    return true
+  }
   const mergeRecencyJson = (rawRecency) => {
     if (typeof rawRecency !== 'string' || rawRecency.length === 0 || rawRecency.length > 8192) return
     try {
@@ -402,10 +471,10 @@ export function createClientRuntime(options) {
     } catch { /* ignore malformed storage */ }
   }
   try {
-    const rawRecency = typeof globalThis.localStorage?.getItem === 'function'
-      ? globalThis.localStorage.getItem(LOCAL_RECENCY_STORAGE_KEY)
-      : null
-    mergeRecencyJson(rawRecency)
+    if (typeof globalThis.localStorage?.getItem === 'function') {
+      mergeRecencyJson(globalThis.localStorage.getItem(LOCAL_RECENCY_STORAGE_KEY))
+      mergeDemoteJson(globalThis.localStorage.getItem(LOCAL_DEMOTE_STORAGE_KEY))
+    }
   } catch { /* storage unavailable */ }
   const readLocalRecency = (phrase) => {
     const norm = normalizePhraseKey(phrase)
@@ -417,6 +486,7 @@ export function createClientRuntime(options) {
     if (norm === '') return
     const hk = hashRecencyKey(norm)
     if (!RECENCY_KEY_RE.test(hk)) return
+    clearLocalDemote(phrase)
     try {
       if (typeof globalThis.localStorage?.getItem === 'function') {
         mergeRecencyJson(globalThis.localStorage.getItem(LOCAL_RECENCY_STORAGE_KEY))
@@ -437,14 +507,23 @@ export function createClientRuntime(options) {
   }
   const onStorage = (event) => {
     if (disposed || !event || typeof event !== 'object') return
-    if (event.key === LOCAL_RECENCY_STORAGE_KEY && typeof event.newValue === 'string') {
-      mergeRecencyJson(event.newValue)
+    if (event.storageArea && globalThis.localStorage && event.storageArea !== globalThis.localStorage) return
+    if (event.key === LOCAL_RECENCY_STORAGE_KEY) {
+      if (event.newValue === null) localPhraseRecency.clear()
+      else if (typeof event.newValue === 'string') mergeRecencyJson(event.newValue)
+    } else if (event.key === LOCAL_DEMOTE_STORAGE_KEY) {
+      if (event.newValue === null) localPhraseDemote.clear()
+      else if (typeof event.newValue === 'string') mergeDemoteJson(event.newValue)
     } else if (event.key === CFG_REV_STORAGE_KEY && typeof event.newValue === 'string') {
-      const incomingRev = Number(event.newValue)
+      if (event.newValue === lastKnownCfgToken) return
+      const parts = event.newValue.split(':')
+      const incomingRev = Number(parts[0])
       const curRev = configStore.getSnapshot().revision
-      if (Number.isInteger(incomingRev) && incomingRev > Math.max(lastKnownCfgRev, Number.isInteger(curRev) ? curRev : -1)) {
-        lastKnownCfgRev = incomingRev
-        void loadStatus(RPC_TIMEOUT_STATUS_MS, true)
+      if (Number.isInteger(incomingRev) && incomingRev >= 0 && incomingRev <= 0xFFFFFFFF && incomingRev !== curRev) {
+        const token = event.newValue
+        void loadStatus(RPC_TIMEOUT_STATUS_MS, true).then((res) => {
+          if (res?.ok === true) lastKnownCfgToken = token
+        })
       }
     }
   }
@@ -1153,7 +1232,8 @@ export function createClientRuntime(options) {
         ? { ...prev.mainPrefixStatus, enabled: nextConfig.reuseMainPrefix === true, redactOff: nextConfig.redactSecrets !== true }
         : prev.mainPrefixStatus
       const nextRev = typeof value.configRevision === 'number' ? value.configRevision : 0
-      lastKnownCfgRev = Math.max(lastKnownCfgRev, nextRev)
+      const cfgToken = `${nextRev}:${now()}`
+      lastKnownCfgToken = cfgToken
       configStore.set({
         ...prev,
         ready: true,
@@ -1169,7 +1249,7 @@ export function createClientRuntime(options) {
       })
       try {
         if (typeof globalThis.localStorage?.setItem === 'function') {
-          globalThis.localStorage.setItem(CFG_REV_STORAGE_KEY, String(nextRev))
+          globalThis.localStorage.setItem(CFG_REV_STORAGE_KEY, cfgToken)
         }
       } catch { /* ignore quota/storage errors */ }
       // A check started before the write must not restore the prior configuration.
@@ -1763,17 +1843,22 @@ export function createClientRuntime(options) {
       activeRequest = null
       // B07: 传输失败允许自动重试一次；模型/内容失败不重试。
       if (retryCount < 1) {
-        setAssist({
-          ...INITIAL_ASSIST,
-          status: 'waiting',
-          sessionId: env.sessionId,
-          turnId: env.turnId,
-          turnKey: tkey,
-          completedEventSeq: env.completedEventSeq,
-          contextRevision: env.contextRevision,
-          offerDraftRev: env.draftRev,
-          configRevision: requestedRevision,
-        })
+        const curRetry = assistStore.getSnapshot()
+        if (curRetry.status === 'offered' && curRetry.provisional === true && curRetry.turnKey === tkey) {
+          setAssist({ upgrading: true })
+        } else {
+          setAssist({
+            ...INITIAL_ASSIST,
+            status: 'waiting',
+            sessionId: env.sessionId,
+            turnId: env.turnId,
+            turnKey: tkey,
+            completedEventSeq: env.completedEventSeq,
+            contextRevision: env.contextRevision,
+            offerDraftRev: env.draftRev,
+            configRevision: requestedRevision,
+          })
+        }
         timer = setTimeout(() => {
           timer = undefined
           const currentEnv = latestEnv
@@ -1914,17 +1999,22 @@ export function createClientRuntime(options) {
     }
     // B07: Host 并发忙时按 retryAfterMs 自动重试一次；模型失败不重试。
     if (result.kind === 'unavailable' && retryCount < 1 && (result.reason === 'busy' || typeof result.retryAfterMs === 'number')) {
-      setAssist({
-        ...INITIAL_ASSIST,
-        status: 'waiting',
-        sessionId: env.sessionId,
-        turnId: env.turnId,
-        turnKey: tkey,
-        completedEventSeq: env.completedEventSeq,
-        contextRevision: env.contextRevision,
-        offerDraftRev: env.draftRev,
-        configRevision: requestedRevision,
-      })
+      const curBusy = assistStore.getSnapshot()
+      if (curBusy.status === 'offered' && curBusy.provisional === true && curBusy.turnKey === tkey) {
+        setAssist({ upgrading: true })
+      } else {
+        setAssist({
+          ...INITIAL_ASSIST,
+          status: 'waiting',
+          sessionId: env.sessionId,
+          turnId: env.turnId,
+          turnKey: tkey,
+          completedEventSeq: env.completedEventSeq,
+          contextRevision: env.contextRevision,
+          offerDraftRev: env.draftRev,
+          configRevision: requestedRevision,
+        })
+      }
       const delay = Math.max(RETRY_DELAY_MS, Number(result.retryAfterMs) || 0)
       timer = setTimeout(() => {
         timer = undefined
@@ -2206,11 +2296,13 @@ export function createClientRuntime(options) {
         addPool(sessionHabitsBySession.get(env.sessionId), SOURCE_HABIT)
       }
       if (matchedEntries.length === 0) return false
-      if (matchedEntries.length > 1 && matchedEntries.some((e) => e.recency > 0)) {
-        matchedEntries.sort((a, b) => (b.recency - a.recency) || (a.poolRank - b.poolRank) || (a.origIdx - b.origIdx))
+      const nonDemoted = matchedEntries.filter((e) => !isLocalDemoted(e.text))
+      const poolToRank = nonDemoted.length > 0 ? nonDemoted : matchedEntries
+      if (poolToRank.length > 1 && poolToRank.some((e) => e.recency > 0)) {
+        poolToRank.sort((a, b) => (b.recency - a.recency) || (a.poolRank - b.poolRank) || (a.origIdx - b.origIdx))
       }
-      const matchedTexts = matchedEntries.map((e) => e.text)
-      const matchedSources = matchedEntries.map((e) => e.source)
+      const matchedTexts = poolToRank.map((e) => e.text)
+      const matchedSources = poolToRank.map((e) => e.source)
       // Preserve any real model offer in suspendedOffers before temporarily showing a local match.
       if (activeIsRealOffer && !suspendedOffers.has(tkey)) {
         suspendedOffers.set(tkey, { record: offerRecord(active), at: now() })
@@ -2444,17 +2536,18 @@ export function createClientRuntime(options) {
       if (active.status !== 'offered' && coordinating() && !coordinated.available && sessionRead !== null) return
       if (!env.composing && !terminalSameTurn && !acceptedTurns.has(tkey) && !dismissedTurns.has(tkey)) {
         const activeIsRealOffer = active.status === 'offered' && active.suggestionId !== '' && !isLocalOnlyOffer(active)
-        const sourceRec = activeIsRealOffer
+        const activeIsProvisional = active.status === 'offered' && typeof active.suggestionId === 'string' && active.suggestionId.startsWith('local-provisional:')
+        const sourceRec = (activeIsRealOffer || activeIsProvisional)
           ? active
           : suspendedOffers.get(tkey)?.record ?? null
         const matched = matchPrefixContinuation(sourceRec)
         if (matched !== null) {
-          // Preserve backup in suspendedOffers so backspacing or diverging later still restores cleanly.
-          if (!suspendedOffers.has(tkey)) {
+          // Preserve backup in suspendedOffers only for real offers (never pollute with local-provisional).
+          if (!activeIsProvisional && !suspendedOffers.has(tkey)) {
             suspendedOffers.set(tkey, { record: offerRecord(sourceRec), at: now() })
             while (suspendedOffers.size > SESSION_CACHE_LIMIT) suspendedOffers.delete(suspendedOffers.keys().next().value)
           }
-          offersBySession.delete(env.sessionId)
+          if (!activeIsProvisional) offersBySession.delete(env.sessionId)
           suppressedTurns.delete(tkey)
           if (active.status === 'offered' && active.suggestionId === sourceRec.suggestionId) {
             if (
@@ -2781,7 +2874,8 @@ export function createClientRuntime(options) {
           setAssist({ ...currentAssist, text: currentAssist.candidates[nextIdx], candidateIndex: nextIdx })
           return { ok: true, local: true }
         }
-        const ordered = pinned
+        const activePinned = pinned.filter((p) => !isLocalDemoted(p))
+        const ordered = (activePinned.length > 0 ? activePinned : pinned)
           .map((text, idx) => ({ text, idx, recency: readLocalRecency(text) }))
           .sort((a, b) => (b.recency - a.recency) || (a.idx - b.idx))
           .map((e) => e.text)
@@ -3256,6 +3350,11 @@ export function createClientRuntime(options) {
     if (state.candidates.length <= 1) {
       return dismissCurrent(latestEnv)
     }
+    const removedText = state.candidates[index]
+    const removedSrc = Array.isArray(state.sources) ? state.sources[index] : ''
+    if ((removedSrc === SOURCE_PINNED || removedSrc === SOURCE_HABIT) && typeof removedText === 'string') {
+      noteLocalDemote(removedText)
+    }
     const baseOrig = Array.isArray(state.originalIndices) && state.originalIndices.length === state.candidates.length
       ? state.originalIndices
       : state.candidates.map((_, i) => i)
@@ -3440,6 +3539,7 @@ export function createClientRuntime(options) {
     stopSessionTracking()
     sessionHabitsBySession.clear()
     localPhraseRecency.clear()
+    localPhraseDemote.clear()
     opportunities.clear()
     pendingBySession.clear()
     offersBySession.clear()

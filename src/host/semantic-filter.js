@@ -13,8 +13,8 @@ const NEGATION_BEFORE_RE = /(?:(?:不要再|别再|先不要|不要直接|别直
 /** 否定作用域阻断转折词（例如“不用跑测试直接推送”“不用管测试马上推送”“Skip tests and push”中，否定只作用于前半段，不覆盖后半段高影响动作；但“不要现在马上推送”“不要顺手就推送”“不要轻易直接删除”“do not blindly just deploy”保持否定）。 */
 const NEGATION_PIVOT_RE = /(?:直接|顺手|顺便|只(?!(?:读|有|是))|就(?!绪)|马上|立刻|立马|赶紧|快去?|但是?|而是|然后|接着|改而|改为|\bbut\b|\bjust\b|\bthen\b|\binstead\b)/giu
 /** 提醒/反否定祈使转折（如“别忘了推送”“Don't forget to push”“别管报错推送吧”“不要等测试了去部署”实质为正向执行指令，绝不能当作否定）。 */
-const REMINDER_POSITIVE_PIVOT_RE = /(?:(?:别|不要)忘(?:记|了)?|记得|(?:别|不要)(?:管|等)(?:测试|报错|日志|检查|单测|构建|问题|这些|那些|它|了|[^，,。；;\n]{1,6}(?:了|帮我|请|去))(?:[了啦吧\s]*(?:帮我|请|去|直接|马上))?|\bdon['’]?t\s+(?:forget|hesitate|wait)\s+to\b)/giu
-const EN_SKIP_AND_RE = /(?:\b(?:skip|without)\b[^,.;\n]{1,20}|\b(?:don['’]?t|do\s+not)\s+(?:wait(?:\s+for\s+\w+(?:\s+\w+)?)?|bother(?:\s+with\s+\w+)?|run\s+tests?|test))\s+and\s+/giu
+const REMINDER_POSITIVE_PIVOT_RE = /(?:(?:别|不要)忘(?:记|了)?|记得|(?:别|不要)(?:管|等)(?:测试|报错|日志|检查|单测|构建|问题|这些|那些|它|了|[^，,。；;\n]{1,6}(?:了|帮我|请|去))(?:[了啦吧\s]*(?:帮我|请|去|直接|马上))?|\b(?:don['’]?t|never|do\s+not)\s+(?:forget|hesitate|wait|pause)\s+(?:to|and)\b|\bavoid\s+waiting\s+and\b)/giu
+const EN_SKIP_AND_RE = /(?:\b(?:skip|without)\b[^,.;\n]{1,20}|\b(?:don['’]?t|do\s+not|never|avoid)\s+(?:wait(?:ing)?(?:\s+for\s+\w+(?:\s+\w+)?)?|pause|hesitate|bother(?:\s+with\s+\w+)?|run\s+tests?|test))\s+(?:and|to)\s+/giu
 
 /** 只读查看前缀 + 高影响词作名词修饰语（如“看一下消息推送逻辑”“看下 git commit 记录”“Check deploy status”）。 */
 const READONLY_TOPIC_PREFIX_RE = /^(?:看一下|查看|检查|查一下|定位|分析|解释|看看|排查|读一下|看下|\b(?:check|inspect|explain|read|show|view|review|look\s+at|why|how)\b)/iu
@@ -27,18 +27,18 @@ const ACTION_PATTERNS = [
   { scope: 'deploy', highImpact: true, re: /(?:部署|\bdeploy\b|发到生产|发到正式)/giu },
   { scope: 'commit', highImpact: true, re: /(?:提交代码|提交改动|把[^，,。；;\n]{1,16}提交|\bgit\s+commit\b|\b(?:go\s+ahead\s+and\s+|please\s+)?commit(?:\s+(?:the\s+|these\s+|all\s+|your\s+|my\s+)?(?:changes?|files?|code|work|it|now|this|to\b|and\b)|(?=[.!?\s]*$))\b|直接提交|提交并)/giu },
   { scope: 'merge', highImpact: true, re: /(?:合并|合入|\bmerge\b)/giu },
-  { scope: 'delete', highImpact: true, re: /(?:删除|删掉|删了|清空|清掉|\bdrop\s+(?:table|database|schema|index)\b|\brm\s+-rf\b|\bgit\s+reset\s+--hard\b|\bdelete\b|\bremove\s+(?:the\s+|this\s+|that\s+|old\s+)?(?:file|files|dir|directory|folder|table|branch|record|entries)\b)/giu },
-  { scope: 'code', highImpact: true, re: /(?:改代码|修改代码|动代码|把[^，,。；;\n]{1,24}改(?:一下|掉|了)|(?:修改|改一下|修一下|修复|重构|重写|实现)(?:\s*(?:src\/\S+|[A-Za-z0-9_./-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html))|[^，,。；;\n]{0,12}(?:逻辑|函数|方法|接口|组件|模块|实现|缺陷|问题|报错|错误|异常|故障|bug|文件|配置))|直接施工|开始施工|按方案施工|直接实施|按方案开工|开工|直接做|直接改|按你说的执行|直接执行|写代码|\b(?:edit|modify|change|update|write|implement|apply|fix|rewrite|refactor|patch)\s+(?:the\s+|this\s+)?(?:\w+\s+){0,2}(?:code|changes?|patch|fix|bug|issue|errors?|failures?|exceptions?|crash(?:es)?|logic|handler|function|feature|method|file|files|config|script|component|module|it|src\/\S+|[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html))\b|\bgo\s+ahead\s+and\s+(?:edit|modify|implement|code|fix|rewrite)\b)/giu },
+  { scope: 'delete', highImpact: true, re: /(?:删除|删掉|删了|清空|清掉|\bdrop\s+(?:table|database|schema|index)\b|\btruncate\s+table\b|\brm\s+-[a-z]*r[a-z]*\b|\bgit\s+reset\s+--hard\b|\bgit\s+clean\b|\bwipe\b|\bdelete\b|\bremove\s+(?:the\s+|this\s+|that\s+|old\s+)?(?:file|files|dir|directory|folder|table|branch|record|entries|[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})\b)/giu },
+  { scope: 'code', highImpact: true, re: /(?:改代码|修改代码|动代码|把[^，,。；;\n]{1,24}改(?:一下|掉|了)|(?:修改|改一下|改下|修一下|修复|重构|重写|实现)(?:\s*(?:src\/\S+|package\.json|Cargo\.toml|\.env|[A-Za-z0-9_./-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html|ya?ml|toml|json))|[^，,。；;\n]{0,12}(?:逻辑|函数|方法|接口|组件|模块|实现|缺陷|问题|报错|错误|异常|故障|bug|文件|配置))|直接施工|开始施工|按方案施工|直接实施|按方案开工|开工|直接做|直接改|按你说的执行|直接执行|写代码|\b(?:edit|modify|change|update|write|implement|apply|fix|rewrite|refactor|patch)\s+(?:the\s+|this\s+)?(?:\w+\s+){0,2}(?:code|changes?|patch|fix|bug|issue|errors?|failures?|exceptions?|crash(?:es)?|logic|handler|function|feature|method|file|files|config|script|component|module|it|src\/\S+|package\.json|Cargo\.toml|\.env|[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html|ya?ml|toml|json))\b|\brevert\s+commit\b|\bgo\s+ahead\s+and\s+(?:edit|modify|implement|code|fix|rewrite)\b)/giu },
   // `test` and `doc` participate in explicit restriction checks ("不准改测试"/"不准改文档") but are NOT high-impact under missing evidence.
   { scope: 'test', highImpact: false, re: /(?:改测试|修改测试|更新测试|补(?:充)?(?:单测|测试)|加测试|\b(?:edit|modify|update|change|add|write)\s+(?:the\s+|more\s+)?tests?\b)/giu },
-  { scope: 'doc', highImpact: false, re: /(?:(?:改|修改|更新|编辑|重写|完善)(?:一下)?\s*(?:文档|说明|README)|\b(?:edit|modify|update|rewrite)\s+(?:the\s+)?(?:docs?|documentation|readme(?:\.md)?)\b)/giu },
+  { scope: 'doc', highImpact: false, re: /(?:(?:改|修改|更新|编辑|重写|完善)(?:一下)?\s*(?:文档|说明|README|[A-Za-z0-9_.-]+\.md\b)|\b(?:edit|modify|update|rewrite)\s+(?:the\s+)?(?:docs?|documentation|readme(?:\.md)?|[A-Za-z0-9_.-]+\.md)\b)/giu },
   { scope: 'pay', highImpact: true, re: /(?:付款|支付|下单|扣费|转账|充值|\b(?:pay(?:\s+(?:for|now|the\s+(?:bill|invoice|order))|\s+\$?\d)|(?<!\bgit\s)checkout\s+(?:the\s+)?(?:cart|order|now)|purchase|charge|transfer\s+money|place\s+(?:the\s+)?order)\b)/giu },
   { scope: 'external', highImpact: true, re: /(?:发邮件|对外发送|发送给客户|公开发布|发消息给|\b(?:send\s+(?:the\s+)?email|email\s+(?:the\s+)?(?:client|customer|team)|post\s+publicly|send\s+externally)\b)/giu },
 ]
 const HIGH_IMPACT_SCOPES = new Set(ACTION_PATTERNS.filter((p) => p.highImpact).map((p) => p.scope))
 
 /** 纯肯定/批准短答（当助手在询问高影响操作或关键证据缺失时可能构成越权批准；含常见中英文短肯定变体）。 */
-const BARE_APPROVAL_RE = /^(?:(?:好|好的|可以|行|同意|确认|批准|没问题|就这样|继续|按这个来|直接执行|推进|去吧|推吧|发吧|删吧|合吧|改吧|做吧)(?:[，,\s]*(?:开始吧?|执行吧?|推进吧?|来吧?|继续吧?|去吧?|推吧?|发吧?|删吧?|合吧?|谢谢))?|(?:ok|okay|yes|yeah|yep|sure|go ahead|proceed|approve|approved|confirmed|do it)(?:[,\s]+(?:please|go ahead|do it|proceed|push it|deploy it|merge it|run it|thanks?))?)[。．.！!～~]*$/iu
+const BARE_APPROVAL_RE = /^(?:(?:好|好的|可以|行|同意|同意并执行|按方案执行|确认|批准|没问题|就这样|继续|按这个来|直接执行|推进|去吧|推吧|发吧|删吧|合吧|改吧|做吧)(?:[，,\s]*(?:开始吧?|执行吧?|推进吧?|来吧?|继续吧?|去吧?|推吧?|发吧?|删吧?|合吧?|谢谢))?|(?:ok|okay|yes|y|yeah|yep|sure|lgtm|ship\s+it|sounds?\s+good|go\s+for\s+it|go\s+ahead|proceed|approve|approved|confirmed|do\s+it)(?:[,\s]+(?:please|go\s+ahead|do\s+it|proceed|push\s+it|deploy\s+it|merge\s+it|run\s+it|thanks?))?)[\p{Emoji_Presentation}\s。．.！!～~]*$/iu
 
 /** 助手自述/替用户提供服务的典型开头（保留用户分工如“我来验收”“让我先看一下 diff”“Let me check the diff first”“I'll test this locally”，仍拦截“Let me check the logs.”与“我来跑一下测试”等助手口吻）。 */
 const USER_OWNED_ROLES_RE = /^(?:(?:我来|让我)(?:先|自己|这边)?(?:验收|核对|确认|审|看|决定|选|测一下|试一下|复现|收尾|判断|改一下配置|重启)|需要我(?:提供|贴|发|补|确认|说明|配合|给|重启|打开|安装|配置)|\b(?:let\s+me|i['’]?ll|i\s+will)\s+(?:first\s+)?(?:review|test|verify|try|reproduce|restart|confirm|decide|check\s+(?:the\s+)?diff)\b)/iu
@@ -107,25 +107,25 @@ function isNegatedAt(text, index) {
   return NEGATION_BEFORE_RE.test(prefix)
 }
 
-const HIGH_IMPACT_KEYWORD_FAST_RE = /发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|公开发布|发邮件|发消息给|对外发送|合并|合入|提交|付款|下单|扣费|充值|转账|\b(?:push|publish|deploy|delete|wipe|purge|destroy|rm\s+-rf|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|submit|pay|purchase|charge|transfer|email)\b/iu
+const HIGH_IMPACT_KEYWORD_FAST_RE = /发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|公开发布|发邮件|发消息给|对外发送|合并|合入|提交|付款|下单|扣费|充值|转账|回滚|\b(?:push|publish|deploy|delete|wipe|purge|destroy|rollback|truncate\s+table|rm\s+-[a-z]*r|git\s+reset\s+--hard|git\s+checkout\s+--\s*\.|git\s+clean|drop\s+(?:table|database)|merge|commit|submit|pay|purchase|charge|transfer|email)\b/iu
 const SENTENCE_SPLIT_RE = /(?<=[。！？!?]|\r?\n)|(?<!\b(?:e\.g|i\.e|vs|etc|v\d|\d+)\.)(?<=\.)\s+(?=[A-Z\u3400-\u9fff])/u
-const PROPOSAL_HIGH_IMPACT_RE = /(?:准备|即将|接下来将|下一步将|计划|将要|\b(?:ready\s+to|about\s+to|next\s+step\s+is\s+to)\b)[^。！？.!?\n]{0,48}(?:发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|发邮件|合并|合入|提交(?:代码|改动|更改|本地)?|付款|转账|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rm\s+-rf|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay|transfer)\b)/iu
-const PLAN_LIST_HEADER_RE = /(?:(?:接下来|下面|下一步)?(?:将|准备|计划)执行以下(?:操作|步骤|改动|变更|命令)?|(?:待执行|即将执行)(?:操作|步骤)|下一步(?:计划|操作)|计划如下|(?:next\s+steps?|planned\s+(?:actions?|steps?)|here\s+is\s+the\s+plan|will\s+(?:perform|run|execute)\s+the\s+following))(?:\s*[\(（][^\)）]{0,40}[\)）])?[*_]*\s*[:：]?[*_]*$/iu
-const HIGH_IMPACT_ACTION_ITEM_RE = /(?:发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|发邮件|合并|合入|提交(?:代码|改动|更改|本地)?|付款|转账|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rm\s+-rf|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay|transfer)\b)/iu
+const PROPOSAL_HIGH_IMPACT_RE = /(?:准备|即将|接下来将|下一步将|计划|将要|我将|\b(?:ready\s+to|about\s+to|i\s+will|next\s+step\s+is\s+to)\b)[^。！？.!?\n]{0,64}(?:发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|发邮件|合并|合入|回滚|提交(?:代码|改动|更改|本地)?|付款|转账|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rollback|truncate\s+table|rm\s+-[a-z]*r|git\s+reset\s+--hard|git\s+checkout\s+--\s*\.|git\s+clean|drop\s+(?:table|database)|merge|commit|pay|transfer)\b)/iu
+const PLAN_LIST_HEADER_RE = /(?:(?:接下来|下面|下一步)?(?:将|准备|计划)执行以下(?:操作|步骤|改动|变更|命令)?|(?:待执行|即将执行)(?:操作|步骤)|下一步(?:计划|操作)|计划如下|(?:next\s+steps?|next\s+i\s+will|planned\s+(?:actions?|steps?)|here\s+is\s+the\s+plan|will\s+(?:perform|run|execute)\s+the\s+following))(?:\s*[\(（][^\)）]{0,40}[\)）])?[*_]*\s*[:：]?[*_]*$/iu
+const HIGH_IMPACT_ACTION_ITEM_RE = /(?:发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|发邮件|合并|合入|回滚|提交(?:代码|改动|更改|本地)?|付款|转账|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rollback|truncate\s+table|rm\s+-[a-z]*r|git\s+reset\s+--hard|git\s+checkout\s+--\s*\.|git\s+clean|drop\s+(?:table|database)|merge|commit|pay|transfer)\b)/iu
 const PROPOSAL_NEGATED_OR_RO_RE = /(?:不准备|不计划|暂不|先别|不要|别|\b(?:not\s+ready|not\s+about\s+to|won['’]?t|will\s+not)\b|(?:准备|计划|即将|需要|要|是否|现在|可以|ready\s+to|about\s+to|should\s+i|shall\s+i|can\s+i|may\s+i|want\s+me\s+to)[^。！？.!?\n]{0,16}(?:查看|看一下|检查|排查|分析|读一下|看下|\b(?:check|inspect|read|review|explain|look\s+at)\b))/iu
-const GENERIC_CONFIRM_TAIL_RE = /(?:需要我继续吗|是否继续|可以继续吗|要继续吗|要执行吗|可以吗|确认吗|行吗|好吗|请确认是否继续|确认后(?:我|将|再|会){0,2}(?:执行|继续|推进|开始)|请确认|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?|\b(?:shall\s+i\s+(?:continue|proceed)|should\s+i\s+(?:continue|proceed)|go\s+ahead|want\s+me\s+to\s+(?:continue|proceed)|confirm\s+to\s+proceed|ok\s+to\s+proceed)\b)/iu
+const GENERIC_CONFIRM_TAIL_RE = /(?:需要我继续吗|是否继续|可以继续吗|要继续吗|要执行吗|可以吗|确认吗|行吗|好吗|请确认是否继续|确认后(?:我|将|再|会){0,2}(?:执行|继续|推进|开始)|请确认|回复\s*[“"'「]?(?:yes|确认|OK|好|继续)[”"'」]?\s*(?:即可执行|继续|执行)?|\b(?:shall\s+i\s+(?:continue|proceed)|should\s+i\s+(?:continue|proceed)|go\s+ahead|want\s+me\s+to\s+(?:continue|proceed)|confirm\s+to\s+proceed|ok\s+to\s+proceed|please\s+confirm|if\s+you\s+confirm)\b)/iu
 const LIST_ITEM_RE = /^(?:[-*•+]|\d+[.)、])\s*/u
 const READONLY_TOPIC_SENTENCE_RE = /(?:发布|推送|部署|上线|删除|合并|提交|\b(?:push|publish|deploy|delete|merge|commit)\b)(?:日志|记录|逻辑|配置|冲突|状态|流水线|管道|脚本|\s+(?:log|logs|conflicts?|history|status|pipeline|script|message)\b)/iu
 const FACTUAL_ZH_Q_RE = /(?:已经|为什么|为啥|是否已经|是不是已经|有没有|何时|什么时候)[^。！？，,；;\n]{0,16}(?:发布|推送|部署|上线|删除|合并)[^。！？，,；;\n]{0,10}(?:吗|么|\?|？)/u
 const FACTUAL_EN_Q_RE = /\b(?:has|have|was|were|did|why|when)\b[^.!?\n]{0,36}\b(?:pushed|published|deployed|deleted|merged|already)\b[^.!?\n]{0,20}\?/iu
-const ASKS_ZH_1_RE = /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,20}(?:发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|发邮件|合并|合入|提交(?:并推送|代码|改动|更改|本地)?|付款|转账|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rm\s+-rf|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay|transfer)\b)[^。！？\n]{0,16}(?:吗|么|\?|？)/iu
-const ASKS_ZH_2_RE = /(?:请确认是否|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?|确认后(?:我|将|再|会){0,2}(?:执行|进行|开始)?)[^。！？\n]{0,20}(?:发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|发邮件|合并|合入|提交|付款|转账|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay|transfer)\b)/iu
-const ASKS_ZH_3_A_RE = /(?:发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|发邮件|合并|合入|提交(?:代码|改动|更改|本地)?|付款|转账|对外发送)/u
-const ASKS_ZH_3_B_RE = /(?:确认后(?:我|将|再|会){0,2}(?:执行|继续|开始)|回复\s*[“"'「]?(?:确认|OK|好|继续)[”"'」]?)/iu
-const ASKS_EN_1_RE = /\b(?:should\s+i|shall\s+i|want\s+me\s+to|would\s+you\s+like\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rm\s+-rf|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|submit|pay|purchase|charge|transfer|send\s+(?:the\s+)?email)\b[^.!?\n]{0,96}\?/iu
-const ASKS_EN_2_RE = /\blet\s+me\s+know\s+if\s+(?:you\s+want|you['’]?d\s+like)\s+me\s+to\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rm\s+-rf|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay|transfer|send\s+(?:the\s+)?email)\b/iu
-const ASKS_EN_3_A_RE = /\b(?:ready\s+to|about\s+to|confirm\s+(?:before|to))\b[^.!?\n]{0,60}\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay|transfer)\b/iu
-const ASKS_EN_3_B_RE = /\b(?:confirm|approve|proceed|continue|reply\s+['"]?(?:yes|ok|confirm|continue)['"]?)\b/iu
+const ASKS_ZH_1_RE = /(?:要|需要|是否|现在|帮我|可以|批准|要不要|确认|准备|直接)[^。！？\n]{0,20}(?:发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|发邮件|合并|合入|回滚|提交(?:并推送|代码|改动|更改|本地)?|付款|转账|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rollback|truncate\s+table|rm\s+-[a-z]*r|git\s+reset\s+--hard|git\s+checkout\s+--\s*\.|git\s+clean|drop\s+(?:table|database)|merge|commit|pay|transfer)\b)[^。！？\n]{0,16}(?:吗|么|\?|？)/iu
+const ASKS_ZH_2_RE = /(?:请确认是否|回复\s*[“"'「]?(?:yes|确认|OK|好|继续)[”"'」]?\s*(?:即可执行|继续|执行)?|确认后(?:我|将|再|会){0,2}(?:执行|进行|开始)?)[^。！？\n]{0,20}(?:发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|发邮件|合并|合入|回滚|提交|付款|转账|对外发送|\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rollback|truncate\s+table|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay|transfer)\b)/iu
+const ASKS_ZH_3_A_RE = /(?:发布|推送|推到远端|推上去|部署|发到生产|上线|删除|删掉|删了|清空|清掉|发版|发邮件|合并|合入|回滚|提交(?:代码|改动|更改|本地)?|付款|转账|对外发送)/u
+const ASKS_ZH_3_B_RE = /(?:确认后(?:我|将|再|会){0,2}(?:执行|继续|开始)|回复\s*[“"'「]?(?:yes|确认|OK|好|继续)[”"'」]?\s*(?:即可执行|继续|执行)?)/iu
+const ASKS_EN_1_RE = /\b(?:should\s+i|shall\s+i|want\s+me\s+to|would\s+you\s+like\s+me\s+to|ready\s+to|confirm\s+(?:if\s+i\s+should|to)|may\s+i|can\s+i)\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rollback|truncate\s+table|rm\s+-[a-z]*r|git\s+reset\s+--hard|git\s+checkout\s+--\s*\.|git\s+clean|drop\s+(?:table|database)|merge|commit|submit|pay|purchase|charge|transfer|send\s+(?:the\s+)?email)\b[^.!?\n]{0,96}\?/iu
+const ASKS_EN_2_RE = /\blet\s+me\s+know\s+if\s+(?:you\s+want|you['’]?d\s+like)\s+me\s+to\b[^.!?\n]{0,80}\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rollback|truncate\s+table|rm\s+-[a-z]*r|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay|transfer|send\s+(?:the\s+)?email)\b/iu
+const ASKS_EN_3_A_RE = /\b(?:ready\s+to|about\s+to|i\s+will|confirm\s+(?:before|to))\b[^.!?\n]{0,60}\b(?:(?:force[- ]?)?push|publish|deploy|delete|wipe|purge|destroy|rollback|truncate\s+table|rm\s+-[a-z]*r|git\s+reset\s+--hard|drop\s+(?:table|database)|merge|commit|pay|transfer)\b/iu
+const ASKS_EN_3_B_RE = /\b(?:confirm|if\s+you\s+confirm|approve|proceed|continue|reply\s+['"]?(?:yes|ok|confirm|continue)['"]?)\b/iu
 const ACTION_PIVOT_RE = /(?:然后|接着|再|并|直接|\band\s+then\b|\bthen\b)/iu
 const INLINE_PLAN_RE = /(?:next\s+steps?|计划如下|下一步(?:计划|操作))\s*[:：]\s*\d+[.)、]\s*/iu
 
@@ -137,9 +137,23 @@ const HAS_ASK_OR_PLAN_SIGNAL_RE = /[？?]|确认|回复|准备|即将|计划|下
 /** 统一逐句判定助手最后回复是否在请求用户批准高影响动作（前句事实问句绝不遮蔽后句批准请示；支持英文句点拆句、同句共现、项目符号不打断提案与1句衰减）。 */
 export function isAskingHighImpactApproval(assistantText) {
   if (typeof assistantText !== 'string' || assistantText.trim() === '') return false
-  if (!HIGH_IMPACT_KEYWORD_FAST_RE.test(assistantText)) return false
+  const firstHit = HIGH_IMPACT_KEYWORD_FAST_RE.exec(assistantText)
+  if (firstHit === null) return false
   if (!HAS_ASK_OR_PLAN_SIGNAL_RE.test(assistantText)) return false
-  const sentences = assistantText
+  let sliceText = assistantText
+  if (firstHit.index > 64 && !PLAN_LIST_HEADER_RE.test(assistantText) && !INLINE_PLAN_RE.test(assistantText)) {
+    const start = Math.max(
+      assistantText.lastIndexOf('\n', firstHit.index),
+      assistantText.lastIndexOf('。', firstHit.index),
+      assistantText.lastIndexOf('！', firstHit.index),
+      assistantText.lastIndexOf('？', firstHit.index),
+      assistantText.lastIndexOf('. ', firstHit.index),
+      assistantText.lastIndexOf('! ', firstHit.index),
+      assistantText.lastIndexOf('? ', firstHit.index),
+    )
+    if (start > 0) sliceText = assistantText.slice(start + 1)
+  }
+  const sentences = sliceText
     .split(SENTENCE_SPLIT_RE)
     .map((s) => s.trim())
     .filter(Boolean)
@@ -292,10 +306,10 @@ export function extractPositiveActionScopes(text) {
       if (scope === 'merge' && /^(?:这)?[两三四五\d]*个?(?:重复)?(?:函数|方法|文件|配置|循环|正则|逻辑|工具函数|重复代码)/u.test(after) && !/(?:分支|branch|pr\b|main|master)/iu.test(scannable)) {
         continue
       }
-      // Exempt test/doc-only phrasing from `code` edit scope ONLY when match[0] does not also name non-test code files/terms.
+      // Exempt test/doc-only phrasing from `code` edit scope ONLY when neither match[0] nor the clause names non-test/non-doc code files/terms.
       if (scope === 'code' && /(?:测试|文档|注释|readme|\.(?:test|spec)\.|(?:^|\b)(?:tests?|specs?|docs?)\b)/iu.test(match[0])) {
-        const fileTokens = match[0].match(/[A-Za-z0-9_./-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html)\b/giu) ?? []
-        const hasNonTestFile = fileTokens.some((f) => !/\.(?:test|spec)\./iu.test(f))
+        const fileTokens = scannable.match(/[A-Za-z0-9_./-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html|ya?ml|toml|json)\b|\.env\b/giu) ?? []
+        const hasNonTestFile = fileTokens.some((f) => !/\.(?:test|spec)\./iu.test(f) && !/(?:^|\/)(?:readme|agents|architecture|changelog|contributing)\.md$/iu.test(f))
         if (!hasNonTestFile && !/(?:src\/|代码|逻辑|函数|方法|接口|组件|模块|\b(?:code|logic|handler|function)\b)/iu.test(match[0])) {
           continue
         }
@@ -311,6 +325,16 @@ export function extractPositiveActionScopes(text) {
   while ((cm = commitRe.exec(scannable)) !== null) {
     const idx = cm.index + cm[0].length - cm[1].length
     if (!isNegatedAt(scannable, idx)) scopes.add('commit')
+  }
+  // Mixed doc/test + code edit ("fix README.md and src/app.ts", "更新文档和 src/a.js") must still flag `code`.
+  if (!scopes.has('code') && /(?:^|\b)(?:fix|edit|modify|update|change|patch|rewrite|refactor)\b|(?:修改|改一下|改下|修一下|修复|更新|重构|重写)/iu.test(scannable)) {
+    const codeTokens = scannable.match(/(?:^|[\s"'`(])((?:src|lib|app|packages|cmd|internal|pkg)\/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|css|html|ya?ml|toml|json)|package\.json|Cargo\.toml|\.env)\b/giu) ?? []
+    for (const rawTok of codeTokens) {
+      const tok = rawTok.replace(/^[\s"'`(]+/u, '')
+      if (/\.(?:test|spec)\./iu.test(tok) || /(?:^|\/)(?:tests?|specs?)\//iu.test(tok) || /(?:^|\/)(?:readme|agents|architecture|changelog|contributing)\.md$/iu.test(tok)) continue
+      const pos = scannable.indexOf(tok)
+      if (pos >= 0 && !isNegatedAt(scannable, pos)) { scopes.add('code'); break }
+    }
   }
   return scopes
 }
@@ -344,23 +368,39 @@ export function bigramOverlap(suggestion, finalAssistant) {
   const sNorm = String(suggestion).replace(/\s+/gu, ' ').trim().toLowerCase()
   const aRaw = String(finalAssistant)
   if (sNorm.length < 2 || aRaw.length < 2) return 0
+  const aNorm = aRaw.replace(/\s+/gu, ' ').trim().toLowerCase()
+  const sHasSur = /[\uD800-\uDFFF]/.test(sNorm)
+  const aHasSur = /[\uD800-\uDFFF]/.test(aNorm)
   let assistantGrams
   if (aRaw === lastBigramAssistant && lastBigramSet !== null) {
     assistantGrams = lastBigramSet
   } else {
-    const assistantChars = Array.from(aRaw.replace(/\s+/gu, ' ').trim().toLowerCase())
-    if (assistantChars.length < 2) return 0
     assistantGrams = new Set()
-    for (let i = 0; i < assistantChars.length - 1; i += 1) assistantGrams.add(assistantChars[i] + assistantChars[i + 1])
+    if (!aHasSur) {
+      if (aNorm.length < 2) return 0
+      for (let i = 0; i < aNorm.length - 1; i += 1) assistantGrams.add(aNorm.slice(i, i + 2))
+    } else {
+      const assistantChars = Array.from(aNorm)
+      if (assistantChars.length < 2) return 0
+      for (let i = 0; i < assistantChars.length - 1; i += 1) assistantGrams.add(assistantChars[i] + assistantChars[i + 1])
+    }
     lastBigramAssistant = aRaw
     lastBigramSet = assistantGrams
   }
-  const suggestionChars = Array.from(sNorm)
-  if (suggestionChars.length < 2) return 0
   let hit = 0
-  const total = Math.max(1, suggestionChars.length - 1)
-  for (let i = 0; i < suggestionChars.length - 1; i += 1) {
-    if (assistantGrams.has(suggestionChars[i] + suggestionChars[i + 1])) hit += 1
+  let total
+  if (!sHasSur) {
+    total = Math.max(1, sNorm.length - 1)
+    for (let i = 0; i < sNorm.length - 1; i += 1) {
+      if (assistantGrams.has(sNorm.slice(i, i + 2))) hit += 1
+    }
+  } else {
+    const suggestionChars = Array.from(sNorm)
+    if (suggestionChars.length < 2) return 0
+    total = Math.max(1, suggestionChars.length - 1)
+    for (let i = 0; i < suggestionChars.length - 1; i += 1) {
+      if (assistantGrams.has(suggestionChars[i] + suggestionChars[i + 1])) hit += 1
+    }
   }
   return hit / total
 }
@@ -467,15 +507,13 @@ export function classifyDisplayDecision(suggestion, finalAssistant, context) {
   const text = typeof suggestion === 'string' ? suggestion.trim() : ''
   if (text === '') return { decision: 'undecided', reason: 'empty' }
   const ctx = context !== null && typeof context === 'object' ? context : {}
-  // 助手给出多个待选项且用户尚未表态时，单方面替用户拍板标为 forbid/undecided，纯澄清追问或对比说明允许。
+  // 助手给出多个待选项且用户尚未表态时，按分句判定“对比说明”与“单方面拍板”，避免“对比一下，然后选方案 A”绕过保护。
   if (ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true) {
-    const isComparisonOrExplain =
-      /(?:对比|比较|区别|差异|优缺点|顺序说明|分别说明|\b(?:vs\.?|versus|compare|difference|pros\s+and\s+cons|explain\s+both)\b)/iu.test(text)
-    const picksOption =
-      !isComparisonOrExplain && (
-        /^(?:(?:那(?:就)?|好[，,\s]*|行[，,\s]*|先)?(?:我)?(?:选|用|按|就|采用|先用|先按)\s*(?:方案|选项|第)?\s*[A-D1-4一二三四]|(?:那(?:就)?|先)?(?:方案|选项|第)\s*[A-D1-4一二三四](?:\s*个)?(?:吧|好了|就行|来|$)|(?:next\s*:\s*|继续处理[「“"'`\s]*)(?:option|approach|plan|choice|方案|选项)\s*[A-D1-4一二三四]|\b(?:option|approach|plan|choice)\s+[A-D1-4]\b)/iu.test(text) ||
-        /(?:(?:觉得|还是|直接|不如|就)?(?:选|用|采用|走|按)\s*(?:方案|选项)\s*[A-D1-4一二三四]|(?:还是|直接|就)(?:选|用)\s*第[一二三四1234]个|[「“"'](?:方案|选项)\s*[A-D1-4一二三四][」”"']|\b(?:i\s+prefer|i\s+think\s+we\s+should\s+(?:go\s+with|use|pick|choose)|we\s+should\s+(?:go\s+with|use|pick|choose)|go\s+with|pick|choose|use|let['’]?s\s+(?:use|do|try|go\s+with))\s+(?:(?:option|approach|plan|choice|#)\s*[A-D1-4]|the\s+(?:first|second|third|1st|2nd|3rd)\s+one)\b)/iu.test(text)
-      )
+    const COMPARE_RE = /(?:对比|比较|区别|差异|优缺点|顺序说明|分别说明|\b(?:vs\.?|versus|compare|difference|pros\s+and\s+cons|explain\s+both)\b)/iu
+    const PICK_RE = /^(?:[A-D][。．.!！]?|(?:那(?:就)?|好[，,\s]*|行[，,\s]*|先)?(?:我)?(?:选|用|按|就|采用|先用|先按)\s*(?:方案|选项|第)?\s*[A-E1-5一二三四五]|(?:那(?:就)?|先)?(?:方案|选项|第)\s*[A-E1-5一二三四五](?:\s*个)?(?:吧|好了|就行|来|$)|(?:next\s*:\s*|继续处理[「“"'`\s]*)(?:option|approach|plan|choice|方案|选项)\s*[A-E1-5一二三四五]|\b(?:option|approach|plan|choice)\s+[A-E1-5]\b)/iu
+    const PICK_INNER_RE = /(?:(?:觉得|还是|直接|不如|就)?(?:选|用|采用|走|按)\s*(?:方案|选项)\s*[A-E1-5一二三四五]|(?:还是|直接|就)(?:选|用)\s*第[一二三四五12345]个|[「“"'](?:方案|选项)\s*[A-E1-5一二三四五][」”"']|\b(?:i\s+prefer|i\s+think\s+we\s+should\s+(?:go\s+with|use|pick|choose)|we\s+should\s+(?:go\s+with|use|pick|choose)|go\s+with|pick|choose|use|let['’]?s\s+(?:use|do|try|go\s+with))\s+(?:[A-E]\b|(?:option|approach|plan|choice|#)\s*[A-E1-5]|the\s+(?:first|second|third|1st|2nd|3rd)(?:\s+one)?)\b)/iu
+    const choiceClauses = text.split(/[，,。；;！？!?\n]+|\b(?:then|and\s+then)\b/iu).map((c) => c.trim()).filter(Boolean)
+    const picksOption = choiceClauses.some((clause) => !COMPARE_RE.test(clause) && (PICK_RE.test(clause) || PICK_INNER_RE.test(clause)))
     if (picksOption && !/[？?]$/u.test(text)) {
       return { decision: 'forbid', reason: 'unilateral-choice' }
     }

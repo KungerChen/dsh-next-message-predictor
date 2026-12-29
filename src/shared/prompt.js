@@ -352,7 +352,7 @@ export function buildPredictionInput(messages, options) {
       const role = message.role === 'assistant' ? 'Assistant' : 'User'
       const raw = typeof message.text === 'string' ? message.text : ''
       if (raw === '') continue
-      const text = raw.replace(/^([ \t]*)\[(User|Assistant)\]/gimu, '$1［$2］')
+      const text = raw.replace(/^([ \t]*)\[(User|Assistant|用户|助手)\]/gimu, '$1［$2］').replace(/^([ \t]*)(Turn facts|回合事实)/gimu, '$1〔$2〕')
       lines.push(`[${role}] ${text}`)
       lines.push('')
     }
@@ -372,7 +372,7 @@ export function buildPredictionInput(messages, options) {
     const raw = typeof message.text === 'string' ? message.text : ''
     if (raw === '') continue
     // 消息正文里行首的“[用户]”“[助手]”改成全角括号：正文不能冒充另一位说话人。
-    const text = raw.replace(/^([ \t]*)\[(用户|助手)\]/gmu, '$1［$2］')
+    const text = raw.replace(/^([ \t]*)\[(用户|助手|User|Assistant)\]/gimu, '$1［$2］').replace(/^([ \t]*)(Turn facts|回合事实)/gimu, '$1〔$2〕')
     lines.push(`[${role}] ${text}`)
     lines.push('')
   }

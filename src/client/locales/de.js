@@ -515,4 +515,5 @@ export const NMP_LOCALE_DE = {
   "settings.insightReversed": "{n}% der Annahmen kehrten die Absicht um; nur manuell reduziert Fehltreffer.",
   "settings.sourceHabit": "Gewohnheit",
   "settings.sourcePinned": "Fixiert",
+  "settings.sourceContext": "Kontext",
 }

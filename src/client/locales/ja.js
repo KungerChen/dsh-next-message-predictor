@@ -515,4 +515,5 @@ export const NMP_LOCALE_JA = {
   "settings.insightReversed": "採用の {n}% で意図が反転しました。手動のみで改善できます。",
   "settings.sourceHabit": "習慣",
   "settings.sourcePinned": "固定",
+  "settings.sourceContext": "文脈",
 }

@@ -375,10 +375,11 @@ export function previewPinnedMacro(template, sampleEntities = {}, maxGraphemes =
   if (typeof template !== 'string' || template === '') {
     return { expanded: '', unknownTokens: [], tooLong: false, length: 0 }
   }
+  const own = (obj, k) => obj !== null && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, k) && typeof obj[k] === 'string' && obj[k].trim() !== '' ? obj[k].trim() : ''
   const allowed = {
-    cmd: typeof sampleEntities?.cmd === 'string' && sampleEntities.cmd.trim() !== '' ? sampleEntities.cmd.trim() : 'npm test',
-    file: typeof sampleEntities?.file === 'string' && sampleEntities.file.trim() !== '' ? sampleEntities.file.trim() : 'src/app.ts',
-    error: typeof sampleEntities?.error === 'string' && sampleEntities.error.trim() !== '' ? sampleEntities.error.trim() : 'TS2322',
+    cmd: own(sampleEntities, 'cmd') || 'npm test',
+    file: own(sampleEntities, 'file') || 'src/app.ts',
+    error: own(sampleEntities, 'error') || 'TS2322',
   }
   const unknownSet = new Set()
   const expanded = template.replace(/\{(cmd|file|error)\}/gu, (match, name) => allowed[name])
@@ -401,14 +402,15 @@ export function pinnedPhraseProblem(text, others) {
   if (typeof text !== 'string') return 'invalid'
   if (text.trim() === '') return 'empty'
   if (text !== text.trim()) return 'not-trimmed'
-  // Slash commands, @-mentions, fullwidth variants, and leading invisible fillers (e.g. Braille blank / ZWJ / Hangul filler).
-  const leadStripped = text.replace(/^[\s\u200B-\u200F\u202A-\u202E\u2060-\u2069\u034F\u180E\u115F\u1160\u2800\u3164\uFFA0\uFEFF]+/u, '')
+  // Slash commands, @-mentions, fullwidth variants, and leading invisible fillers (soft hyphen, variation selectors, Braille blank, ZWJ, Hangul filler).
+  const leadStripped = text.replace(/^[\s\u00AD\u034F\u115F\u1160\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0]+/u, '')
   if (leadStripped.length !== text.length) return 'invalid'
   if (/^[/／@＠]/u.test(leadStripped)) return 'command'
   // A lone surrogate is not text; JSON would also inflate it to six bytes.
   if (/[\uD800-\uDFFF]/u.test(text)) return 'invalid'
   if (countGraphemes(text) > PINNED_PHRASE_MAX_GRAPHEMES) return 'too-long'
   if (utf8ByteLength(text) > PINNED_PHRASE_MAX_BYTES) return 'too-many-bytes'
+  if (/\p{M}{4,}/u.test(text)) return 'invalid'
   const validated = validateSuggestionText(text, { maxGraphemes: PINNED_PHRASE_MAX_GRAPHEMES })
   if (!validated.ok) return validated.reason === 'too-long' ? 'too-long' : 'invalid'
   const key = normalizePhraseKey(text)
@@ -427,7 +429,7 @@ export function validatePinnedImport(raw, existing = []) {
   const trimmed = raw.trim()
   if (trimmed === '') return { ok: false, added: [], skipped: 0, reason: 'empty' }
   let lines
-  if (trimmed.startsWith('[') || (trimmed.startsWith('{') && !/^\{(?:cmd|file|error)\}/u.test(trimmed))) {
+  if (trimmed.startsWith('[') || (trimmed.startsWith('{') && !/^\{(?:cmd|file|error)\}(?:\s|$)/u.test(trimmed))) {
     let parsed
     try {
       parsed = JSON.parse(trimmed)

@@ -515,4 +515,5 @@ export const NMP_LOCALE_RU = {
   "settings.insightReversed": "В {n}% принятий намерение сменилось; ручной режим снизит расхождения.",
   "settings.sourceHabit": "Привычка",
   "settings.sourcePinned": "Закреп.",
+  "settings.sourceContext": "Контекст",
 }

@@ -547,6 +547,10 @@ export function createResultsLog(options) {
   /** 追加一行；串行化并微批合并等待中的写入（单批受 maxBytes 约束以保留精确轮换/暂停语义）、失败只记日志；同步 O(1) 增量折叠到内存聚合器。 */
   function append(record) {
     if (!Array.isArray(store.pendingBatch)) store.pendingBatch = []
+    if (store.pendingBatch.length >= 2000) {
+      store.pendingBatch.shift()
+      store.droppedCount = (store.droppedCount ?? 0) + 1
+    }
     store.pendingBatch.push({ ts: now(), record })
     if (store.batchScheduled) return store.queue
     store.batchScheduled = true
@@ -999,11 +1003,13 @@ export function createResultsLog(options) {
       if (name === 'events.jsonl') {
         candidates.push({ name, current: true, time: Infinity, suffix: 0 })
       } else if (/^events\..+\.jsonl$/u.test(name)) {
+        const rt = rotationTime(name)
+        if (rt === null) continue
         const suffixMatch = /-(\d+)\.jsonl$/u.exec(name)
         candidates.push({
           name,
           current: false,
-          time: rotationTime(name) ?? 0,
+          time: rt,
           suffix: suffixMatch !== null ? Number(suffixMatch[1]) : 0,
         })
       }
@@ -1015,15 +1021,24 @@ export function createResultsLog(options) {
       (b.time - a.time) ||
       (b.suffix - a.suffix) ||
       (b.name < a.name ? -1 : b.name > a.name ? 1 : 0))
+    let totalReadBytes = 0
+    let rotatedReadCount = 0
+    const MAX_ROTATED_FILES = 64
+    const MAX_TOTAL_READ_BYTES = 64 * 1024 * 1024
     for (const candidate of candidates) {
+      if (!candidate.current && (rotatedReadCount >= MAX_ROTATED_FILES || totalReadBytes >= MAX_TOTAL_READ_BYTES)) {
+        result.partial = true
+        break
+      }
       const path = join(dir, candidate.name)
       let text
       try {
         if (!candidate.current && Number.isFinite(windowStart)) {
-          const rotatedAt = rotationTime(candidate.name)
-          if (rotatedAt !== null && rotatedAt < windowStart) continue
+          if (candidate.time < windowStart) continue
         }
         text = await readFileWithRetry(path, 'utf8')
+        totalReadBytes += text.length
+        if (!candidate.current) rotatedReadCount += 1
       } catch {
         result.unreadableFiles += 1
         continue
@@ -1409,6 +1424,8 @@ export function createResultsLog(options) {
         manual: { ...agg.triggerStats.manual },
       },
       intentReversedCount: agg.intentReversedCount,
+      acceptedReversedCount,
+      acceptedWithMatchCount,
       intentReversedRate: acceptedWithMatchCount === 0 ? null : Math.round((acceptedReversedCount / acceptedWithMatchCount) * 1000) / 10,
       savedChars,
       estimatedSavedMinutes,

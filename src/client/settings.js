@@ -37,7 +37,7 @@ import { PRESETS, PRESET_IDS, RECOMMENDED_PRESET, RECOMMENDED_ROUTE, matchPreset
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { NMP_LANGUAGE_NAMES, nmpBracket } from './i18n.js'
 import { nmpCodeLabel } from './labels.js'
-import { NMP_CSS_BD, NMP_CSS_BG1, NMP_CSS_FG1, NMP_CSS_FG2, NMP_CSS_FG3, NMP_CSS_HOV, NMP_CSS_CAP, NMP_BD1, nmpColStyle, nmpNextPartialChunk } from './overlay.js'
+import { NMP_CSS_BD, NMP_CSS_BG1, NMP_CSS_FG1, NMP_CSS_FG2, NMP_CSS_FG3, NMP_CSS_HOV, NMP_CSS_CAP, NMP_BD1, NMP_MONO, nmpColStyle, nmpNextPartialChunk } from './overlay.js'
 
 /**
  * Pure deterministic 7-day telemetry advisor (<= 2 prioritized, 1-click undoable cards).
@@ -48,7 +48,8 @@ export function computeTelemetryInsights(summary, budget, config) {
   const cfg = config && typeof config === 'object' ? config : {}
   const out = []
   const reasoning = Number(summary.callUsage?.reasoning) || 0
-  if (reasoning > 0 && cfg.reasoningEffort !== 'off') {
+  const outTok = Number(summary.callUsage?.output) || 0
+  if ((reasoning >= 100 || (reasoning > 0 && reasoning / Math.max(1, outTok + reasoning) >= 0.15)) && cfg.reasoningEffort !== 'off') {
     out.push({
       id: 'reasoning',
       textKey: 'settings.insightReasoning',
@@ -121,10 +122,11 @@ export function computeTelemetryInsights(summary, budget, config) {
       })
     }
   }
+  const revBase = typeof summary.acceptedWithMatchCount === 'number' ? summary.acceptedWithMatchCount : (Number(summary.accepted) || 0)
   if (
     out.length < 2 &&
     cfg.manualOnly !== true &&
-    (Number(summary.accepted) || 0) >= 10 &&
+    revBase >= 10 &&
     typeof summary.intentReversedRate === 'number' &&
     summary.intentReversedRate >= 15 &&
     !out.some((i) => i.id === 'preferManual')
@@ -189,7 +191,7 @@ const NMP_KBD_STYLE = {
   borderBottomWidth: '2px',
   background: NMP_CSS_BG1,
   color: NMP_CSS_FG2,
-  fontFamily: 'var(--ds-font-family-code, monospace)',
+  fontFamily: NMP_MONO,
   fontSize: '11px',
   lineHeight: '18px',
   whiteSpace: 'nowrap',
@@ -511,7 +513,7 @@ export function createSettingsComponent(react, runtime, t) {
       const extraStats = (ss ? ` src=M:${ratioPart(ss.model)},C:${ratioPart(ss.context)},H:${ratioPart(ss.habit)},P:${ratioPart(ss.pinned)}` : '') +
         (ts ? ` trig=auto:${ratioPart(ts.auto)},manual:${ratioPart(ts.manual)}` : '')
       diagLines.push(
-        `summary7d: requests=${Number(s.requests) || 0} shown=${Number(s.shown) || 0} accepted=${Number(s.accepted) || 0} acceptRate=${s.acceptRate ?? 'n/a'} reversed=${Number(s.intentReversedCount) || 0} p50=${s.latencyP50 ?? 'n/a'} p95=${s.latencyP95 ?? 'n/a'}${extraStats}`,
+        `summary7d: requests=${Number(s.requests) || 0} shown=${Number(s.shown) || 0} accepted=${Number(s.accepted) || 0} acceptRate=${s.acceptRate ?? 'n/a'} reversed=${Number(s.intentReversedCount) || 0} p50=${s.latencyP50 ?? 'n/a'} p95=${s.latencyP95 ?? 'n/a'}${extraStats}${Number.isFinite(configState.routeP50) ? ` routeP50=${configState.routeP50}ms` : ''}`,
       )
     }
     if (configState.provider !== '') diagLines.push(`${t('settings.diagnosticProvider')}: ${configState.provider}`)
@@ -559,7 +561,7 @@ export function createSettingsComponent(react, runtime, t) {
         ),
         h(
           'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px', lineHeight: '18px', color: NMP_CSS_FG3, fontFamily: 'var(--ds-font-family-code, monospace)', overflowWrap: 'anywhere' } },
+          { style: { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px', lineHeight: '18px', color: NMP_CSS_FG3, fontFamily: NMP_MONO, overflowWrap: 'anywhere' } },
           diagLines.map((line, index) => h('div', { key: index }, line)),
         ),
       ),
@@ -1136,7 +1138,7 @@ export function createSettingsComponent(react, runtime, t) {
                   borderRadius: '9px',
                   border: `1px solid ${versionMismatch ? NMP_WARNING : NMP_CSS_BD}`,
                   color: versionMismatch ? NMP_WARNING : NMP_CSS_FG3,
-                  fontFamily: 'var(--ds-font-family-code, monospace)',
+                  fontFamily: NMP_MONO,
                   fontSize: '11px',
                   lineHeight: '18px',
                   whiteSpace: 'nowrap',
@@ -1361,7 +1363,7 @@ export function createSettingsComponent(react, runtime, t) {
                 style: {
                   ...buttonStyle(busy || !enabled),
                   minWidth: '96px',
-                  fontFamily: recording ? 'inherit' : 'var(--ds-font-family-code, monospace)',
+                  fontFamily: recording ? 'inherit' : NMP_MONO,
                   border: `1px solid ${recording ? NMP_ACCENT : NMP_CSS_BD}`,
                   color: recording ? NMP_ACCENT : NMP_CSS_FG1,
                 },
@@ -1756,7 +1758,7 @@ export function createSettingsComponent(react, runtime, t) {
       const raw = event?.clipboardData?.getData?.('text')
       if (typeof raw !== 'string') return
       const trimmedRaw = raw.trim()
-      const looksJson = trimmedRaw.startsWith('[') || (trimmedRaw.startsWith('{') && !/^\{(?:cmd|file|error)\}/u.test(trimmedRaw))
+      const looksJson = trimmedRaw.startsWith('[') || /^\{(?:\s*"|\s*\})/u.test(trimmedRaw)
       if (raw.length <= 16384 && !looksJson && !/[\r\n]/u.test(raw)) return
       event.preventDefault()
       const res = validatePinnedImport(raw, pinnedList)
@@ -1876,7 +1878,7 @@ export function createSettingsComponent(react, runtime, t) {
               padding: '0 7px',
               fontSize: '11px',
               borderRadius: '999px',
-              fontFamily: 'var(--ds-font-family-code, monospace)',
+              fontFamily: NMP_MONO,
             },
           }, `+ ${token}`),
         ),
@@ -1945,7 +1947,7 @@ export function createSettingsComponent(react, runtime, t) {
             value: pinnedImportText,
             placeholder: '["npm test", "git diff"]',
             onChange: (e) => { setPinnedImportText(e.target.value); if (pinnedImportMsg !== '') setPinnedImportMsg('') },
-            style: { ...FIELD_STYLE, height: 'auto', minHeight: '60px', padding: '6px 8px', fontSize: '12px', fontFamily: 'var(--ds-font-family-code, monospace)', resize: 'vertical' },
+            style: { ...FIELD_STYLE, height: 'auto', minHeight: '60px', padding: '6px 8px', fontSize: '12px', fontFamily: NMP_MONO, resize: 'vertical' },
           }),
           h('div', { style: nmpRowStyle('8px', { justifyContent: 'space-between' }) },
             h('span', { style: { fontSize: '11px', color: NMP_CSS_FG2 } }, pinnedImportMsg),
@@ -2082,7 +2084,7 @@ export function createSettingsComponent(react, runtime, t) {
                       /\{(?:cmd|file|error)\}/u.test(text)
                         ? h('span', {
                             'data-nmp-macro-pill': String(index),
-                            style: { fontSize: '10px', lineHeight: '14px', padding: '0 4px', borderRadius: '4px', border: NMP_BD1, color: NMP_CSS_FG3, fontFamily: 'var(--ds-font-family-code, monospace)' },
+                            style: { fontSize: '10px', lineHeight: '14px', padding: '0 4px', borderRadius: '4px', border: NMP_BD1, color: NMP_CSS_FG3, fontFamily: NMP_MONO },
                           }, '{}')
                         : null,
                     ),
@@ -2388,11 +2390,13 @@ export function createSettingsComponent(react, runtime, t) {
                   return h('div', { 'data-nmp-source-stats': '', style: { fontSize: '11px', color: NMP_CSS_FG3, display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },
                     h('span', null, `${t('settings.sourceStats')}:`),
                     fmtRate(t('settings.sourceModel'), summary.sourceStats.model, t('settings.sourceModel')),
-                    fmtRate('C', summary.sourceStats.context, t('ghost.localContext')),
+                    fmtRate(t('settings.sourceContext'), summary.sourceStats.context, t('ghost.localContext')),
                     fmtRate(t('settings.sourceHabit'), summary.sourceStats.habit, t('settings.sourceHabit')),
                     fmtRate(t('settings.sourcePinned'), summary.sourceStats.pinned, t('settings.sourcePinned')),
-                    (Number(summary.intentReversedCount) || 0) > 0
-                      ? h('span', { style: { color: NMP_WARNING } }, `${t('settings.intentReversed')} ${summary.intentReversedCount}${typeof summary.intentReversedRate === 'number' ? ` (${summary.intentReversedRate}%)` : ''}`)
+                    (typeof summary.acceptedReversedCount === 'number' ? summary.acceptedReversedCount : (Number(summary.intentReversedCount) || 0)) > 0
+                      ? h('span', { style: { color: NMP_WARNING } }, typeof summary.acceptedReversedCount === 'number' && typeof summary.intentReversedRate === 'number'
+                        ? `${t('settings.intentReversed')} ${summary.acceptedReversedCount} (${summary.intentReversedRate}%)`
+                        : `${t('settings.intentReversed')} ${summary.intentReversedCount}`)
                       : null,
                   )
                 })()

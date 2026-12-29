@@ -189,6 +189,7 @@ export function measureEditor(anchor, card, input) {
     borderLeft,
     borderRight,
     borderBottom,
+    scrollbarW,
     direction: style.direction,
   }
 }

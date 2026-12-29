@@ -43,11 +43,13 @@ export const NMP_CSS_FG3 = 'var(--dsw-alias-label-tertiary)'
 export const NMP_CSS_HOV = 'var(--dsw-alias-interactive-bg-hover)'
 export const NMP_CSS_CAP = 'var(--dsw-alias-label-caption)'
 export const NMP_BD1 = '1px solid ' + NMP_CSS_BD
+export const NMP_MONO = 'var(--ds-font-family-code, monospace)'
 export const nmpColStyle = (gap, extra) => ({ display: 'flex', flexDirection: 'column', gap, ...extra })
 const nmpTextStyle = (g) => ({ fontFamily: g.fontFamily, fontSize: g.fontSize, fontWeight: g.fontWeight, lineHeight: g.lineHeight, letterSpacing: g.letterSpacing, color: NMP_CSS_CAP })
 const nmpContChipStyle = (left, bg) => ({ display: 'inline-block', flex: 'none', marginLeft: left, padding: '0 4px', borderRadius: '4px', border: NMP_BD1, background: bg, color: NMP_CSS_FG3, font: 'inherit', fontSize: '10px', lineHeight: '15px', verticalAlign: 'middle', textIndent: 0, pointerEvents: 'auto', cursor: 'pointer' })
 const nmpChipBtnStyle = (extra) => ({ flex: 'none', pointerEvents: 'auto', border: NMP_BD1, borderRadius: '6px', background: NMP_CSS_BG1, color: NMP_CSS_FG3, font: 'inherit', fontSize: '11px', lineHeight: '18px', padding: '0 6px', cursor: 'pointer', ...extra })
 const NMP_IS_MAC = typeof navigator === 'object' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
+const NMP_IS_LINUX = !NMP_IS_MAC && typeof navigator === 'object' && /Linux|X11/i.test(navigator.platform || navigator.userAgent || '')
 const NMP_PARTIAL_SHORTCUT_LABEL = formatPartialShortcut()
 const NMP_DECK_SHORTCUT_LABEL = formatDeckShortcut()
 
@@ -314,7 +316,9 @@ export function nmpMeasureCaretPosition(anchor, input, expectedDraft, lineHeight
     borderRight = Number.parseFloat(cs.borderRightWidth) || 0
     borderBottom = Number.parseFloat(cs.borderBottomWidth) || 0
   }
-  const scrollbarW = input.clientWidth > 0 ? Math.max(0, input.offsetWidth - borderLeft - borderRight - input.clientWidth) : 0
+  const scrollbarW = cachedBox !== null && cachedBox !== undefined && typeof cachedBox.scrollbarW === 'number'
+    ? cachedBox.scrollbarW
+    : (input.clientWidth > 0 ? Math.max(0, input.offsetWidth - borderLeft - borderRight - input.clientWidth) : 0)
   if (dir === 'rtl') return null
   const inputRect = input.getBoundingClientRect()
   const anchorRect = anchor.getBoundingClientRect()
@@ -1111,7 +1115,7 @@ export function createOverlayComponent(react, runtime, t) {
         config.capabilities.sendClaim !== true) {
         if (nmpAdoptSuggestion({ runtime, painted, card, actions })) {
           stopKey()
-          if (!draftOnly && !paintedContinuation && !paintedLocalPin && config.config.sendOnTab === true) runtime.noteSendFeedback(painted.sessionId, 'send-draft-only')
+          if (!draftOnly && !paintedContinuation && !paintedLocalPin && !paintedContextOnly && !paintedRestoredAfterUndo && config.config.sendOnTab === true) runtime.noteSendFeedback(painted.sessionId, 'send-draft-only')
         }
         return
       }
@@ -1580,7 +1584,13 @@ export function createOverlayComponent(react, runtime, t) {
     // Keep the keyboard-selected item scrolled into view inside the Candidate Deck Popover.
     useEffect(() => {
       if (!deckOpen) return
-      deckRef.current?.querySelector?.('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
+      const container = deckRef.current
+      const el = container?.querySelector?.('[aria-selected="true"]')
+      if (!container || !el) return
+      const cRect = container.getBoundingClientRect?.()
+      const eRect = el.getBoundingClientRect?.()
+      if (cRect && eRect && eRect.top >= cRect.top && eRect.bottom <= cRect.bottom) return
+      el.scrollIntoView?.({ block: 'nearest' })
     }, [deckOpen, assist.candidateIndex])
 
     // Viewport-safe fixed coordinates for Candidate Deck Popover (cached containing-block ancestor, rAF-throttled).
@@ -1844,8 +1854,9 @@ export function createOverlayComponent(react, runtime, t) {
                 'span',
                 {
                   ref: textRef,
+                  'data-nmp-upgrading': assist.upgrading === true ? '' : undefined,
                   style: caretPos.singleLine === true
-                    ? { flex: '0 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'pre' }
+                    ? { flex: '0 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'pre', opacity: assist.upgrading === true ? 0.72 : 1, transition: 'opacity 140ms ease' }
                     : {
                         flex: '1 1 auto',
                         minWidth: 0,
@@ -1855,6 +1866,8 @@ export function createOverlayComponent(react, runtime, t) {
                         WebkitLineClamp: 2,
                         WebkitBoxOrient: 'vertical',
                         overflow: 'hidden',
+                        opacity: assist.upgrading === true ? 0.72 : 1,
+                        transition: 'opacity 140ms ease',
                       },
                 },
                 activeHoverChunks !== null
@@ -1868,15 +1881,17 @@ export function createOverlayComponent(react, runtime, t) {
                       type: 'button',
                       'data-nmp-adopt': '',
                       tabIndex: -1,
-                      title: `${t('ghost.adoptHint')} · ${partialShortcutLabel} ${t('settings.keyPartial')}`,
-                      'aria-label': t('ghost.adoptHint'),
+                      title: assist.restoredAfterUndo === true
+                        ? t('ghost.undoRestoredHint')
+                        : `${t('ghost.adoptHint')} · ${partialShortcutLabel} ${t('settings.keyPartial')}`,
+                      'aria-label': assist.restoredAfterUndo === true ? t('ghost.undoRestoredHint') : t('ghost.adoptHint'),
                       onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
                       onClick: (event) => { event.stopPropagation(); adopt(undefined, assist, true) },
                       style: nmpContChipStyle(caretPos.singleLine === true ? '6px' : 0, NMP_CSS_BG1),
                     },
-                    continuationMatchList.length > 1
+                    (assist.restoredAfterUndo === true ? '↺ ' : '') + (continuationMatchList.length > 1
                       ? `Tab ${continuationMatchList.indexOf(assist.candidateIndex) + 1}/${continuationMatchList.length}`
-                      : 'Tab',
+                      : 'Tab'),
                   )
                 : null,
               continuationMatchList.length > 1 && showContinuationChips
@@ -1922,7 +1937,7 @@ export function createOverlayComponent(react, runtime, t) {
                     '↻',
                   )
                 : null,
-              env.focused && !compactChips && showContinuationChips && geometry.width >= 480 && continuationSuffix.length >= 18
+              env.focused && !compactChips && showContinuationChips && (caretPos.singleLine === true ? continuationAvailWidth : geometry.width - caretPos.indentPx) >= 260 && continuationSuffix.length >= 18
                 ? h('span', {
                     'data-nmp-partial-cue': '',
                     style: {
@@ -2008,7 +2023,7 @@ export function createOverlayComponent(react, runtime, t) {
                     borderRadius: '3px',
                     border: NMP_BD1,
                     color: NMP_CSS_FG3,
-                    fontFamily: 'var(--ds-font-family-code, monospace)',
+                    fontFamily: NMP_MONO,
                     opacity: 0.8,
                   },
                 }, willSend ? 'Tab ↵' : 'Tab')
@@ -2062,7 +2077,7 @@ export function createOverlayComponent(react, runtime, t) {
                       'data-nmp-dot-source': sources[idx] ?? 'model',
                       'aria-pressed': idx === assist.candidateIndex,
                       tabIndex: -1,
-                      title: `${idx + 1}/${total}: ${assist.candidates[idx]}`,
+                      title: `${idx < 5 ? `${isMacRender ? 'Ctrl' : (NMP_IS_LINUX ? 'Alt+Shift' : 'Alt')}+${idx + 1} · ` : ''}${idx + 1}/${total}: ${assist.candidates[idx]}`,
                       'aria-label': `${idx + 1}/${total}`,
                       onMouseDown: (event) => event.preventDefault(),
                       onClick: () => { if (runtime.selectCandidateIndex?.(idx)) syncVisibleRefFromStore() },
@@ -2268,7 +2283,7 @@ export function createOverlayComponent(react, runtime, t) {
       if (deckOpen && deckRowIndices.length > 0 && !deckRowIndices.includes(assist.candidateIndex)) {
         if (runtime.selectCandidateIndex?.(deckRowIndices[0])) syncVisibleRefFromStore()
       }
-    }, [deckOpen, trimmedDeckFilter, assist.candidateIndex, assist.candidates.length])
+    }, [deckOpen, trimmedDeckFilter, assist.candidateIndex, assist.candidates.length, isContinuation, draft, baseDeckIndices.length])
     const renderFilteredText = (text) => {
       if (trimmedDeckFilter === '') return text
       const pos = text.toLowerCase().indexOf(trimmedDeckFilter)
@@ -2295,7 +2310,7 @@ export function createOverlayComponent(react, runtime, t) {
               const el = deckRef.current
               const rect = el && typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null
               const hasScrollbar = el != null && el.scrollHeight > el.clientHeight && el.clientWidth > 0
-              const isRtl = el != null && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && window.getComputedStyle(el).direction === 'rtl'
+              const isRtl = geometry?.direction === 'rtl'
               const innerLeft = rect !== null ? rect.left + (el.clientLeft || 0) : 0
               const onScrollbar = rect !== null && hasScrollbar && (
                 isRtl
@@ -2410,6 +2425,13 @@ export function createOverlayComponent(react, runtime, t) {
               onChange: (event) => setDeckFilter(event.target.value),
               onKeyDown: (event) => {
                 if (isComposingEvent(event)) return
+                if (!isAltGraphEvent(event) && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === 'ArrowDown') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  findInput(findCard(anchorRef.current))?.focus?.()
+                  setDeckOpen(false)
+                  return
+                }
                 if (event.key === 'Escape') {
                   event.preventDefault()
                   event.stopPropagation()
@@ -2467,10 +2489,10 @@ export function createOverlayComponent(react, runtime, t) {
                 flex: 'none',
                 fontSize: '10px',
                 color: NMP_CSS_FG3,
-                fontFamily: 'var(--ds-font-family-code, monospace)',
+                fontFamily: NMP_MONO,
                 paddingRight: '2px',
               },
-            }, `${deckRowIndices.length}/${assist.candidates.length}`) : null,
+            }, `${deckRowIndices.length}/${baseDeckIndices.length}`) : null,
           ) : null,
           deckRowIndices.length === 0 && trimmedDeckFilter !== ''
             ? h('div', {
@@ -2552,7 +2574,7 @@ export function createOverlayComponent(react, runtime, t) {
                   minWidth: '16px',
                   fontSize: '11px',
                   color: NMP_CSS_FG3,
-                  fontFamily: 'var(--ds-font-family-code, monospace)',
+                  fontFamily: NMP_MONO,
                 },
               }, `${rowNum + 1}.`),
               h('span', { style: { flex: 1, minWidth: 0 } },

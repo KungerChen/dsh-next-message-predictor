@@ -73,8 +73,13 @@ const STRUCTURAL_TOKEN_KEY_RE = /^(?:next|prev|previous|page|cursor|cancel|cance
 const CODE_REF_PROP_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|env\.[A-Z_][A-Z0-9_]*)$/u
 const CODE_REF_CALL_PREFIX_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|[a-z_][a-zA-Z_]*\.[a-z_][a-zA-Z_.]*)\($/u
 const CODE_REF_CALL_FULL_RE = /^(?:(?:config|options|opts|settings|params|props|state|ctx|this|self|req|res|process|os|env|defaults|window|globalThis|import\.meta)\.[a-zA-Z_][a-zA-Z0-9_.]*|[a-z_][a-zA-Z_]*\.[a-z_][a-zA-Z_.]*)\(\)$/u
+const CODE_REF_SECRET_LOOK_RE = /\d{3,}|(?:super|my|real)?secret\d+|pass(?:word)?\d+|token\d+/iu
 function isCodeRefValue(value, nextChar) {
-  if (CODE_REF_PROP_RE.test(value)) return true
+  if (CODE_REF_PROP_RE.test(value)) {
+    const tail = value.slice(value.lastIndexOf('.') + 1)
+    if (CODE_REF_SECRET_LOOK_RE.test(tail)) return false
+    return true
+  }
   if (CODE_REF_CALL_FULL_RE.test(value)) return true
   if (CODE_REF_CALL_PREFIX_RE.test(value) && nextChar === ')') return true
   if (value === 'process.env[' && (nextChar === "'" || nextChar === '"')) return true
@@ -124,7 +129,7 @@ const REDACTION_RULES = [
   [/\bhttps:\/\/api\.telegram\.org\/bot\d+:[A-Za-z0-9_-]{20,}/gu, 'https://api.telegram.org/bot[REDACTED]'],
   // URL 查询参数中的签名/令牌/密钥（遇 & / # / 中文标点 / Markdown 括号 / 引号停止，幂等）。
   [
-    /([?&](sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential|token|key|api[_-]?key|access[_-]?token|auth|secret|sas)=)([^&#\s"'`<>()[\]{},;，。！？、；：（）【】\u3400-\u9fff]{8,})/giu,
+    /([?&](sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential|token|key|api[_-]?key|access[_-]?token|auth|secret|sas|session_id|jwt)=)([^&#\s"'`<>()[\]{},;，。！？、；：（）【】\u3400-\u9fff]{8,})/giu,
     (match, prefix, paramName, value) => {
       if (value === '[REDACTED]' || NOT_A_SECRET_VALUE.test(value)) return null
       const lowerParam = String(paramName).toLowerCase()
@@ -138,7 +143,7 @@ const REDACTION_RULES = [
   ],
   // URL / 数据库连接串中的 Basic Auth 凭据（支持密码中含未编码 `@`，限长防 ReDoS）。
   [
-    /(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/[^/\s:@]{0,64}:)([^/\s]{3,128})(@[^/\s@]+)/gu,
+    /(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/[^/\s:@]{0,64}:)([^/\s]{3,512})(@[^/\s@]+)/gu,
     (match, prefix, secret, suffix) => (secret === '[REDACTED]' ? null : `${prefix}[REDACTED]${suffix}`),
   ],
   // HTTP Authorization: Digest / OAuth / AWS4-HMAC-SHA256 参数化凭据头（支持 JSON 引号包裹与转义引号，幂等）。
@@ -168,9 +173,11 @@ const REDACTION_RULES = [
     (match, kq, header, vq, rawVal) => {
       let changed = false
       const next = rawVal.replace(
-        /\b([A-Za-z0-9_.-]{1,48})=((?:"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^;\r\n\s"',}]+))/gu,
+        /\b([A-Za-z0-9_.-]{1,48})=((?:\\"(?:\\.|[^"\\\r\n]){1,512}\\"|"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^;\r\n\s"',}]+))/gu,
         (pair, k, v) => {
-          const cleanV = ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) ? v.slice(1, -1) : v
+          const cleanV = v.startsWith('\\"') && v.endsWith('\\"')
+            ? v.slice(2, -2)
+            : ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) ? v.slice(1, -1) : v
           if (cleanV === '[REDACTED]' || COOKIE_STANDARD_ATTRS.has(String(k).toLowerCase())) return pair
           const isSecretKey = /(?:session|sess|sid|auth|token|jwt|csrf|xsrf|key|secret|pwd|pass|cred)/iu.test(k)
           const isOpaque = cleanV.length >= 16 || (cleanV.length >= 8 && /[A-Za-z]/u.test(cleanV) && /[0-9]/u.test(cleanV))
@@ -184,8 +191,8 @@ const REDACTION_RULES = [
       return changed ? `${kq}${header}${kq}: ${vq}${next}` : null
     },
   ],
-  // Bearer 令牌（支持引号包裹与含 `:` 的复合令牌）：纯字母令牌也要遮，但“Bearer authentication”这类说明文字不是令牌。
-  [/\bBearer[ \t]+(["']?)([A-Za-z0-9._~+/=:-]{8,})\1/giu, (match, quote, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : 'Bearer [REDACTED]')],
+  // Bearer 令牌（支持引号与 JSON 转义引号包裹、含 `:` 的复合令牌）：纯字母令牌也要遮，但“Bearer authentication”这类说明文字不是令牌。
+  [/\bBearer[ \t]+((?:\\?["'])?)([A-Za-z0-9._~+/=:-]{8,})\1/giu, (match, quote, value) => (BEARER_PROSE.has(String(value).toLowerCase()) ? null : 'Bearer [REDACTED]')],
   // Shell `export TOKEN="..."` / `export MY_API_KEY=...`（限长防 O(N²) ReDoS；分别支持双引号含单引号、单引号含双引号、反引号与裸值）。
   [
     /\b(export[ \t]+(?:[A-Za-z_][A-Za-z0-9_]{0,48})?(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH)[A-Za-z0-9_]{0,32}=)(?:"((?:\\.|[^"\\\r\n]){4,512})"|'((?:\\.|[^'\\\r\n]){4,512})'|`([^`\r\n]{4,512})`|(?![`"' ])([^\s"'`;&|#]{6,}))/giu,
@@ -201,7 +208,7 @@ const REDACTION_RULES = [
   ],
   // CLI 凭据参数：curl -u/--user（支持引号含空格密码）、curl -b/--cookie、docker/mysql/redis-cli/sshpass/htpasswd/aws configure、PowerShell ConvertTo-SecureString、Dockerfile ENV、JSON name/value（支持多行与反序）。
   [
-    /\b(curl\b[^\r\n]{0,160}?(?:-u|--user)(?:[ \t]+|=))(?:"([^/\s:@"\r\n]{1,64}:)((?:\\.|[^"\\\r\n]){3,128})"|'([^/\s:@'\r\n]{1,64}:)((?:\\.|[^'\\\r\n]){3,128})'|([^/\s:@"'`]{1,64}:)([^\s"'`]{3,128}))/giu,
+    /\b(curl\b[^\r\n]{0,512}?(?:-u|--user)(?:[ \t]+|=))(?:"([^/\s:@"\r\n]{1,64}:)((?:\\.|[^"\\\r\n]){3,128})"|'([^/\s:@'\r\n]{1,64}:)((?:\\.|[^'\\\r\n]){3,128})'|([^/\s:@"'`]{1,64}:)([^\s"'`]{3,128}))/giu,
     (match, prefix, dqU, dqP, sqU, sqP, bU, bP) => {
       const q = dqP !== undefined ? '"' : sqP !== undefined ? "'" : ''
       const userPart = dqU ?? sqU ?? bU
@@ -211,7 +218,7 @@ const REDACTION_RULES = [
     },
   ],
   [
-    /\b(curl\b[^\r\n]{0,160}?(?:-b|--cookie)[ \t]+)(["']?)([^\r\n"']{4,256})\2/giu,
+    /\b(curl\b[^\r\n]{0,512}?(?:-b|--cookie)[ \t]+)(["']?)([^\r\n"']{4,256})\2/giu,
     (match, prefix, q, rawCookie) => {
       let changed = false
       const next = rawCookie.replace(/\b([A-Za-z0-9_.-]{1,48})=([^;\r\n\s"']+)/gu, (pair, k, v) => {
@@ -226,16 +233,16 @@ const REDACTION_RULES = [
     },
   ],
   [
-    /\b((?:docker[ \t]+login|mysql|redis-cli|sshpass)\b[^\r\n]{0,160}?(?:-p|--password|--pass|-a)(?:[ \t]+|=))(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&]{4,256}))/giu,
+    /\b((?:docker[ \t]+login|mysql|redis-cli|sshpass)\b[^\r\n]{0,512}?(?:-p|--password|--pass|-a)(?:[ \t]+|=))(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&]{4,256}))/giu,
     (match, prefix, dq, sq, bare) => {
       const val = dq ?? sq ?? bare
       if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) || val.startsWith('-')) return null
       return `${prefix}[REDACTED]`
     },
   ],
-  // mysql -p<pass>（短参数与密码紧贴无空格）
+  // mysql -p<pass> / sshpass -p<pass> / redis-cli -a<pass>（短参数与密码紧贴无空格）
   [
-    /\b(mysql\b[^\r\n]{0,160}?[ \t]-p)(?![ \t=-])(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&]{4,256}))/giu,
+    /\b((?:mysql|sshpass)\b[^\r\n]{0,512}?[ \t]-p|redis-cli\b[^\r\n]{0,512}?[ \t]-a)(?![ \t=-])(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&]{4,256}))/giu,
     (match, prefix, dq, sq, bare) => {
       const val = dq ?? sq ?? bare
       if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
@@ -521,14 +528,18 @@ const YAML_K8S_NAME_RE = new RegExp(
 const YAML_K8S_VALUE_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:"((?:\\.|[^"\\\r\n]){1,2048})"|'((?:\\.|[^'\\\r\n]){1,2048})'|([^\r\n]+?))[ \t]*(?:[ \t]+#[^\r\n]*)?$/iu
 const YAML_K8S_VALUE_EMPTY_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:#[^\r\n]*)?$/iu
 const YAML_K8S_FLOW_RE = new RegExp(
-  `(\\{[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*,[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)(?:"(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:\\\\.|[^'\\\\\\r\\n]){4,2048}'|[^\\s,}\\r\\n]{4,2048})`,
+  `(\\{[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*,[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)(?:"(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:\\\\.|[^'\\\\\\r\\n]){4,2048}'|[^,}\\r\\n]{4,2048})`,
+  'giu',
+)
+const YAML_K8S_FLOW_REV_RE = new RegExp(
+  `(\\{[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)(?:"(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:\\\\.|[^'\\\\\\r\\n]){4,2048}'|[^,}\\r\\n]{4,2048})([ \\t]*,[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*\\})`,
   'giu',
 )
 const YAML_K8S_VALUE_BLOCK_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \t]*(?:#[^\r\n]*)?$/iu
 const SAFE_CMD_CHARS_RE = /^[A-Za-z0-9_.:/@ -]+$/u
 export const ABSOLUTE_PATH_RE = /^(?:[\\/~]|[A-Za-z]:[\\/])/u
 export const SAFE_TEST_CMD_ALLOW_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::(?:unit|e2e|lint|typecheck|check|build|all|ci|smoke))?(?:\s|$)|npx\s+(?:(?:jest|vitest|mocha|tsc|eslint)(?:\s|$)|playwright\s+test(?:\s|$))|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright\s+test)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/iu
-export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod|toolexec|vettool|experimental-loader|test-reporter|userconfig|globalconfig|node-options|ignore-scripts|setupfiles|init-script|formatter|override-ini|confcutdir|plugins?|eval|chmod|chown|curl|wget|bash|sh|pwsh|sudo)(?![a-z0-9])|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix|-f|-p|-C|--dir|--cwd|--workspace|-w)(?:=|\s|$)/iu
+export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod|toolexec|vettool|experimental-loader|test-reporter|userconfig|globalconfig|node-options|ignore-scripts|setupfiles|init-script|formatter|override-ini|confcutdir|allow-all|unstable-ffi|rulesdir|plugins?|eval|chmod|chown|curl|wget|bash|sh|pwsh|sudo)(?![a-z0-9])|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix|-f|-p|-C|--dir|--cwd|--workspace|-w|--rule|--project|--settings|--build-file)(?:=|\s|$)|(?:^|\s)-[pr]\S+|\bmvn\s+test\b[^\r\n]*\s-s\b|\bgradle\s+test\b[^\r\n]*\s-b\b|\bcargo\s+test\b[^\r\n]*\s-Z\b|\bunittest\s+discover\b[^\r\n]*\s-s\b|\bnpm\s+test\s+@/iu
 const PLACEHOLDER_VALUE_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
 export function isSafeCmdEntity(value) {
   if (typeof value !== 'string') return false
@@ -625,7 +636,7 @@ const RULE_GROUP_HOME_PATH = [50, 52]  // Windows/Unix/WSL home paths
 
 /** O(N) YAML 块标量与跨行缩进纯标量密码遮蔽：支持引号键、列表项 `- db_password: |`（保留同列兄弟键）、前导空行、多行含占位首行、以及 `db_password:\n  SecretValue`。 */
 function redactYamlMultilineBlocks(text) {
-  if (!text.includes('\n') || !text.includes(':') || !YAML_FAST_TRIGGER_RE.test(text)) return { text, redactions: 0 }
+  if ((!text.includes('\n') && !text.includes('{')) || !text.includes(':') || !YAML_FAST_TRIGGER_RE.test(text)) return { text, redactions: 0 }
   const parts = text.split(/(\r?\n)/u)
   const lines = []
   const seps = []
@@ -728,11 +739,19 @@ function redactYamlMultilineBlocks(text) {
         }
       }
     }
-    // K8s YAML env pair: `- name: DB_PASSWORD` + `  value: "my#secret"` / `  value: |` (skipping blank/comment lines; plain indented scalar; plus reversed `value:` then `name:`).
+    // K8s YAML env pair: `- name: DB_PASSWORD` + optional intervening fields (<=3 lines) + `  value: "my#secret"` / `  value: |` / multiline quoted scalar.
     const k8sNameMatch = YAML_K8S_NAME_RE.exec(line)
     if (k8sNameMatch !== null && !SECRET_METADATA_SUFFIX_RE.test(k8sNameMatch[2]) && i + 1 < lines.length) {
       let nextIdx = i + 1
-      while (nextIdx < lines.length && /^[ \t]*(?:#.*)?$/u.test(lines[nextIdx])) nextIdx += 1
+      let skippedProps = 0
+      while (nextIdx < lines.length) {
+        const cand = lines[nextIdx]
+        if (/^[ \t]*(?:#.*)?$/u.test(cand)) { nextIdx += 1; continue }
+        if (YAML_K8S_VALUE_BLOCK_RE.test(cand) || YAML_K8S_VALUE_RE.test(cand) || YAML_K8S_VALUE_EMPTY_RE.test(cand)) break
+        if (/^[ \t]*-\s/u.test(cand) || skippedProps >= 3) break
+        if (/^[ \t]+[A-Za-z0-9_.-]+\s*:/u.test(cand)) { skippedProps += 1; nextIdx += 1; continue }
+        break
+      }
       const nextLine = nextIdx < lines.length ? lines[nextIdx] : ''
       const valBlockMatch = YAML_K8S_VALUE_BLOCK_RE.exec(nextLine)
       if (valBlockMatch !== null) {
@@ -756,6 +775,22 @@ function redactYamlMultilineBlocks(text) {
           for (let k = i; k < nextIdx; k += 1) out.push(lines[k] + seps[k])
           out.push(`${valBlockMatch[1]}value: [REDACTED]${seps[lastContentIdx]}`)
           i = lastContentIdx + 1
+          continue
+        }
+      }
+      const mqStart = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(")(?:\\.|[^"\\\r\n])*$/iu.exec(nextLine)
+      if (mqStart !== null) {
+        let endIdx = nextIdx + 1
+        let foundEnd = false
+        while (endIdx < lines.length && endIdx - nextIdx <= 8) {
+          if (/(?:^|[^\\])"[ \t]*(?:#.*)?$/u.test(lines[endIdx])) { foundEnd = true; break }
+          endIdx += 1
+        }
+        if (foundEnd) {
+          redactions += 1
+          for (let k = i; k < nextIdx; k += 1) out.push(lines[k] + seps[k])
+          out.push(`${mqStart[1]}value: [REDACTED]${seps[endIdx]}`)
+          i = endIdx + 1
           continue
         }
       }
@@ -829,18 +864,35 @@ function redactYamlMultilineBlocks(text) {
         }
       }
     }
-    // YAML flow mapping: `- { name: DB_PASSWORD, value: mySecret123 }`
-    YAML_K8S_FLOW_RE.lastIndex = 0
-    if (line.includes('{') && YAML_K8S_FLOW_RE.test(line)) {
+    // YAML flow mapping: `- { name: DB_PASSWORD, value: mySecret123 }` and reversed `- { value: mySecret123, name: DB_PASSWORD }`
+    if (line.includes('{')) {
+      let flowLine = line
+      let flowHit = false
       YAML_K8S_FLOW_RE.lastIndex = 0
-      const flowLine = line.replace(YAML_K8S_FLOW_RE, (m, prefix, keyName) => {
-        if (SECRET_METADATA_SUFFIX_RE.test(keyName) || m.endsWith('[REDACTED]')) return m
-        redactions += 1
-        return `${prefix}[REDACTED]`
-      })
-      out.push(flowLine + seps[i])
-      i += 1
-      continue
+      if (YAML_K8S_FLOW_RE.test(flowLine)) {
+        YAML_K8S_FLOW_RE.lastIndex = 0
+        flowLine = flowLine.replace(YAML_K8S_FLOW_RE, (m, prefix, keyName) => {
+          if (SECRET_METADATA_SUFFIX_RE.test(keyName) || m.endsWith('[REDACTED]')) return m
+          redactions += 1
+          flowHit = true
+          return `${prefix}[REDACTED]`
+        })
+      }
+      YAML_K8S_FLOW_REV_RE.lastIndex = 0
+      if (YAML_K8S_FLOW_REV_RE.test(flowLine)) {
+        YAML_K8S_FLOW_REV_RE.lastIndex = 0
+        flowLine = flowLine.replace(YAML_K8S_FLOW_REV_RE, (m, prefix, suffix, keyName) => {
+          if (SECRET_METADATA_SUFFIX_RE.test(keyName) || m.includes(': [REDACTED]')) return m
+          redactions += 1
+          flowHit = true
+          return `${prefix}[REDACTED]${suffix}`
+        })
+      }
+      if (flowHit) {
+        out.push(flowLine + seps[i])
+        i += 1
+        continue
+      }
     }
     out.push(line + seps[i])
     i += 1
@@ -881,7 +933,7 @@ function fastHash128(text) {
 
 export function redactSecrets(text) {
   if (typeof text !== 'string' || text === '') return { text: '', redactions: 0 }
-  const useCache = text.length >= 24 && text.length <= 262_144
+  const useCache = text.length >= 12 && text.length <= 262_144
   let cacheHash = ''
   if (useCache) {
     cacheHash = text.length <= 1024 ? fastHash128(text) : createHash('sha256').update(text, 'utf16le').digest('hex')
@@ -1235,7 +1287,7 @@ const TC_ORDINARY_CONTINUE_RE = /(?<!(?:不需要|不用|不必|无需|don['’]
 
 const MAX_CONSTRAINT_CACHE = 512
 const CONSTRAINT_USER_CACHE = new Map()
-const RECALL_ERR_RE = /(?:FAIL(?:ED)?\s+([A-Za-z0-9_./:-]{3,56})|\b(TS\d{4}|error\[E\d+\]|(?:Type|Reference|Syntax|Range|Assertion|Value|Key|Attribute|Import|ModuleNotFound|Timeout|Permission|FileNotFound|ZeroDivision|Runtime|JSONDecode)Error|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ETIMEDOUT|EPERM|EBUSY|EPIPE|ERR_ASSERTION|ERR_MODULE_NOT_FOUND|ERR_TEST_FAILURE|HTTP\s+[45]\d{2}|panic:)\b|(CONFLICT\s*\(content\))|(<<<<<<<))/gu
+const RECALL_ERR_RE = /(?:FAIL(?:ED)?\s+([A-Za-z0-9_./:-]{3,56})|\b(TS\d{4}|error\[E\d+\]|(?:Type|Reference|Syntax|Range|Assertion|Value|Key|Attribute|Import|ModuleNotFound|Timeout|Permission|FileNotFound|ZeroDivision|Runtime|JSONDecode)Error|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ETIMEDOUT|EPERM|EBUSY|EPIPE|ERR_ASSERTION|ERR_MODULE_NOT_FOUND|ERR_TEST_FAILURE|HTTP\s+[45]\d{2})\b|(panic:(?=\s|$)))/gu
 const RECALL_SKIP_ERR_RE = /(?:\.env|secret|cred(?:ential|s)?|pass(?:wd|word|phrase)?|pwd|api[_-]?key|token|(?:^|[\\/])auth\.(?:json|ya?ml|toml|env|ini)|oauth|jwt|cookie|private(?:[_-]key|\.(?:json|ya?ml|pem|key))|id_(?:rsa|dsa|ecdsa|ed25519)|npmrc|pypirc|netrc|htpasswd|kubeconfig|service[-_]?account|keystore|vault|tfstate|tfvars|\.(?:pem|key|p12|pfx|jks)(?:\.|$))/iu
 const RECALL_FILE_TICK_RE = /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))(?::\d+(?::\d+)?)?`/gu
 const RECALL_FILE_PATH_RE = /(?:^|[\s"'`(])((?:src|lib|test|tests|app|packages|scripts|tools|docs|config|cmd|internal|pkg|e2e)\/[A-Za-z0-9_./-]{2,60}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))\b/gu
@@ -3170,8 +3222,8 @@ export function createSessionContextReader(options) {
           RECALL_ERR_RE.lastIndex = 0
           let errHit
           while ((errHit = RECALL_ERR_RE.exec(txt)) !== null) {
-            const errCand = (errHit[1] ?? errHit[2] ?? errHit[3] ?? errHit[4] ?? '').trim()
-            const hasBadColon = errCand.includes(':') && !errCand.startsWith('panic:') && (!errCand.includes('::') || /(?:^|[^:]):(?:[^:]|$)/u.test(errCand))
+            const errCand = (errHit[1] ?? errHit[2] ?? errHit[3] ?? '').trim()
+            const hasBadColon = errCand.includes(':') && !errCand.startsWith('panic:') && (!errCand.includes('::') || /(?:^|[^:]):(?:[^:]|$)|:{3,}/u.test(errCand))
             if (
               errCand !== '' &&
               !errCand.includes('..') &&
@@ -3233,8 +3285,10 @@ export function createSessionContextReader(options) {
         if (
           rawTarget !== '' &&
           countGraphemes(rawTarget) <= 32 &&
-          !/["「」]/u.test(rawTarget) &&
+          !/["「」<>]/u.test(rawTarget) &&
           !/\[REDACTED|\[USER\]/u.test(rawTarget) &&
+          validateSuggestionText(rawTarget, { maxGraphemes: 32 }).ok &&
+          !isHighImpactSuggestion(rawTarget, { includeBareApprovals: true }) &&
           redactSecrets(rawTarget).redactions === 0
         ) {
           openLoopTarget = rawTarget

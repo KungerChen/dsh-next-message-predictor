@@ -515,4 +515,5 @@ export const NMP_LOCALE_ZH = {
   "settings.insightReversed": "近 {n}% 的采纳后出现了意图反转，切到纯手动可减少误导。",
   "settings.sourceHabit": "习惯",
   "settings.sourcePinned": "常用",
+  "settings.sourceContext": "上下文",
 }

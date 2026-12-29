@@ -235,7 +235,7 @@ test('Wave 12A P0-1, P1-1..P1-6, P2-1..P2-3 & Upgrades 1-3: Overlay and Settings
   // P2-1 & P2-3: 18x12 hit-target micro-dots with aria-pressed + nmpReadAdoption before preventDefault + no spurious send-draft-only
   assert.ok(overlaySrc.includes("'aria-pressed': idx === assist.candidateIndex"))
   assert.ok(overlaySrc.includes('nmpReadAdoption(runtime, visibleRef.current, ownCard, input) !== null'))
-  assert.ok(overlaySrc.includes('!draftOnly && !paintedContinuation && !paintedLocalPin && config.config.sendOnTab === true'))
+  assert.ok(overlaySrc.includes('!draftOnly && !paintedContinuation && !paintedLocalPin && !paintedContextOnly && !paintedRestoredAfterUndo && config.config.sendOnTab === true'))
 
   // Settings P1-3: capture-phase Escape with recording/defaultPrevented/IME/tooltip guards
   assert.ok(settingsSrc.includes("window.addEventListener('keydown', onEsc, true)"))

@@ -515,4 +515,5 @@ export const NMP_LOCALE_EN = {
   "settings.insightReversed": "{n}% of accepts reversed intent; manual-only reduces mismatches.",
   "settings.sourceHabit": "Habit",
   "settings.sourcePinned": "Pinned",
+  "settings.sourceContext": "Context",
 }
