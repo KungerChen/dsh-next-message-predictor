@@ -178,7 +178,7 @@ const INITIAL_ASSIST = {
  * request runs, 'none' when it ended without a suggestion (with the reason).
  * Kept apart from the assist state, which sync() resets freely.
  */
-const INITIAL_NOTICE = { kind: '', reason: '', sessionId: '', at: 0, seq: 0 }
+const INITIAL_NOTICE = { kind: '', reason: '', intent: '', sessionId: '', at: 0, seq: 0 }
 const INITIAL_SESSION_STATE = { available: false, pauseAvailable: false, pending: false, paused: false, terminal: '', reason: '', sessionId: '' }
 const INITIAL_SESSION_CONTROL = { sessionId: '', show: false, canEdit: false }
 
@@ -2574,7 +2574,15 @@ export function createClientRuntime(options) {
     return (servedManual.get(state.turnKey) ?? 0) < manualLimit()
   }
 
-  /** Whether the next "another one" press steps locally in the ring, asks the model, or has nothing left. */
+  /** Whether the user can trigger an explicit intent-steered manual prediction right now. */
+  function canSteerManually() {
+    const env = latestEnv
+    if (env === null || !env.turnId || !eligibility(env).ok) return false
+    const tkey = turnKeyOf(env)
+    if (acceptedTurns.has(tkey)) return false
+    const used = servedManual.get(tkey) ?? 0
+    return used < manualLimit() && used < 10
+  }
   function nextAnotherMode() {
     const state = assistStore.getSnapshot()
     if (state.status !== 'offered') return 'none'
@@ -2636,7 +2644,7 @@ export function createClientRuntime(options) {
       suspendedOffers.delete(tkey)
       clearTimer()
       completionArm = null
-      setNotice({ kind: 'predicting', reason: '', sessionId, at: now() })
+      setNotice({ kind: 'predicting', reason: '', intent: requestedIntent, sessionId, at: now() })
       abortInflight()
       void requestPrediction('manual', env, 0, used, requestedIntent)
       return { ok: true, local: false, intent: requestedIntent }
@@ -3391,6 +3399,7 @@ export function createClientRuntime(options) {
     refreshSessionState,
     toggleSessionPause,
     canOfferAnother,
+    canSteerManually,
     nextAnotherMode,
     canDisplayOffer,
     displayBlocker,

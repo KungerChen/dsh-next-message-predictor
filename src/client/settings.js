@@ -24,16 +24,87 @@ import {
   formatDirectDigitShortcut,
   formatPartialShortcut,
   formatShortcut,
+  eventMatchesShortcut,
   isAltGraphEvent,
+  nmpPrefixMatches,
   parseShortcut,
   pinnedPhraseProblem,
+  previewPinnedMacro,
   shortcutFromEvent,
 } from '../shared/config.js'
 import { PRESETS, PRESET_IDS, RECOMMENDED_PRESET, RECOMMENDED_ROUTE, matchPreset, presetPatch } from '../shared/presets.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { NMP_LANGUAGE_NAMES, nmpBracket } from './i18n.js'
 import { nmpCodeLabel } from './labels.js'
-import { NMP_CSS_BD, NMP_CSS_BG1, NMP_CSS_FG1, NMP_CSS_FG2, NMP_CSS_FG3, NMP_CSS_HOV, NMP_CSS_CAP } from './overlay.js'
+import { NMP_CSS_BD, NMP_CSS_BG1, NMP_CSS_FG1, NMP_CSS_FG2, NMP_CSS_FG3, NMP_CSS_HOV, NMP_CSS_CAP, nmpNextPartialChunk } from './overlay.js'
+
+/**
+ * Pure deterministic 7-day telemetry advisor (<= 2 prioritized, 1-click undoable cards).
+ * Never proposes modifying `sendOnTab` or `redactSecrets`.
+ */
+export function computeTelemetryInsights(summary, budget, config) {
+  if (!summary || typeof summary !== 'object' || (Number(summary.requests) || 0) < 5) return []
+  const cfg = config && typeof config === 'object' ? config : {}
+  const out = []
+  const reasoning = Number(summary.callUsage?.reasoning) || 0
+  if (reasoning > 0 && cfg.reasoningEffort !== 'off') {
+    out.push({
+      id: 'reasoning',
+      textKey: 'settings.insightReasoning',
+      params: { n: String(reasoning) },
+      actionKey: 'settings.insightReasoningAction',
+      patch: { reasoningEffort: 'off' },
+    })
+  }
+  const p95 = Number(summary.latencyP95) || 0
+  if (out.length < 2 && p95 >= 4500 && cfg.modelMode === 'session') {
+    out.push({
+      id: 'latency',
+      textKey: 'settings.insightLatency',
+      params: { s: `${(p95 / 1000).toFixed(1)}s` },
+      actionKey: 'settings.routeRecommended',
+      patch: { ...RECOMMENDED_ROUTE },
+    })
+  }
+  const abstains = Number(summary.abstains) || 0
+  const overEntry = Array.isArray(summary.abstainReasons)
+    ? summary.abstainReasons.find((e) => e && e.reason === 'context-over-budget')
+    : null
+  const overCount = Number(overEntry?.count) || 0
+  const curTargetTok = Number(cfg.targetInputTokens) || 2000
+  if (out.length < 2 && overCount >= 3 && abstains > 0 && overCount / abstains >= 0.2 && curTargetTok < 4000) {
+    const nextTok = Math.min(4000, curTargetTok + 1000)
+    out.push({
+      id: 'overBudget',
+      textKey: 'settings.insightOverBudget',
+      params: { n: String(overCount) },
+      actionKey: 'settings.insightOverBudgetAction',
+      actionParams: { n: String(nextTok) },
+      patch: {
+        targetInputTokens: nextTok,
+        maxContextCodePoints: Math.min(20000, Math.max(Number(cfg.maxContextCodePoints) || 6000, nextTok * 3)),
+      },
+    })
+  }
+  if (out.length < 2 && cfg.manualOnly !== true && budget && typeof budget === 'object') {
+    const reqCap = Number(budget.dailyRequestLimit) || 0
+    const reqRatio = reqCap > 0 ? (Number(budget.requests) || 0) / reqCap : 0
+    const tokCap = Number(budget.dailyTokenBudget) || 0
+    const tokUsed = (Number(budget.inputTokens) || 0) + (Number(budget.outputTokens) || 0) + (Number(budget.reasoningTokens) || 0) + (Number(budget.estimatedTokens) || 0) + (Number(budget.reservedTokens) || 0)
+    const tokRatio = tokCap > 0 ? tokUsed / tokCap : 0
+    const maxRatio = Math.max(reqRatio, tokRatio)
+    if (maxRatio >= 0.8) {
+      out.push({
+        id: 'budgetHigh',
+        textKey: 'settings.insightBudgetHigh',
+        params: { pct: String(Math.min(100, Math.round(maxRatio * 100))) },
+        actionKey: 'settings.insightBudgetHighAction',
+        patch: presetPatch('saver', cfg),
+      })
+    }
+  }
+  return out.slice(0, 2)
+}
 
 /** Subscribe to a tiny store with the current snapshot. */
 function useStoreSettings(react, store) {
@@ -483,6 +554,16 @@ export function createSettingsComponent(react, runtime, t) {
     const [pinnedError, setPinnedError] = useState('')
     const [editingPinnedIdx, setEditingPinnedIdx] = useState(-1)
     const [editingPinnedText, setEditingPinnedText] = useState('')
+    // Wave 18C: collapsed zero-RPC shortcut sandbox & live pinned macro tester.
+    const [sandboxOpen, setSandboxOpen] = useState(false)
+    const [sandboxDraft, setSandboxDraft] = useState('')
+    const [sandboxIdx, setSandboxIdx] = useState(0)
+    const [sandboxHidden, setSandboxHidden] = useState(false)
+    const [sandboxStatus, setSandboxStatus] = useState('')
+    const [macroPreviewOpen, setMacroPreviewOpen] = useState(false)
+    const [macroSampleCmd, setMacroSampleCmd] = useState('npm test')
+    const [macroSampleFile, setMacroSampleFile] = useState('src/app.ts')
+    const [macroSampleError, setMacroSampleError] = useState('TS2322')
     const [pinnedCopied, setPinnedCopied] = useState(false)
     const pinnedCopiedTimerRef = useRef(null)
     const [testingRoute, setTestingRoute] = useState(false)
@@ -1281,6 +1362,155 @@ export function createSettingsComponent(react, runtime, t) {
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(formatDeckShortcut(), 'k6'), t('settings.keyDeck')),
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, kbd(formatDirectDigitShortcut(), 'k7'), t('settings.keyPick')),
         ),
+        (() => {
+          const samples = t('settings.sandboxSamples').split('|').map((s) => s.trim()).filter(Boolean)
+          const activeSample = samples.length > 0 ? samples[sandboxIdx % samples.length] : ''
+          const matchingIdx = sandboxDraft !== '' && !sandboxHidden
+            ? samples.findIndex((s) => nmpPrefixMatches(s, sandboxDraft))
+            : -1
+          const shownCand = sandboxHidden
+            ? ''
+            : sandboxDraft === ''
+              ? activeSample
+              : matchingIdx >= 0
+                ? samples[matchingIdx]
+                : ''
+          const ghostTail = shownCand !== '' && sandboxDraft.length <= shownCand.length
+            ? shownCand.slice(sandboxDraft.length)
+            : ''
+          const parsedSc = parseShortcut(config.predictShortcut)
+          const revSc = parsedSc && !parsedSc.shift ? { ...parsedSc, shift: true } : null
+          const onSandboxKeyDown = (event) => {
+            if (event.nativeEvent?.isComposing) return
+            if (eventMatchesShortcut(event, parsedSc)) {
+              event.preventDefault()
+              if (sandboxHidden) {
+                setSandboxHidden(false)
+                setSandboxStatus('')
+              } else if (samples.length > 1) {
+                setSandboxIdx((i) => (i + 1) % samples.length)
+                setSandboxStatus('')
+              }
+              return
+            }
+            if (revSc && eventMatchesShortcut(event, revSc) && samples.length > 1) {
+              event.preventDefault()
+              setSandboxHidden(false)
+              setSandboxIdx((i) => (i - 1 + samples.length) % samples.length)
+              setSandboxStatus('')
+              return
+            }
+            if (event.key === 'Escape' && !sandboxHidden) {
+              event.preventDefault()
+              setSandboxHidden(true)
+              setSandboxStatus(tk('settings.sandboxDismissed'))
+              return
+            }
+            if (event.key === 'Tab' && shownCand !== '' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+              event.preventDefault()
+              setSandboxDraft(shownCand)
+              setSandboxStatus(t(sendOnTab && sandboxDraft === '' ? 'settings.sandboxSendStatus' : 'settings.sandboxDraftStatus'))
+              return
+            }
+            if (event.key === 'ArrowRight' && ghostTail !== '') {
+              const isPartial = (event.ctrlKey && !event.altKey && !event.metaKey) || (event.altKey && !event.ctrlKey && !event.metaKey)
+              if (isPartial) {
+                event.preventDefault()
+                const chunk = nmpNextPartialChunk(ghostTail)
+                if (chunk !== '') {
+                  setSandboxDraft(sandboxDraft + chunk)
+                  setSandboxStatus(t('settings.sandboxDraftStatus'))
+                }
+              } else if (!event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
+                event.preventDefault()
+                setSandboxDraft(shownCand)
+                setSandboxStatus(t('settings.sandboxDraftStatus'))
+              }
+            }
+          }
+          return h(
+            'div',
+            { 'data-nmp-sandbox': '', style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' } },
+            h('div', { style: nmpRowStyle('8px') },
+              h('button', {
+                type: 'button',
+                'data-nmp-setting': 'sandboxToggle',
+                'aria-expanded': sandboxOpen,
+                onClick: () => setSandboxOpen((v) => !v),
+                style: { ...buttonStyle(false), height: '24px', padding: '0 10px', fontSize: '12px' },
+              }, `${sandboxOpen ? '▾' : '▸'} ${t('settings.sandboxToggle')}`),
+            ),
+            sandboxOpen
+              ? h('div', {
+                  style: {
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                    padding: '10px',
+                    borderRadius: '8px',
+                    border: '1px solid ' + NMP_CSS_BD,
+                    background: NMP_CSS_BG1,
+                  },
+                },
+                h('div', { style: { ...NMP_HINT_STYLE, fontSize: '11px' } },
+                  t('settings.sandboxHint').split('{partial}').join(formatPartialShortcut()).split('{key}').join(keyLabel),
+                ),
+                h('div', { style: { position: 'relative', display: 'flex', alignItems: 'center', gap: '6px' } },
+                  h('div', { style: { position: 'relative', flex: 1, minWidth: 0 } },
+                    ghostTail !== ''
+                      ? h('div', {
+                          'aria-hidden': 'true',
+                          'data-nmp-sandbox-ghost': '',
+                          style: {
+                            position: 'absolute',
+                            inset: 0,
+                            display: 'flex',
+                            alignItems: 'center',
+                            padding: '0 10px',
+                            fontSize: '13px',
+                            color: NMP_CSS_CAP,
+                            whiteSpace: 'pre',
+                            overflow: 'hidden',
+                            pointerEvents: 'none',
+                          },
+                        },
+                        h('span', { style: { visibility: 'hidden' } }, sandboxDraft),
+                        h('span', null, ghostTail),
+                      )
+                      : null,
+                    h('input', {
+                      type: 'text',
+                      'data-nmp-sandbox-input': '',
+                      'aria-label': t('settings.sandboxToggle'),
+                      value: sandboxDraft,
+                      onChange: (event) => {
+                        setSandboxDraft(event.target.value)
+                        setSandboxHidden(false)
+                        setSandboxStatus('')
+                      },
+                      onKeyDown: onSandboxKeyDown,
+                      style: { ...FIELD_STYLE, position: 'relative', background: 'transparent', fontSize: '13px' },
+                    }),
+                  ),
+                  h('button', {
+                    type: 'button',
+                    'data-nmp-sandbox-reset': '',
+                    onClick: () => {
+                      setSandboxDraft('')
+                      setSandboxHidden(false)
+                      setSandboxIdx(0)
+                      setSandboxStatus('')
+                    },
+                    style: { ...buttonStyle(false), height: '34px', fontSize: '12px', flex: 'none' },
+                  }, t('settings.sandboxReset')),
+                ),
+                sandboxStatus !== ''
+                  ? h('div', { 'data-nmp-sandbox-status': '', role: 'status', style: { ...NMP_HINT_STYLE, fontSize: '11px', color: NMP_ACCENT } }, sandboxStatus)
+                  : null,
+              )
+              : null,
+          )
+        })(),
       ),
     )
 
@@ -1633,6 +1863,13 @@ export function createSettingsComponent(react, runtime, t) {
         }, t('settings.pinnedPackReview')),
         h('button', {
           type: 'button',
+          'data-nmp-setting': 'macroPreviewToggle',
+          'aria-expanded': macroPreviewOpen || pinnedText.includes('{') || pinnedList.some((p) => p.includes('{')),
+          onClick: () => setMacroPreviewOpen((v) => !v),
+          style: { ...buttonStyle(false), height: '22px', padding: '0 8px', fontSize: '11px', borderRadius: '999px' },
+        }, t('settings.macroPreviewToggle')),
+        h('button', {
+          type: 'button',
           'data-nmp-setting': 'pinnedExport',
           disabled: busy || pinnedList.length === 0,
           onClick: () => {
@@ -1650,6 +1887,48 @@ export function createSettingsComponent(react, runtime, t) {
           style: { ...buttonStyle(busy || pinnedList.length === 0), height: '22px', padding: '0 8px', fontSize: '11px', borderRadius: '999px', marginLeft: 'auto' },
         }, t(pinnedCopied ? 'settings.copied' : 'settings.pinnedExport')),
       ),
+      (macroPreviewOpen || pinnedText.includes('{') || pinnedList.some((p) => p.includes('{')))
+        ? (() => {
+            const samples = { cmd: macroSampleCmd, file: macroSampleFile, error: macroSampleError }
+            const targets = []
+            if (pinnedText.trim().includes('{')) targets.push(pinnedText.trim())
+            for (const item of pinnedList) {
+              if (item.includes('{') && !targets.includes(item)) targets.push(item)
+            }
+            return h(
+              'div',
+              {
+                'data-nmp-macro-preview': '',
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '6px',
+                  padding: '8px 10px',
+                  borderRadius: '8px',
+                  border: '1px solid ' + NMP_CSS_BD,
+                  background: NMP_CSS_BG1,
+                },
+              },
+              h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px' } },
+                h('input', { type: 'text', 'data-nmp-macro-sample': 'cmd', 'aria-label': '{cmd}', value: macroSampleCmd, placeholder: 'npm test', onChange: (e) => setMacroSampleCmd(e.target.value), style: { ...FIELD_STYLE, height: '26px', fontSize: '11px' } }),
+                h('input', { type: 'text', 'data-nmp-macro-sample': 'file', 'aria-label': '{file}', value: macroSampleFile, placeholder: 'src/app.ts', onChange: (e) => setMacroSampleFile(e.target.value), style: { ...FIELD_STYLE, height: '26px', fontSize: '11px' } }),
+                h('input', { type: 'text', 'data-nmp-macro-sample': 'error', 'aria-label': '{error}', value: macroSampleError, placeholder: 'TS2322', onChange: (e) => setMacroSampleError(e.target.value), style: { ...FIELD_STYLE, height: '26px', fontSize: '11px' } }),
+              ),
+              targets.slice(0, 5).map((tpl, idx) => {
+                const pv = previewPinnedMacro(tpl, samples, config.maxSuggestionGraphemes)
+                return h('div', { key: `${idx}:${tpl}`, style: { display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '11px', color: NMP_CSS_FG2 } },
+                  h('div', { style: { overflowWrap: 'anywhere' } }, `→ ${pv.expanded}`),
+                  pv.unknownTokens.length > 0
+                    ? h('div', { style: { color: NMP_DANGER } }, t('settings.macroPreviewUnknown').split('{tokens}').join(pv.unknownTokens.join(', ')))
+                    : null,
+                  pv.tooLong
+                    ? h('div', { style: { color: NMP_WARNING } }, t('settings.macroPreviewTooLong').split('{n}').join(String(pv.length)).split('{max}').join(String(config.maxSuggestionGraphemes)))
+                    : null,
+                )
+              }),
+            )
+          })()
+        : null,
       pinnedError !== '' ? h('div', { 'data-nmp-setting': 'pinnedError', role: 'alert', style: { ...NMP_HINT_STYLE, color: NMP_DANGER } }, pinnedError) : null,
       pinnedList.length === 0
         ? h('div', { 'data-nmp-setting': 'pinnedEmpty', style: NMP_HINT_STYLE }, t('settings.pinnedEmpty'))
@@ -1967,6 +2246,59 @@ export function createSettingsComponent(react, runtime, t) {
             }),
           )
         : null
+      const totalAcc = Math.max(0, Number(summary.accepted) || 0)
+      const modelAcc = Math.max(0, Number(summary.acceptedBySource?.model) || 0)
+      const localAcc = Math.max(0, (Number(summary.acceptedBySource?.context) || 0) + (Number(summary.acceptedBySource?.habit) || 0) + (Number(summary.acceptedBySource?.pinned) || 0))
+      const modelPct = totalAcc > 0 ? Math.round((modelAcc / totalAcc) * 100) : 0
+      const localPct = totalAcc > 0 ? Math.max(0, 100 - modelPct) : 0
+      const sourceBreakdownBar = totalAcc > 0
+        ? h('div', { 'data-nmp-source-breakdown': '', style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '2px' } },
+            h('div', { style: nmpRowStyle('8px', { fontSize: '11px', color: NMP_CSS_FG3, justifyContent: 'space-between' }) },
+              h('span', null, t('settings.sourceBreakdown')),
+              h('span', null, `${t('settings.sourceModel')} ${modelPct}% · ${t('settings.sourceLocal')} ${localPct}%`),
+            ),
+            h('div', { style: { display: 'flex', height: '6px', borderRadius: '999px', overflow: 'hidden', background: NMP_CSS_BD } },
+              modelPct > 0 ? h('div', { style: { width: `${modelPct}%`, background: NMP_ACCENT } }) : null,
+              localPct > 0 ? h('div', { style: { width: `${localPct}%`, background: 'var(--dsw-alias-accent-success, #22a06b)' } }) : null,
+            ),
+          )
+        : null
+      const insights = computeTelemetryInsights(summary, configState.budget, config)
+      const insightCards = insights.length > 0
+        ? h('div', { 'data-nmp-telemetry-insights': '', style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' } },
+            h('div', { style: { ...NMP_GROUP_STYLE, fontSize: '11px' } }, t('settings.insightTitle')),
+            insights.map((ins) => {
+              let msg = t(ins.textKey)
+              if (ins.params) {
+                for (const [pk, pv] of Object.entries(ins.params)) msg = msg.split(`{${pk}}`).join(pv)
+              }
+              let actLabel = t(ins.actionKey)
+              if (ins.actionParams) {
+                for (const [pk, pv] of Object.entries(ins.actionParams)) actLabel = actLabel.split(`{${pk}}`).join(pv)
+              }
+              return h('div', {
+                key: ins.id,
+                'data-nmp-insight': ins.id,
+                style: nmpRowStyle('8px', {
+                  padding: '6px 10px',
+                  borderRadius: '8px',
+                  border: '1px solid ' + NMP_CSS_BD,
+                  background: NMP_CSS_BG1,
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                }),
+              },
+                h('span', { style: { fontSize: '12px', color: NMP_CSS_FG2, flex: '1 1 200px' } }, msg),
+                h('button', {
+                  type: 'button',
+                  disabled: busy,
+                  onClick: () => void save(ins.patch, 'settings.saved', { withUndo: true }),
+                  style: { ...buttonStyle(busy), height: '24px', padding: '0 10px', fontSize: '11px', flex: 'none' },
+                }, actLabel),
+              )
+            }),
+          )
+        : null
       resultHero = h(
         'div',
         { 'data-nmp-telemetry-hero': '', style: { display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '6px' } },
@@ -1978,6 +2310,8 @@ export function createSettingsComponent(react, runtime, t) {
           kpiTile('latency', t('settings.kpiLatency'), nmpSeconds(summary.latencyP50, t('settings.unitSeconds')), `P95 ${nmpSeconds(summary.latencyP95, t('settings.unitSeconds'))}`),
           kpiTile('saved', t('settings.kpiSaved'), `${nmpNumber(savedChars)}${t('settings.kpiChars')}`, savedMins > 0 ? `≈ ${savedMins} ${t('settings.kpiMin')}` : ''),
         ),
+        sourceBreakdownBar,
+        insightCards,
         dayBars,
       )
       resultRows.push([t('settings.resultRequests'), `${nmpNumber(summary.requests)}${t('settings.unitTimes')}`])

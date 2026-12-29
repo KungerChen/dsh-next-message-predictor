@@ -370,6 +370,28 @@ export const LOCAL_PHRASES_MAX = 5
 export const CONFIG_SET_MIN_BODY_BYTES = 4096
 /* @nmp-host-only-end */
 
+/** Pure client-safe macro preview & token linter for Settings Card 3 (`{cmd}`, `{file}`, `{error}`). */
+export function previewPinnedMacro(template, sampleEntities = {}, maxGraphemes = PINNED_PHRASE_MAX_GRAPHEMES) {
+  if (typeof template !== 'string' || template === '') {
+    return { expanded: '', unknownTokens: [], tooLong: false, length: 0 }
+  }
+  const allowed = {
+    cmd: typeof sampleEntities?.cmd === 'string' && sampleEntities.cmd.trim() !== '' ? sampleEntities.cmd.trim() : 'npm test',
+    file: typeof sampleEntities?.file === 'string' && sampleEntities.file.trim() !== '' ? sampleEntities.file.trim() : 'src/app.ts',
+    error: typeof sampleEntities?.error === 'string' && sampleEntities.error.trim() !== '' ? sampleEntities.error.trim() : 'TS2322',
+  }
+  const unknownSet = new Set()
+  const expanded = template.replace(/\{([^{}\r\n]{1,24})\}/gu, (match, name) => {
+    const key = String(name).trim()
+    if (Object.prototype.hasOwnProperty.call(allowed, key)) return allowed[key]
+    unknownSet.add(`{${key}}`)
+    return match
+  })
+  const len = countGraphemes(expanded)
+  const cap = Number.isInteger(maxGraphemes) && maxGraphemes > 0 ? maxGraphemes : PINNED_PHRASE_MAX_GRAPHEMES
+  return { expanded, unknownTokens: [...unknownSet], tooLong: len > cap, length: len }
+}
+
 /**
  * Why a phrase cannot be pinned, or '' when it can.
  * @param {unknown} text - the phrase exactly as it would be stored.

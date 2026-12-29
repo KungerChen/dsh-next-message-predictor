@@ -125,13 +125,37 @@ export function buildInstantCandidates(input) {
     }
   }
 
-  // 2) Files edited without verification test run.
-  if (needsTest) {
+  // 2) Files edited without verification test run (docs-only edit uses doc-check suggestion).
+  const assistantTextEarly = typeof finalAssistantText === 'string' ? finalAssistantText : ''
+  const isDocsOnlyEdit = needsTest && entities.file !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(entities.file) && (!turnStats || turnStats.fileWrites <= 1)
+  if (isDocsOnlyEdit) {
+    rawProposals.push(lang === 'en' ? 'Check doc links and examples' : '检查一下文档链接和示例是否一致')
+  } else if (needsTest) {
     if (entities.cmd) {
       rawProposals.push(lang === 'en' ? `Run \`${entities.cmd}\`` : `跑一下 \`${entities.cmd}\``)
     } else {
       rawProposals.push(lang === 'en' ? 'Run the tests to verify changes' : '跑一下测试验证改动')
     }
+  }
+
+  // 2b) Green tests / verified pass -> read-only git diff review + optional edge-case tests.
+  const hasPassCue = (turnStats?.structured?.exitZero ?? 0) > 0 || /(?:all\s+tests?\s+pass(?:ed)?|\d+\/\d+\s+pass|全部通过|测试通过)/iu.test(assistantTextEarly)
+  if (turnStats && turnStats.testRuns > 0 && !needsTest && !hasError && hasPassCue) {
+    rawProposals.push(lang === 'en' ? 'Review the git diff' : '先看一下 git diff')
+    if (!codeRestricted) {
+      rawProposals.push(lang === 'en' ? 'Add edge-case tests' : '补充边界测试用例')
+    }
+  }
+
+  // 2c) Code review / audit findings -> fix by priority (when code edits allowed).
+  const hasAuditFindings = /(?:^|\n)\s*[-*•]?\s*(?:\*{0,2})?(?:P0|P1|严重风险|缺陷|漏洞|bug|issue|warning)\b/iu.test(assistantTextEarly)
+  if ((!turnStats || turnStats.fileWrites === 0) && !codeRestricted && hasAuditFindings && ctx.assistantAskingHighImpact !== true) {
+    rawProposals.push(lang === 'en' ? 'Fix these issues by priority' : '按优先级逐项修复这些问题')
+  }
+
+  // 2d) Refactor / extraction -> verify backwards compatibility.
+  if (turnStats && turnStats.fileWrites > 0 && !hasError && /(?:refactor|extract|重构|拆分|抽离)/iu.test(assistantTextEarly)) {
+    rawProposals.push(lang === 'en' ? 'Verify backwards compatibility' : '确认原有行为和导出接口兼容')
   }
 
   // 3) High-impact approval requested -> safe pre-check prompt (NEVER approve).

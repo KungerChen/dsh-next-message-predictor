@@ -11,6 +11,9 @@ import { countGraphemes } from '../src/shared/output-validation.js'
 import { classifyDisplayDecision, isAskingHighImpactApproval } from '../src/host/semantic-filter.js'
 import { createPersistentLedger } from '../src/host/budget-ledger.js'
 import { buildInstantCandidates } from '../src/host/instant-candidates.js'
+import { detectConversationLanguage } from '../src/shared/prompt.js'
+import { createPredictorService } from '../src/host/predictor-service.js'
+import { createResultsLog } from '../src/host/results-log.js'
 
 const BASELINE_BUNDLE_BYTES = 655_888
 
@@ -35,7 +38,7 @@ function bench(name, fn, { warmup = 20, rounds = 11, iters = 1 } = {}) {
 }
 
 async function main() {
-  console.log('=== dsh-next-message-predictor Wave 16 Performance Benchmarks ===')
+  console.log('=== dsh-next-message-predictor Wave 18 Performance Benchmarks ===')
   console.log(`Node ${process.version} · ${process.platform} ${process.arch}`)
   console.log('')
 
@@ -143,6 +146,34 @@ async function main() {
     console.log(`${'contextReader.read 100-turn (cold)'.padEnd(46)} ${coldMs.toFixed(3).padStart(9)} ms`)
     console.log(`${'contextReader.read 100-turn (warm hit)'.padEnd(46)} ${warmMs.toFixed(3).padStart(9)} ms  (${(coldMs / warmMs).toFixed(1)}x vs cold)`)
     console.log(`${'contextReader.read 101-turn (+1 delta)'.padEnd(46)} ${deltaMs.toFixed(3).padStart(9)} ms  (${(coldMs / deltaMs).toFixed(1)}x vs cold)`)
+  }
+
+  // Wave 18 benchmarks: 120-turn terse detectConversationLanguage & O(1) handleSessionState
+  const terse120 = [{ role: 'user', text: 'Please review the middleware and fix any failing assertion.' }]
+  for (let i = 0; i < 120; i += 1) {
+    terse120.push({ role: 'assistant', text: `Checked step ${i}. Looks good.` })
+    terse120.push({ role: 'user', text: i % 2 === 0 ? 'ok' : 'git status' })
+  }
+  bench('detectConversationLanguage (120-turn terse)', () => detectConversationLanguage(terse120), { warmup: 10, rounds: 11, iters: 50 })
+
+  {
+    const benchAnchor = { sessionId: 'bench-ss', branchEpoch: 'v1', turnId: 't1a3', completedEventSeq: 4, contextRevision: '4:3' }
+    const svc = createPredictorService({
+      config: { ...DEFAULT_CONFIG, enabled: true, modelMode: 'fixed', provider: 'fixed-test', fakeSuggestion: '继续' },
+      adapter: { capabilities: () => ({ connectionFetch: true, sessionStore: true }), sessionManageable: () => true },
+      contextReader: {
+        verifyAnchor: async () => ({ ok: true, isCurrent: () => true, completedAt: Date.now() }),
+        read: async () => ({ ok: true, messages: [], fullMessages: [], constraints: { evidenceStatus: 'readable' }, conversationLanguage: 'zh' }),
+      },
+    })
+    const rev = svc.revision
+    const t0 = process.hrtime.bigint()
+    for (let i = 0; i < 200; i += 1) {
+      await svc.handle({ schemaVersion: 1, operation: 'session.state', sessionId: 'bench-ss', anchor: benchAnchor, includeCachedOffer: true, expectedConfigRevision: rev })
+    }
+    const ssMs = Number(process.hrtime.bigint() - t0) / 1e6 / 200
+    console.log(`${'handleSessionState O(1) piggyback (avg/call)'.padEnd(46)} ${ssMs.toFixed(3).padStart(9)} ms  (${String(Math.round(1000 / Math.max(0.001, ssMs))).padStart(9)} ops/s)`)
+    svc.dispose()
   }
 
   // Disk benchmark: coalesced single-fsync reserve() after deferred settle()

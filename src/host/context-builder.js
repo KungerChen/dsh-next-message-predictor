@@ -2463,6 +2463,10 @@ export function createSessionContextReader(options) {
         liveToolResults: new Map(),
         excerptPrefixAnchor: null,
         lastVerifiedTestCmd: '',
+        lastVerifiedFileTarget: '',
+        lastVerifiedFileTurn: -1,
+        lastVerifiedErrorTarget: '',
+        lastVerifiedErrorTurn: -1,
         surfaceCache: null,
       }
       liveStates.set(session, state)
@@ -2643,6 +2647,10 @@ export function createSessionContextReader(options) {
         state.statsByTurn.clear()
         state.excerptPrefixAnchor = null
         state.lastVerifiedTestCmd = ''
+        state.lastVerifiedFileTarget = ''
+        state.lastVerifiedFileTurn = -1
+        state.lastVerifiedErrorTarget = ''
+        state.lastVerifiedErrorTurn = -1
         state.surfaceCache = null
       }
     }
@@ -3029,14 +3037,32 @@ export function createSessionContextReader(options) {
       for (let i = recentRedacted.length - 1; i >= 0 && (recalledErrorTarget === '' || recalledFileTarget === ''); i -= 1) {
         const txt = recentRedacted[i]?.text ?? ''
         if (recalledErrorTarget === '') {
-          const errHit = /(?:FAIL\s+([A-Za-z0-9_./-]{3,48})|\b(TS\d{4}|error\[E\d+\])\b)/u.exec(txt)
+          const errHit = /(?:FAIL(?:ED)?\s+([A-Za-z0-9_./:-]{3,56})|\b(TS\d{4}|error\[E\d+\]|(?:Type|Reference|Syntax|Range|Assertion|Value|Key|Attribute|Import|ModuleNotFound)Error|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ERR_MODULE_NOT_FOUND|HTTP\s+[45]\d{2})\b)/u.exec(txt)
           const errCand = (errHit?.[1] ?? errHit?.[2] ?? '').trim()
           if (errCand !== '' && !errCand.includes('..') && !/^(?:[\\/~]|[A-Za-z]:[\\/])/u.test(errCand) && !/\[REDACTED|\[USER\]/u.test(errCand) && redactSecrets(errCand).redactions === 0) recalledErrorTarget = errCand
         }
         if (recalledFileTarget === '') {
-          const fileHit = /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?js|tsx?|py|go|rs|java|css|html|json|md))`/u.exec(txt)
+          const fileHit =
+            /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))`/u.exec(txt) ??
+            /(?:^|[\s"'`(])((?:src|lib|test|tests|app|packages|scripts|tools)\/[A-Za-z0-9_./-]{2,60}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))\b/u.exec(txt)
           const fileCand = (fileHit?.[1] ?? '').trim()
           if (fileCand !== '' && !fileCand.includes('..') && !/^(?:[\\/~]|[A-Za-z]:[\\/])/u.test(fileCand) && !/\[REDACTED|\[USER\]/u.test(fileCand) && redactSecrets(fileCand).redactions === 0) recalledFileTarget = fileCand
+        }
+      }
+      // 2-turn RAM carryover on liveStates for recalled file & error entities.
+      const curTurnNum = Number.isInteger(verified?.turn) ? verified.turn : -1
+      if (liveStateForRecall !== null && curTurnNum >= 0) {
+        if (recalledFileTarget !== '') {
+          liveStateForRecall.lastVerifiedFileTarget = recalledFileTarget
+          liveStateForRecall.lastVerifiedFileTurn = curTurnNum
+        } else if (liveStateForRecall.lastVerifiedFileTarget && curTurnNum - liveStateForRecall.lastVerifiedFileTurn <= 2 && curTurnNum >= liveStateForRecall.lastVerifiedFileTurn) {
+          recalledFileTarget = liveStateForRecall.lastVerifiedFileTarget
+        }
+        if (recalledErrorTarget !== '') {
+          liveStateForRecall.lastVerifiedErrorTarget = recalledErrorTarget
+          liveStateForRecall.lastVerifiedErrorTurn = curTurnNum
+        } else if (liveStateForRecall.lastVerifiedErrorTarget && curTurnNum - liveStateForRecall.lastVerifiedErrorTurn <= 2 && curTurnNum >= liveStateForRecall.lastVerifiedErrorTurn) {
+          recalledErrorTarget = liveStateForRecall.lastVerifiedErrorTarget
         }
       }
       const finalTail = (redacted.at(-1)?.text ?? '').slice(-400)

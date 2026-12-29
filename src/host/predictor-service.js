@@ -1858,7 +1858,7 @@ export function createPredictorService(options) {
           return 0
         })
         const anyGrounded = groundWeights.some((w) => w > 0)
-        ranked = distinct
+        const scored = distinct
           .map((text, idx) => {
             let score = Math.max(0, 3 - idx * 1.5)
             score += groundWeights[idx]
@@ -1866,10 +1866,42 @@ export function createPredictorService(options) {
             if (hasError && /(?:报错|日志|原因|排查|修复|修一下|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 1.5
             if ((needsTest || hasError || anyGrounded) && BARE_GENERIC_RE.test(text.trim())) score -= 2.0
             if (dismissedKeys.size > 0 && dismissedKeys.has(affinityKey(normalizePhraseKey(text)))) score -= 4.0
-            return { text, idx, score }
+            score += affinityBoost(text)
+            const bucket = /(?:测试|回归|验证|检查|\b(?:test|check|lint|verify|diff)\b)/iu.test(text)
+              ? 'verify'
+              : /(?:为什么|原因|解释|排查|风险|对比|\b(?:why|explain|how|compare|debug|trace)\b|[？?]$)/iu.test(text)
+                ? 'inspect'
+                : /(?:修复|修改|实现|添加|补充|重构|继续|\b(?:fix|edit|add|update|refactor|continue)\b)/iu.test(text)
+                  ? 'action'
+                  : 'other'
+            return { text, idx, score, bucket }
           })
           .sort((a, b) => b.score - a.score || a.idx - b.idx)
-          .map((e) => e.text)
+        // Lightweight MMR intent-bucket diversity when >= 3 candidates exist.
+        if (scored.length >= 3) {
+          const picked = [scored[0]]
+          const rest = scored.slice(1)
+          const usedBuckets = new Set([scored[0].bucket])
+          while (rest.length > 0) {
+            let bestPos = 0
+            let bestEff = -Infinity
+            for (let ri = 0; ri < rest.length; ri += 1) {
+              const cand = rest[ri]
+              const divPenalty = cand.bucket !== 'other' && usedBuckets.has(cand.bucket) ? 1.6 : 0
+              const eff = cand.score - divPenalty
+              if (eff > bestEff) {
+                bestEff = eff
+                bestPos = ri
+              }
+            }
+            const chosen = rest.splice(bestPos, 1)[0]
+            picked.push(chosen)
+            usedBuckets.add(chosen.bucket)
+          }
+          ranked = picked.map((e) => e.text)
+        } else {
+          ranked = scored.map((e) => e.text)
+        }
       }
       diagnostics.count('offers')
       return {

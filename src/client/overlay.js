@@ -811,23 +811,37 @@ export function createOverlayComponent(react, runtime, t) {
 
     // Manual trigger feedback: same grey text position as a suggestion, but it is
     // not a suggestion (no Tab, no ghost marker). Only for this session's empty input.
+    const DECK_INTENTS = [
+      ['continue', 'ghost.intentContinue'],
+      ['verify', 'ghost.intentVerify'],
+      ['explain', 'ghost.intentExplain'],
+      ['shorter', 'ghost.intentShorter'],
+    ]
+    const intentLabelOf = (intentId) => {
+      const hit = DECK_INTENTS.find(([id]) => id === intentId)
+      return hit ? t(hit[1]) : ''
+    }
     let noticeText = ''
     if (!visible && ['predicting', 'none'].includes(notice.kind) && notice.sessionId === sessionId && draft === '' && signals.composing !== true) {
-      if (notice.kind === 'predicting') noticeText = t('ghost.predicting')
-      else {
+      if (notice.kind === 'predicting') {
+        const iLabel = notice.intent ? intentLabelOf(notice.intent) : ''
+        noticeText = iLabel !== '' ? `${t('ghost.predicting')} · ${iLabel}` : t('ghost.predicting')
+      } else {
         // "The model had nothing to say" needs no further explanation.
         const reasonText = notice.reason === 'model-abstained' ? '' : nmpLookupCode(t, 'reason', notice.reason)
         noticeText = reasonText === '' ? t('ghost.none') : `${t('ghost.none')}${t('ghost.noneBecause')}${reasonText}`
       }
     }
-    // A "no suggestion" notice leaves by itself (longer on retryable errors so user can click Retry); typing or a new turn clears it sooner.
+    // A "no suggestion" notice leaves by itself (longer on retryable errors or abstain steer pills); typing or a new turn clears it sooner.
     const isRetryableNoticeReason = notice.kind === 'none' && ['timeout', 'transport', 'busy', 'stream-failed'].includes(notice.reason)
+    const isSteerableAbstain = notice.kind === 'none' && (notice.reason === 'model-abstained' || notice.reason === 'repeated-suggestion') &&
+      Boolean(env?.turnId) && typeof runtime.canSteerManually === 'function' && runtime.canSteerManually()
     useEffect(() => {
       if (notice.kind !== 'none' && notice.kind !== 'send-feedback' && notice.kind !== 'pin-feedback') return undefined
-      const delayMs = isRetryableNoticeReason ? 6000 : 3500
+      const delayMs = isRetryableNoticeReason || isSteerableAbstain ? 6000 : 3500
       const timer = setTimeout(() => runtime.clearNotice(), delayMs)
       return () => clearTimeout(timer)
-    }, [notice.kind, notice.at, notice.seq, isRetryableNoticeReason])
+    }, [notice.kind, notice.at, notice.seq, isRetryableNoticeReason, isSteerableAbstain])
     useEffect(() => {
       // A send/pin note stays readable after its own draft fill or reload toast;
       // it still clears on a session switch or after the 3.5 s timer above.
@@ -1363,6 +1377,15 @@ export function createOverlayComponent(react, runtime, t) {
               return
             }
           }
+          if (event.key === 'Delete' || event.key === 'Backspace') {
+            const cur = visibleRef.current
+            if (cur && (typeof cur.matchedPrefix !== 'string' || cur.matchedPrefix === '') && nmpReadPlainInputText(input) === '' && rows.includes(cur.candidateIndex)) {
+              event.preventDefault()
+              event.stopPropagation()
+              if (runtime.dismissCandidate?.(cur.candidateIndex)) syncVisibleRefFromStore()
+              return
+            }
+          }
           if (event.key === 'Enter' || event.key === 'Tab') {
             event.preventDefault()
             event.stopPropagation()
@@ -1662,6 +1685,13 @@ export function createOverlayComponent(react, runtime, t) {
       ? `${anotherBase} · ${tk('ghost.prevHint')}`
       : anotherBase
     const chipTitle = localHint === '' ? anotherTitle : `${localHint} ${anotherTitle}`
+    const adoptHintText = assist.restoredAfterUndo === true
+      ? t('ghost.undoRestoredHint')
+      : t(willSend ? 'ghost.sendHint' : sendOnTab ? 'ghost.sendUnavailable' : 'ghost.adoptHint')
+    const adoptBtnTitle = assist.restoredAfterUndo === true
+      ? adoptHintText
+      : `${adoptHintText} · ${NMP_PARTIAL_SHORTCUT_LABEL} ${t('settings.keyPartial')}`
+    const localMarkInline = currentSource !== 'model' ? nmpSourceMark(h, currentSource, localHint) : null
     const compactChips = geometry !== null && geometry.width < 360
     const adoptBaseLabel = compactChips ? 'Tab' : t(willSend ? 'ghost.send' : 'ghost.adopt')
     const adoptLabel = assist.restoredAfterUndo === true ? `↺ ${adoptBaseLabel}` : adoptBaseLabel
@@ -1914,13 +1944,14 @@ export function createOverlayComponent(react, runtime, t) {
             {
               type: 'button',
               'data-nmp-adopt': '',
-              title: `${t(willSend ? 'ghost.sendHint' : sendOnTab ? 'ghost.sendUnavailable' : 'ghost.adoptHint')} · ${partialShortcutLabel} ${t('settings.keyPartial')}`,
-              'aria-label': t(willSend ? 'ghost.sendHint' : sendOnTab ? 'ghost.sendUnavailable' : 'ghost.adoptHint'),
+              title: adoptBtnTitle,
+              'aria-label': adoptHintText,
               tabIndex: -1,
               onMouseDown: (event) => event.preventDefault(),
               onClick: () => adopt(undefined, assist),
-              style: nmpChipBtnStyle({ minWidth: stableAdoptMinWidth, textAlign: 'center' }),
+              style: nmpChipBtnStyle({ minWidth: stableAdoptMinWidth, textAlign: 'center', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '3px' }),
             },
+            localMarkInline,
             adoptLabel,
           ) : h('span', {
             'data-nmp-focus-hint': '',
@@ -1968,6 +1999,7 @@ export function createOverlayComponent(react, runtime, t) {
                       key: idx,
                       type: 'button',
                       'data-nmp-dot': String(idx),
+                      'data-nmp-dot-source': sources[idx] ?? 'model',
                       'aria-pressed': idx === assist.candidateIndex,
                       tabIndex: -1,
                       title: `${idx + 1}/${total}: ${assist.candidates[idx]}`,
@@ -1988,10 +2020,14 @@ export function createOverlayComponent(react, runtime, t) {
                     }, h('span', {
                       style: {
                         display: 'block',
+                        boxSizing: 'border-box',
                         width: idx === assist.candidateIndex ? '10px' : '5px',
                         height: '5px',
                         borderRadius: '999px',
-                        background: idx === assist.candidateIndex ? NMP_CSS_FG2 : NMP_CSS_BD,
+                        background: (sources[idx] ?? 'model') === 'model'
+                          ? (idx === assist.candidateIndex ? NMP_CSS_FG2 : NMP_CSS_BD)
+                          : (idx === assist.candidateIndex ? NMP_CSS_FG2 : 'transparent'),
+                        border: (sources[idx] ?? 'model') === 'model' ? 'none' : '1.5px solid ' + NMP_CSS_FG2,
                         transition: 'width 120ms ease',
                       },
                     })),
@@ -2124,6 +2160,24 @@ export function createOverlayComponent(react, runtime, t) {
                   onClick: () => runtime.predictNow(),
                   style: nmpChipBtnStyle({ fontStyle: 'normal', color: NMP_CSS_FG2 }),
                 }, t('ghost.retry'))
+              : isSteerableAbstain
+                ? h('span', {
+                    'data-nmp-abstain-steer': '',
+                    style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flex: 'none', pointerEvents: 'auto', fontStyle: 'normal' },
+                  },
+                  h('span', { style: { fontSize: '10px', color: NMP_CSS_FG3 } }, t('ghost.abstainSteerHint')),
+                  DECK_INTENTS.slice(0, 3).map(([intentId, labelKey]) =>
+                    h('button', {
+                      key: intentId,
+                      type: 'button',
+                      'data-nmp-steer-intent': intentId,
+                      tabIndex: -1,
+                      onMouseDown: (event) => event.preventDefault(),
+                      onClick: () => runtime.predictNow({ intent: intentId }),
+                      style: nmpChipBtnStyle({ fontStyle: 'normal', fontSize: '10px', lineHeight: '16px', padding: '0 6px', borderRadius: '999px', color: NMP_CSS_FG2 }),
+                    }, t(labelKey)),
+                  ),
+                )
               : null,
         )
       : null
@@ -2151,12 +2205,6 @@ export function createOverlayComponent(react, runtime, t) {
         text.slice(pos + trimmedDeckFilter.length),
       ]
     }
-    const DECK_INTENTS = [
-      ['continue', 'ghost.intentContinue'],
-      ['verify', 'ghost.intentVerify'],
-      ['explain', 'ghost.intentExplain'],
-      ['shorter', 'ghost.intentShorter'],
-    ]
 
     const candidateDeckPopover = deckOpen && canOpenDeck && deckRect !== null
       ? h(
@@ -2308,7 +2356,16 @@ export function createOverlayComponent(react, runtime, t) {
                 }
                 return
               }
-              if (event.key === 'Enter' || event.key === 'Tab') {
+              if (event.key === 'Delete' || event.key === 'Backspace') {
+            const cur = visibleRef.current
+            if (cur && (typeof cur.matchedPrefix !== 'string' || cur.matchedPrefix === '') && nmpReadPlainInputText(input) === '' && rows.includes(cur.candidateIndex)) {
+              event.preventDefault()
+              event.stopPropagation()
+              if (runtime.dismissCandidate?.(cur.candidateIndex)) syncVisibleRefFromStore()
+              return
+            }
+          }
+          if (event.key === 'Enter' || event.key === 'Tab') {
                 event.preventDefault()
                 event.stopPropagation()
                 if (rows.length === 0) return
@@ -2495,7 +2552,7 @@ export function createOverlayComponent(react, runtime, t) {
               color: NMP_CSS_FG3,
               userSelect: 'none',
             },
-          }, `↑↓ · 1–9 · Enter/Tab · Esc · ${partialShortcutLabel}`),
+          }, `↑↓ · 1–9 · Enter/Tab · Del · Esc · ${partialShortcutLabel}`),
         )
       : null
 
