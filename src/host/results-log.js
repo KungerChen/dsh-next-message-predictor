@@ -1087,6 +1087,12 @@ export function createResultsLog(options) {
       calls: new Map(),
       outcomes: { shown: 0, accepted: 0, dismissed: 0, overwritten: 0, expired: 0, closed: 0 },
       acceptedBySource: { model: 0, context: 0, habit: 0, pinned: 0 },
+      sourceShown: { model: 0, context: 0, habit: 0, pinned: 0 },
+      triggerStats: {
+        auto: { offers: 0, shown: 0, accepted: 0 },
+        manual: { offers: 0, shown: 0, accepted: 0 },
+      },
+      intentReversedCount: 0,
       savedChars: 0,
       abstainReasons: new Map(),
       legacyLatencies: [],
@@ -1132,6 +1138,15 @@ export function createResultsLog(options) {
       if (line.source === 'model' && (line.origIndex === 0 || (line.origIndex === undefined && line.index === 0))) {
         entry.modelFirstShown = true
       }
+      const shownSrc = SOURCES.includes(line.source) ? line.source : entry.defaultSource
+      if (entry.shownSources instanceof Set && !entry.shownSources.has(shownSrc)) {
+        entry.shownSources.add(shownSrc)
+        agg.sourceShown[shownSrc] = (agg.sourceShown[shownSrc] ?? 0) + 1
+      }
+    }
+    if (!entry.triggerShownCounted && (entry.trigger === 'auto' || entry.trigger === 'manual')) {
+      entry.triggerShownCounted = true
+      agg.triggerStats[entry.trigger].shown += 1
     }
   }
 
@@ -1186,12 +1201,17 @@ export function createResultsLog(options) {
         if (typeof line.g === 'string') {
           agg.orphanHashes.delete(line.g)
           const legacyHabit = provider === 'habit'
+          const trigger = line.trigger === 'auto' || line.trigger === 'manual' ? line.trigger : ''
+          if (trigger !== '') agg.triggerStats[trigger].offers += 1
           agg.offers.set(line.g, {
             shown: false,
             shownEvidence: null,
             firstShownIndex: null,
             firstShownSource: null,
             modelFirstShown: false,
+            shownSources: new Set(),
+            trigger,
+            triggerShownCounted: false,
             disposition: null,
             acceptedSource: null,
             modelCount: Number.isInteger(line.nm) ? line.nm : legacyHabit ? 0 : 1,
@@ -1230,6 +1250,9 @@ export function createResultsLog(options) {
             const source = SOURCES.includes(line.source) ? line.source : entry.defaultSource
             entry.acceptedSource = source
             agg.acceptedBySource[source] = (agg.acceptedBySource[source] ?? 0) + 1
+            if (entry.trigger === 'auto' || entry.trigger === 'manual') {
+              agg.triggerStats[entry.trigger].accepted += 1
+            }
             const charCount = Number.isFinite(line.accLen) && line.accLen > 0
               ? line.accLen
               : (Number.isFinite(entry.len) && entry.len > 0 ? entry.len : 0)
@@ -1247,6 +1270,7 @@ export function createResultsLog(options) {
         entry.exact = line.exact === true
         entry.prefix = Number.isFinite(line.prefix) ? line.prefix : null
         entry.edit = Number.isFinite(line.edit) ? line.edit : null
+        if (line.rev === true || line.intentReversed === true) agg.intentReversedCount += 1
       } else if (entry === undefined && !agg.outsideOffers.has(line.g)) {
         agg.orphanHashes.add(line.g)
       }
@@ -1342,6 +1366,18 @@ export function createResultsLog(options) {
       },
       contextAccepted: agg.acceptedBySource.context,
       zeroCostAccepted,
+      sourceStats: {
+        model: { shown: agg.sourceShown.model, accepted: agg.acceptedBySource.model },
+        context: { shown: agg.sourceShown.context, accepted: agg.acceptedBySource.context },
+        habit: { shown: agg.sourceShown.habit, accepted: agg.acceptedBySource.habit },
+        pinned: { shown: agg.sourceShown.pinned, accepted: agg.acceptedBySource.pinned },
+      },
+      triggerStats: {
+        auto: { ...agg.triggerStats.auto },
+        manual: { ...agg.triggerStats.manual },
+      },
+      intentReversedCount: agg.intentReversedCount,
+      intentReversedRate: acceptedWithMatch.length === 0 ? null : Math.round((agg.intentReversedCount / acceptedWithMatch.length) * 1000) / 10,
       savedChars,
       estimatedSavedMinutes,
       kvCacheHitRate,

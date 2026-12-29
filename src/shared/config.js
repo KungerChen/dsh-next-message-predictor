@@ -416,6 +416,53 @@ export function pinnedPhraseProblem(text, others) {
   return ''
 }
 
+/**
+ * Validate bulk pinned-phrase import from JSON array of strings or plain newline lines.
+ * Caps input at 16384 chars; strictly rejects malformed JSON starting with `[` or `{`.
+ */
+export function validatePinnedImport(raw, existing = []) {
+  if (typeof raw !== 'string') return { ok: false, added: [], skipped: 0, reason: 'invalid' }
+  if (raw.length > 16384) return { ok: false, added: [], skipped: 0, reason: 'too-long' }
+  const trimmed = raw.trim()
+  if (trimmed === '') return { ok: false, added: [], skipped: 0, reason: 'empty' }
+  let lines
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    let parsed
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      return { ok: false, added: [], skipped: 0, reason: 'bad-json' }
+    }
+    if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {
+      return { ok: false, added: [], skipped: 0, reason: 'bad-json' }
+    }
+    lines = parsed.map((l) => l.trim()).filter((l) => l !== '')
+  } else {
+    lines = trimmed.split(/\r?\n/u).map((l) => l.trim()).filter((l) => l !== '')
+  }
+  const pool = Array.isArray(existing) ? existing.filter((x) => typeof x === 'string') : []
+  const next = [...pool]
+  const added = []
+  let skipped = 0
+  let firstProblem = ''
+  for (const line of lines) {
+    if (next.length >= PINNED_PHRASES_MAX) {
+      skipped += 1
+      if (firstProblem === '') firstProblem = 'full'
+      continue
+    }
+    const prob = pinnedPhraseProblem(line, next)
+    if (prob !== '') {
+      skipped += 1
+      if (firstProblem === '') firstProblem = prob
+      continue
+    }
+    next.push(line)
+    added.push(line)
+  }
+  return { ok: added.length > 0 || skipped === 0, added, skipped, reason: added.length > 0 ? '' : (firstProblem || 'empty') }
+}
+
 /** List fields: each validates the whole array and returns a fresh copy. */
 const LIST_FIELDS = {
   pinnedPhrases(key, value) {

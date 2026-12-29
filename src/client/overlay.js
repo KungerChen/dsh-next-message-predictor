@@ -42,9 +42,11 @@ export const NMP_CSS_FG2 = 'var(--dsw-alias-label-secondary)'
 export const NMP_CSS_FG3 = 'var(--dsw-alias-label-tertiary)'
 export const NMP_CSS_HOV = 'var(--dsw-alias-interactive-bg-hover)'
 export const NMP_CSS_CAP = 'var(--dsw-alias-label-caption)'
+export const NMP_BD1 = '1px solid ' + NMP_CSS_BD
+export const nmpColStyle = (gap, extra) => ({ display: 'flex', flexDirection: 'column', gap, ...extra })
 const nmpTextStyle = (g) => ({ fontFamily: g.fontFamily, fontSize: g.fontSize, fontWeight: g.fontWeight, lineHeight: g.lineHeight, letterSpacing: g.letterSpacing, color: NMP_CSS_CAP })
-const nmpContChipStyle = (left, bg) => ({ display: 'inline-block', flex: 'none', marginLeft: left, padding: '0 4px', borderRadius: '4px', border: '1px solid ' + NMP_CSS_BD, background: bg, color: NMP_CSS_FG3, font: 'inherit', fontSize: '10px', lineHeight: '15px', verticalAlign: 'middle', textIndent: 0, pointerEvents: 'auto', cursor: 'pointer' })
-const nmpChipBtnStyle = (extra) => ({ flex: 'none', pointerEvents: 'auto', border: '1px solid ' + NMP_CSS_BD, borderRadius: '6px', background: NMP_CSS_BG1, color: NMP_CSS_FG3, font: 'inherit', fontSize: '11px', lineHeight: '18px', padding: '0 6px', cursor: 'pointer', ...extra })
+const nmpContChipStyle = (left, bg) => ({ display: 'inline-block', flex: 'none', marginLeft: left, padding: '0 4px', borderRadius: '4px', border: NMP_BD1, background: bg, color: NMP_CSS_FG3, font: 'inherit', fontSize: '10px', lineHeight: '15px', verticalAlign: 'middle', textIndent: 0, pointerEvents: 'auto', cursor: 'pointer' })
+const nmpChipBtnStyle = (extra) => ({ flex: 'none', pointerEvents: 'auto', border: NMP_BD1, borderRadius: '6px', background: NMP_CSS_BG1, color: NMP_CSS_FG3, font: 'inherit', fontSize: '11px', lineHeight: '18px', padding: '0 6px', cursor: 'pointer', ...extra })
 const NMP_IS_MAC = typeof navigator === 'object' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
 const NMP_PARTIAL_SHORTCUT_LABEL = formatPartialShortcut()
 const NMP_DECK_SHORTCUT_LABEL = formatDeckShortcut()
@@ -1967,6 +1969,21 @@ export function createOverlayComponent(react, runtime, t) {
             },
             localMarkInline,
             adoptLabel,
+            !compactChips
+              ? h('kbd', {
+                  'data-nmp-kbd-cue': '',
+                  style: {
+                    fontSize: '9px',
+                    lineHeight: '13px',
+                    padding: '0 3px',
+                    borderRadius: '3px',
+                    border: NMP_BD1,
+                    color: NMP_CSS_FG3,
+                    fontFamily: 'var(--ds-font-family-code, monospace)',
+                    opacity: 0.8,
+                  },
+                }, willSend ? 'Tab ↵' : 'Tab')
+              : null,
           ) : h('span', {
             'data-nmp-focus-hint': '',
             style: {
@@ -2074,6 +2091,20 @@ export function createOverlayComponent(react, runtime, t) {
                 !fullPreview && assist.candidates.length <= 1 ? '…' : '▾',
               )
             : null,
+          env.focused && !compactChips && !isContinuation && geometry.width >= 480 && assist.text.length >= 18
+            ? h('span', {
+                'data-nmp-partial-cue': '',
+                style: {
+                  flex: 'none',
+                  fontSize: '10px',
+                  lineHeight: '18px',
+                  color: NMP_CSS_FG3,
+                  opacity: 0.65,
+                  pointerEvents: 'none',
+                  whiteSpace: 'nowrap',
+                },
+              }, NMP_PARTIAL_SHORTCUT_LABEL)
+            : null,
           // "Another one": same as pressing Alt+\ while the suggestion is showing.
           h(
             'button',
@@ -2096,7 +2127,7 @@ export function createOverlayComponent(react, runtime, t) {
               style: {
                 flex: 'none',
                 pointerEvents: 'auto',
-                border: '1px solid ' + NMP_CSS_BD,
+                border: NMP_BD1,
                 borderRadius: '6px',
                 background: NMP_CSS_BG1,
                 color: NMP_CSS_FG3,
@@ -2105,7 +2136,7 @@ export function createOverlayComponent(react, runtime, t) {
                 lineHeight: '18px',
                 padding: '0 6px',
                 cursor: anotherAvailable ? 'pointer' : 'default',
-                opacity: anotherAvailable ? 1 : 0.45,
+                opacity: anotherAvailable ? (assist.upgrading === true ? 0.72 : 1) : 0.45,
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: '3px',
@@ -2283,7 +2314,7 @@ export function createOverlayComponent(react, runtime, t) {
               overflowY: 'auto',
               padding: '4px',
               borderRadius: '8px',
-              border: '1px solid ' + NMP_CSS_BD,
+              border: NMP_BD1,
               background: NMP_CSS_BG1,
               color: NMP_CSS_FG1,
               boxShadow: '0 6px 20px rgba(0, 0, 0, 0.2)',
@@ -2319,7 +2350,7 @@ export function createOverlayComponent(react, runtime, t) {
               },
               style: {
                 flex: 'none',
-                border: '1px solid ' + NMP_CSS_BD,
+                border: NMP_BD1,
                 borderRadius: '999px',
                 background: 'var(--dsw-alias-bg-layer-2, transparent)',
                 color: NMP_CSS_FG2,
@@ -2389,7 +2420,7 @@ export function createOverlayComponent(react, runtime, t) {
               boxSizing: 'border-box',
               padding: '3px 6px',
               borderRadius: '5px',
-              border: '1px solid ' + NMP_CSS_BD,
+              border: NMP_BD1,
               background: 'transparent',
               color: NMP_CSS_FG1,
               font: 'inherit',
@@ -2551,7 +2582,7 @@ export function createOverlayComponent(react, runtime, t) {
               gap: '8px',
               padding: '3px 8px 2px',
               marginTop: '2px',
-              borderTop: '1px solid ' + NMP_CSS_BD,
+              borderTop: NMP_BD1,
               fontSize: '10px',
               lineHeight: '14px',
               color: NMP_CSS_FG3,
@@ -2584,7 +2615,7 @@ export function createOverlayComponent(react, runtime, t) {
             padding: '2px 6px',
             borderRadius: '4px',
             background: NMP_CSS_BG1,
-            border: '1px solid ' + NMP_CSS_BD,
+            border: NMP_BD1,
             color: NMP_CSS_FG2,
             fontSize: '11px',
           },
@@ -2640,7 +2671,7 @@ export function createOverlayComponent(react, runtime, t) {
                 left: `${geometry.left + geometry.width}px`,
                 transform: 'translateX(-100%)',
                 pointerEvents: 'auto',
-                border: '1px solid ' + NMP_CSS_BD,
+                border: NMP_BD1,
                 borderRadius: '6px',
                 background: NMP_CSS_BG1,
                 color: NMP_CSS_FG3,
@@ -2692,7 +2723,7 @@ export function createSessionPauseComponent(react, runtime, t) {
           width: '26px',
           height: '26px',
           padding: 0,
-          border: '1px solid ' + NMP_CSS_BD,
+          border: NMP_BD1,
           borderRadius: '6px',
           background: state.paused ? NMP_CSS_HOV : 'transparent',
           color: NMP_CSS_FG2,

@@ -359,6 +359,38 @@ function compactJsChunk(source) {
       let j = i + 1
       while (j < nLen && /[\p{ID_Continue}$_\u200C\u200D]/u.test(srcNorm[j])) j += 1
       const word = srcNorm.slice(i, j)
+      if (!afterDot && (word === 'true' || word === 'false' || word === 'undefined')) {
+        const declPrev = lastWord === 'const' || lastWord === 'let' || lastWord === 'var' || lastWord === 'function' || lastWord === 'class' || lastWord === 'get' || lastWord === 'set' || lastWord === 'typeof'
+        if (!declPrev) {
+          let k = j
+          while (k < nLen && (srcNorm[k] === ' ' || srcNorm[k] === '\t' || srcNorm[k] === '\n')) k += 1
+          const nextCh = k < nLen ? srcNorm[k] : ''
+          const nextCh2 = k + 1 < nLen ? srcNorm[k + 1] : ''
+          if (nextCh !== ':' && nextCh !== '.' && nextCh !== '(' && nextCh !== '[' && !(nextCh === '=' && nextCh2 !== '=')) {
+            if (word === 'true') {
+              flushSep('!', 'punct')
+              out += '!0'
+              recordToken('0', 'number')
+              i = j
+              continue
+            }
+            if (word === 'false') {
+              flushSep('!', 'punct')
+              out += '!1'
+              recordToken('1', 'number')
+              i = j
+              continue
+            }
+            // Note: avoid `void 0` immediately before `?.`, `&&`, `||`, `??` where precedence differs?
+            // `void 0` is unary: higher precedence than ===, !==, &&, ||, ??, ?:, =, ,
+            flushSep('v', 'keyword')
+            out += 'void 0'
+            recordToken('0', 'number')
+            i = j
+            continue
+          }
+        }
+      }
       const isKw = !afterDot && REGEX_PRECEDING_KEYWORDS.has(word)
       flushSep(ch, isKw ? 'keyword' : 'ident')
       out += word
@@ -375,6 +407,19 @@ function compactJsChunk(source) {
       recordToken(num, 'number')
       i = j
       continue
+    }
+    if (
+      ch === '(' &&
+      ((lastTokenKind !== 'ident' && lastTokenKind !== 'closeExpr' && lastTokenKind !== 'closeBlock' && lastTokenKind !== 'string' && lastTokenKind !== 'number' && !CONTROL_PAREN_KEYWORDS.has(lastWord)) || lastWord === 'async')
+    ) {
+      const arrowM = /^\(([A-Za-z_$][\w$]*)\)\s*=>/u.exec(srcNorm.slice(i, Math.min(nLen, i + 48)))
+      if (arrowM !== null && !REGEX_PRECEDING_KEYWORDS.has(arrowM[1])) {
+        flushSep(arrowM[1][0], 'ident')
+        out += `${arrowM[1]}=>`
+        recordToken('=>', 'punct')
+        i += arrowM[0].length
+        continue
+      }
     }
     flushSep(ch, 'punct')
     out += ch
@@ -504,8 +549,8 @@ function compressLocaleLz(input) {
     arr.push(k)
   }
   const pushIndex = (k) => {
-    pushKey(head2, k, 2, 24)
-    pushKey(head4, k, 4, 32)
+    pushKey(head2, k, 2, 64)
+    pushKey(head4, k, 4, 96)
   }
   const findBestAt = (pos) => {
     if (pos + 2 > n || isLow(input.charCodeAt(pos))) return { gain: 0, len: 0, dist: 0 }
@@ -573,6 +618,7 @@ function compressLocaleLz(input) {
           if (len > 0 && isHigh(input.charCodeAt(pos + len - 1))) len -= 1
           if (len < 2) continue
           const tiers = [len]
+          if (len > 2) tiers.push(len - 1)
           if (len > LZ_SHORT3_MAX_LEN) tiers.push(LZ_SHORT3_MAX_LEN)
           if (len > LZ_SHORT2_MAX_LEN) tiers.push(LZ_SHORT2_MAX_LEN)
           for (let ti = 0; ti < tiers.length; ti += 1) {
@@ -673,35 +719,25 @@ for (const relative of INPUTS) {
       packedLocaleKeys = keys
       if (declared.has('__NMP_I18N_KEYS')) throw new Error('duplicate __NMP_I18N_KEYS')
       declared.set('__NMP_I18N_KEYS', relative)
-      // Front-code sorted locale keys into prefix|s1|s2... groups (~4-6 KB smaller, exact round-trip).
-      const groups = []
-      const lcp = (a, b) => {
-        const m = Math.min(a.length, b.length)
-        let k = 0
-        while (k < m && a.charCodeAt(k) === b.charCodeAt(k)) k += 1
-        return k
+      // Incremental base-36 front-coded sorted locale keys (preserves literal `const __NMP_I18N_KEYS = [`).
+      const incLines = []
+      let prevKey = ''
+      for (const k of keys) {
+        const m = Math.min(35, prevKey.length, k.length)
+        let nPref = 0
+        while (nPref < m && prevKey.charCodeAt(nPref) === k.charCodeAt(nPref)) nPref += 1
+        incLines.push(`${nPref.toString(36)}${k.slice(nPref)}`)
+        prevKey = k
       }
-      for (let gi = 0; gi < keys.length; ) {
-        if (keys[gi].includes('|')) throw new Error(`locale key contains delimiter '|': ${keys[gi]}`)
-        if (gi + 1 < keys.length && lcp(keys[gi], keys[gi + 1]) >= 4) {
-          let prefixLen = lcp(keys[gi], keys[gi + 1])
-          const dotIdx = keys[gi].lastIndexOf('.', prefixLen - 1)
-          if (dotIdx >= 3) prefixLen = Math.max(prefixLen, dotIdx + 1)
-          const prefix = keys[gi].slice(0, prefixLen)
-          const suffixes = [keys[gi].slice(prefixLen)]
-          gi += 1
-          while (gi < keys.length && keys[gi].startsWith(prefix)) {
-            if (keys[gi].includes('|')) throw new Error(`locale key contains delimiter '|': ${keys[gi]}`)
-            suffixes.push(keys[gi].slice(prefixLen))
-            gi += 1
-          }
-          groups.push(`${prefix}|${suffixes.join('|')}`)
-        } else {
-          groups.push(`|${keys[gi]}`)
-          gi += 1
-        }
+      const incJoined = incLines.join('\n')
+      const compKeys = compressLocaleLz(incJoined)
+      const plainKeysTpl = escapeTemplateLiteral(incJoined)
+      const compKeysTpl = escapeTemplateLiteral(compKeys)
+      if (Buffer.byteLength(compKeysTpl, 'utf8') + 16 < Buffer.byteLength(plainKeysTpl, 'utf8')) {
+        chunks.push(`const __NMP_I18N_KEYS = [0].flatMap(()=>{let p='';return nmpUnpackLzAll(\`${compKeysTpl}\`).split('\\n').map(l=>{const n=parseInt(l[0],36);return p=p.slice(0,n)+l.slice(1)})});`)
+      } else {
+        chunks.push(`const __NMP_I18N_KEYS = [0].flatMap(()=>{let p='';return \`${plainKeysTpl}\`.split('\\n').map(l=>{const n=parseInt(l[0],36);return p=p.slice(0,n)+l.slice(1)})});`)
       }
-      chunks.push(`const __NMP_I18N_KEYS = ${JSON.stringify(groups)}.flatMap(g=>{const[p,...s]=g.split('|');return s.map(k=>p+k)});`)
     } else if (keys.length !== packedLocaleKeys.length || keys.some((k, idx) => k !== packedLocaleKeys[idx])) {
       throw new Error(`locale key mismatch in ${relative}`)
     }

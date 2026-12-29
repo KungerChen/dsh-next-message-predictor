@@ -504,4 +504,12 @@ export const NMP_LOCALE_DE = {
   "settings.sourceBreakdown": "Annahmen nach Quelle",
   "settings.sourceModel": "Modell",
   "settings.sourceLocal": "Lokal (0 Kosten)",
+  "settings.sourceStats": "Angenommen/angezeigt nach Quelle",
+  "settings.intentReversed": "Hinweise zu umgekehrter Absicht",
+  "settings.insightPreferManual": "Die Auto-Annahme liegt nur bei {n}%, manuell funktioniert besser.",
+  "settings.insightPreferManualAction": "Auf nur manuell wechseln",
+  "settings.pinnedImport": "JSON importieren",
+  "settings.pinnedImportHint": "JSON-String-Array oder eine Phrase pro Zeile einfügen (max. 16384 Zeichen).",
+  "settings.pinnedImportBadJson": "Ungültiges JSON: String-Array erwartet.",
+  "settings.pinnedImportResult": "{added} importiert, {skipped} übersprungen.",
 }

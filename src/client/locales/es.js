@@ -504,4 +504,12 @@ export const NMP_LOCALE_ES = {
   "settings.sourceBreakdown": "Aceptadas por origen",
   "settings.sourceModel": "Modelo",
   "settings.sourceLocal": "Local (0 coste)",
+  "settings.sourceStats": "Aceptadas/mostradas por origen",
+  "settings.intentReversed": "Alertas de intención invertida",
+  "settings.insightPreferManual": "La aceptación automática es solo del {n}% y la manual rinde mejor.",
+  "settings.insightPreferManualAction": "Cambiar a solo manual",
+  "settings.pinnedImport": "Importar JSON",
+  "settings.pinnedImportHint": "Pega un array JSON de cadenas o una frase por línea (máx. 16384 caracteres).",
+  "settings.pinnedImportBadJson": "JSON no válido: se esperaba un array de cadenas.",
+  "settings.pinnedImportResult": "Importadas {added}, omitidas {skipped}.",
 }

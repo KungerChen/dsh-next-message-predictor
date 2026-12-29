@@ -504,4 +504,12 @@ export const NMP_LOCALE_FR = {
   "settings.sourceBreakdown": "Acceptations par source",
   "settings.sourceModel": "Modèle",
   "settings.sourceLocal": "Local (0 coût)",
+  "settings.sourceStats": "Acceptées/affichées par source",
+  "settings.intentReversed": "Alertes d'intention inversée",
+  "settings.insightPreferManual": "Le taux auto n'est que de {n}% alors que le manuel fait mieux.",
+  "settings.insightPreferManualAction": "Passer en manuel seul",
+  "settings.pinnedImport": "Importer JSON",
+  "settings.pinnedImportHint": "Collez un tableau JSON de chaînes ou une phrase par ligne (max 16384 car.).",
+  "settings.pinnedImportBadJson": "JSON invalide : tableau de chaînes attendu.",
+  "settings.pinnedImportResult": "{added} importées, {skipped} ignorées.",
 }

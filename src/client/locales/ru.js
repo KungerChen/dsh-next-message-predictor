@@ -504,4 +504,12 @@ export const NMP_LOCALE_RU = {
   "settings.sourceBreakdown": "Принято по источникам",
   "settings.sourceModel": "Модель",
   "settings.sourceLocal": "Локально (0 затрат)",
+  "settings.sourceStats": "Принято/показано по источникам",
+  "settings.intentReversed": "Смена намерения",
+  "settings.insightPreferManual": "Автопринятие всего {n}%, вручную эффективнее; ручной режим экономит квоту.",
+  "settings.insightPreferManualAction": "Только вручную",
+  "settings.pinnedImport": "Импорт JSON",
+  "settings.pinnedImportHint": "Вставьте JSON-массив строк или по одной фразе в строке (до 16384 симв.).",
+  "settings.pinnedImportBadJson": "Некорректный JSON: ожидается массив строк.",
+  "settings.pinnedImportResult": "Импортировано {added}, пропущено {skipped}.",
 }

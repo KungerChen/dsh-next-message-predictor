@@ -504,4 +504,12 @@ export const NMP_LOCALE_ZH = {
   "settings.sourceBreakdown": "采纳来源分布",
   "settings.sourceModel": "模型",
   "settings.sourceLocal": "本机零成本",
+  "settings.sourceStats": "分来源采纳/展示",
+  "settings.intentReversed": "意图反转提醒",
+  "settings.insightPreferManual": "自动预测采纳率仅 {n}%，而手动触发更高，切换纯手动可省额度。",
+  "settings.insightPreferManualAction": "切换纯手动模式",
+  "settings.pinnedImport": "导入 JSON",
+  "settings.pinnedImportHint": "粘贴 JSON 字符串数组或每行一条短语（上限 16384 字符）。",
+  "settings.pinnedImportBadJson": "JSON 格式无效，需要字符串数组。",
+  "settings.pinnedImportResult": "已导入 {added} 条，跳过 {skipped} 条。",
 }

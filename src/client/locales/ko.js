@@ -504,4 +504,12 @@ export const NMP_LOCALE_KO = {
   "settings.sourceBreakdown": "채택 출처 분포",
   "settings.sourceModel": "모델",
   "settings.sourceLocal": "로컬 (무료)",
+  "settings.sourceStats": "출처별 채택/노출",
+  "settings.intentReversed": "의도 반전 알림",
+  "settings.insightPreferManual": "자동 예측 채택률이 {n}%로 낮고 수동이 더 높습니다. 수동 전환을 권장합니다.",
+  "settings.insightPreferManualAction": "수동 전용 전환",
+  "settings.pinnedImport": "JSON 가져오기",
+  "settings.pinnedImportHint": "JSON 문자열 배열 또는 줄당 하나씩 붙여넣기 (최대 16384자).",
+  "settings.pinnedImportBadJson": "잘못된 JSON: 문자열 배열이 필요합니다.",
+  "settings.pinnedImportResult": "{added}개 추가, {skipped}개 건너뜀.",
 }

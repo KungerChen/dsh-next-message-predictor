@@ -504,4 +504,12 @@ export const NMP_LOCALE_JA = {
   "settings.sourceBreakdown": "採用元の内訳",
   "settings.sourceModel": "モデル",
   "settings.sourceLocal": "ローカル (0コスト)",
+  "settings.sourceStats": "ソース別 採用/表示",
+  "settings.intentReversed": "意図反転アラート",
+  "settings.insightPreferManual": "自動予測の採用率が {n}% と低く、手動の方が高効率です。",
+  "settings.insightPreferManualAction": "手動のみに切替",
+  "settings.pinnedImport": "JSONインポート",
+  "settings.pinnedImportHint": "JSON文字列配列または1行1フレーズで貼り付け（最大16384文字）。",
+  "settings.pinnedImportBadJson": "無効なJSON：文字列配列が必要です。",
+  "settings.pinnedImportResult": "{added} 件追加、{skipped} 件スキップ。",
 }
