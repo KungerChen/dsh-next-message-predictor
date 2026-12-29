@@ -19,6 +19,8 @@ test('Wave 22B: LZ77 V5 (NUL-free), active typeof micro-helpers, and local short
   assert.ok(buf.length < 425_000, `expected lib/client.js < 425000 B, got ${buf.length} B`)
   assert.equal(buf.includes(0), false, 'expected zero raw NUL bytes in lib/client.js')
   assert.equal(/\b(?:const|let|var)\s*\{[^}]*_\$[A-Za-z]+[^}]*\}/.test(bundle), false, 'expected zero destructured shortened identifiers')
+  assert.equal(/\._(?:iA|is|if|io|in|ib|nf|ni|mx|mn|mr|of|ok|pf|pd|sp|ps)\b/.test(bundle), false, 'expected zero member-corrupted micro-helper calls')
+  assert.equal(/_i[sfonb]\((?:Node|Blob)\)/.test(bundle), false, 'expected Node/Blob excluded from typeof micro-helpers')
   assert.ok((bundle.split('_is(').length - 1) >= 50, 'expected active _is() micro-helpers')
   assert.ok((bundle.split('_if(').length - 1) >= 30, 'expected active _if() micro-helpers')
   assert.ok((bundle.split('_io(').length - 1) >= 20, 'expected active _io() micro-helpers')

@@ -813,7 +813,7 @@ for (const relative of INPUTS) {
 }
 
 const SAFE_SHORTEN_RE = /^(?:(?!PLUGIN_|NMP_LOCALE_|NMP_DICTIONARIES$|__NMP_|createClient$)[A-Z][A-Z0-9_]{6,}|(?!createClient$|nmpBracket$|nmpUnpackLzAll$|nmpLzTables$|nmpTranslate$|nmpHostDictionaries$)[a-z][a-zA-Z0-9_]{5,})/
-const TYPE_HELPER_GLOBALS = new Set(['window','document','navigator','globalThis','process','Intl','performance','localStorage','sessionStorage','crypto','MutationObserver','ResizeObserver','AbortController','AbortSignal','URL','TextEncoder','console','fetch','module','exports','require','react','client','requestAnimationFrame','cancelAnimationFrame'])
+const TYPE_HELPER_GLOBALS = new Set(['window','document','navigator','globalThis','process','Intl','performance','localStorage','sessionStorage','crypto','MutationObserver','ResizeObserver','IntersectionObserver','AbortController','AbortSignal','URL','TextEncoder','console','fetch','module','exports','require','react','client','requestAnimationFrame','cancelAnimationFrame','Node','Blob','NodeFilter','Element','HTMLElement','Range','Selection','Event','CSS'])
 
 function transformCodeOutsideStrings(src, fn) {
   let out = ''
@@ -1118,15 +1118,15 @@ function replaceTypeofChecks(src) {
 }
 
   const applyTypeAndRename = (code) => {
-    let s = code.replace(/\bArray\.isArray\(/g, '_iA(')
-    s = s.replace(/\bNumber\.isFinite\(/g, '_nf(')
-    s = s.replace(/\bNumber\.isInteger\(/g, '_ni(')
-    s = s.replace(/\bMath\.max\(/g, '_mx(')
-    s = s.replace(/\bMath\.min\(/g, '_mn(')
-    s = s.replace(/\bMath\.round\(/g, '_mr(')
-    s = s.replace(/\bObject\.freeze\(/g, '_of(')
-    s = s.replace(/\bObject\.keys\(/g, '_ok(')
-    s = s.replace(/\bparseFloat\(/g, '_pf(')
+    let s = code.replace(/(?<![.\w$])Array\.isArray\(/g, '_iA(')
+    s = s.replace(/(?<![.\w$])Number\.isFinite\(/g, '_nf(')
+    s = s.replace(/(?<![.\w$])Number\.isInteger\(/g, '_ni(')
+    s = s.replace(/(?<![.\w$])Math\.max\(/g, '_mx(')
+    s = s.replace(/(?<![.\w$])Math\.min\(/g, '_mn(')
+    s = s.replace(/(?<![.\w$])Math\.round\(/g, '_mr(')
+    s = s.replace(/(?<![.\w$])Object\.freeze\(/g, '_of(')
+    s = s.replace(/(?<![.\w$])Object\.keys\(/g, '_ok(')
+    s = s.replace(/(?<![.\w$])(?:Number\.)?parseFloat\(/g, '_pf(')
     s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.preventDefault\(\)[;\n](\1)\.stopPropagation\(\)/g, '_ps($1)')
     s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.preventDefault\(\)/g, '_pd($1)')
     s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.stopPropagation\(\)/g, '_sp($1)')
