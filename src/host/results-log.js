@@ -161,7 +161,7 @@ function dayKey(nowMs, timeZone) {
 const SHARED_RESULTS_STORES = Symbol.for('dsh-next-message-predictor.results-stores.v1')
 
 /** Where a candidate came from; anything else in a record is read as the model. */
-const SOURCES = ['model', 'habit', 'pinned']
+const SOURCES = ['model', 'context', 'habit', 'pinned']
 
 function newResultsStore() {
   return {
@@ -251,7 +251,7 @@ function ringOf(input) {
     for (const text of Array.isArray(input.alternatives) ? input.alternatives : []) push(text, 'model')
   }
   for (const entry of Array.isArray(input.local) ? input.local : []) {
-    if (entry !== null && typeof entry === 'object' && (entry.source === 'habit' || entry.source === 'pinned')) push(entry.text, entry.source)
+    if (entry !== null && typeof entry === 'object' && (entry.source === 'context' || entry.source === 'habit' || entry.source === 'pinned')) push(entry.text, entry.source)
   }
   return ring
 }
@@ -800,6 +800,8 @@ export function createResultsLog(options) {
       line.source = source
       line.index = index
       if (!choiceProvided) line.choiceUnknown = true
+      const accText = entry?.ring?.[index]?.text
+      if (typeof accText === 'string' && accText.length > 0) line.accLen = accText.length
       if (entry !== undefined) entry.accepted = { index, source, choiceUnknown: !choiceProvided }
     }
     if (entry !== undefined) {
@@ -1021,7 +1023,8 @@ export function createResultsLog(options) {
       offers: new Map(),
       calls: new Map(),
       outcomes: { shown: 0, accepted: 0, dismissed: 0, overwritten: 0, expired: 0, closed: 0 },
-      acceptedBySource: { model: 0, habit: 0, pinned: 0 },
+      acceptedBySource: { model: 0, context: 0, habit: 0, pinned: 0 },
+      savedChars: 0,
       abstainReasons: new Map(),
       legacyLatencies: [],
       dayTokens: new Map(),
@@ -1134,6 +1137,7 @@ export function createResultsLog(options) {
             prefix: null,
             edit: null,
             scored: false,
+            len: Number.isFinite(line.len) && line.len > 0 ? line.len : 0,
           })
         }
       } else if (line.outcome === 'abstain') {
@@ -1162,7 +1166,11 @@ export function createResultsLog(options) {
             if (line.choiceUnknown === true) agg.selectionUnknown += 1
             const source = SOURCES.includes(line.source) ? line.source : entry.defaultSource
             entry.acceptedSource = source
-            agg.acceptedBySource[source] += 1
+            agg.acceptedBySource[source] = (agg.acceptedBySource[source] ?? 0) + 1
+            const charCount = Number.isFinite(line.accLen) && line.accLen > 0
+              ? line.accLen
+              : (Number.isFinite(entry.len) && entry.len > 0 ? entry.len : 0)
+            agg.savedChars += charCount
           }
           if (line.event === 'accepted' || line.event === 'dismissed') markAggOfferShown(agg, entry, 'inferred')
         }
@@ -1228,6 +1236,11 @@ export function createResultsLog(options) {
     const recordingPaused = store.pausedSince !== null || store.recordingStateError === true || store.recordingStatePending === true
     const recordingGaps = recordingPaused || store.gaps.some(gap => gap[1] >= windowStart)
     const orphanCount = agg.orphanHashes.size
+    const kvDenom = callUsage.cacheRead + callUsage.nonCachedInput
+    const kvCacheHitRate = kvDenom > 0 ? Math.round((callUsage.cacheRead / kvDenom) * 1000) / 10 : null
+    const savedChars = agg.savedChars
+    const estimatedSavedMinutes = Math.round((savedChars / 180) * 10) / 10
+    const zeroCostAccepted = (agg.acceptedBySource.context ?? 0) + (agg.acceptedBySource.habit ?? 0) + (agg.acceptedBySource.pinned ?? 0)
     return {
       windowDays: days,
       generatedAt: now(),
@@ -1258,7 +1271,17 @@ export function createResultsLog(options) {
       callCount: agg.calls.size,
       callUsage,
       accepted: agg.outcomes.accepted,
-      acceptedBySource: { ...agg.acceptedBySource },
+      acceptedBySource: {
+        model: agg.acceptedBySource.model,
+        habit: agg.acceptedBySource.habit,
+        pinned: agg.acceptedBySource.pinned,
+        ...(agg.acceptedBySource.context > 0 ? { context: agg.acceptedBySource.context } : {}),
+      },
+      contextAccepted: agg.acceptedBySource.context,
+      zeroCostAccepted,
+      savedChars,
+      estimatedSavedMinutes,
+      kvCacheHitRate,
       dismissed: agg.outcomes.dismissed,
       overwritten: agg.outcomes.overwritten,
       expired: agg.outcomes.expired,

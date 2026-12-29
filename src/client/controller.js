@@ -1387,7 +1387,7 @@ export function createClientRuntime(options) {
   }
 
   /** Dispatch one predict request and validate the answer against this view. */
-  async function requestPrediction(trigger, env, retryCount = 0, attempt = 0) {
+  async function requestPrediction(trigger, env, retryCount = 0, attempt = 0, intent = '') {
     if (disposed) return
     if (peekAbort !== null) {
       peekAbort.abort()
@@ -1440,6 +1440,7 @@ export function createClientRuntime(options) {
         } }),
         trigger,
         ...(trigger === 'manual' && attempt > 0 ? { attempt } : {}),
+        ...(trigger === 'manual' && intent !== '' ? { intent } : {}),
       }, abort.signal, (Number(configStore.getSnapshot().config.timeoutMs) || DEFAULT_CONFIG.timeoutMs) + RPC_TIMEOUT_PREDICT_MARGIN_MS)
     } catch (error) {
       if (mySequence !== sequence || disposed) return
@@ -1579,7 +1580,7 @@ export function createClientRuntime(options) {
           endWithoutOffer({ ...INITIAL_ASSIST, status: 'unavailable', reason: result.reason, hintMs: result.retryAfterMs, sessionId: env.sessionId })
           return
         }
-        void requestPrediction(trigger, currentEnv, 1, attempt)
+        void requestPrediction(trigger, currentEnv, 1, attempt, intent)
       }, delay)
       timer?.unref?.()
       return
@@ -2329,15 +2330,28 @@ export function createClientRuntime(options) {
    * still allowed; only a turn whose suggestion was already accepted is closed.
    * A refusal goes to the notice store so the composer can say why.
    */
-  function predictNow() {
+  function predictNow(opts) {
     const env = latestEnv
     const sessionId = env !== null && env !== undefined && typeof env.sessionId === 'string' ? env.sessionId : ''
+    const requestedIntent = opts && typeof opts.intent === 'string' && ['continue', 'verify', 'explain', 'shorter'].includes(opts.intent)
+      ? opts.intent
+      : ''
     const currentAssist = assistStore.getSnapshot()
     const status = currentAssist.status
     const refuse = (reason) => {
       // A running request or a visible suggestion already answers the key press.
       if (status !== 'requesting' && status !== 'offered') setNotice({ kind: 'none', reason, sessionId, at: now() })
       return { ok: false, reason }
+    }
+    // Explicit intent steering from Candidate Deck 2.0 dispatches a steered manual prediction directly.
+    if (requestedIntent !== '' && env !== null && env.turnId !== '') {
+      const steerCheck = eligibility(env, { allowMatchedPrefix: true })
+      if (!steerCheck.ok) return refuse(steerCheck.reason)
+      const tkey = turnKeyOf(env)
+      const nextAttempt = servedManual.get(tkey) ?? 0
+      abortInflight()
+      void requestPrediction('manual', env, 0, nextAttempt, requestedIntent)
+      return { ok: true, local: false, intent: requestedIntent }
     }
     // During active prefix continuation, Alt+\ cycles locally through candidates matching the typed prefix.
     if (status === 'offered' && currentAssist.matchedPrefix !== '' && env !== null && env.draft === currentAssist.matchedPrefix) {
@@ -2760,6 +2774,30 @@ export function createClientRuntime(options) {
     })
   }
 
+  /** Remove one candidate from the active ring without killing the whole turn's offer (Deck 2.0). */
+  function dismissCandidate(index) {
+    const state = assistStore.getSnapshot()
+    if (state.status !== 'offered' || !Array.isArray(state.candidates) || !Number.isInteger(index) || index < 0 || index >= state.candidates.length) {
+      return false
+    }
+    if (state.candidates.length <= 1) {
+      return dismissCurrent(latestEnv)
+    }
+    const nextCandidates = state.candidates.filter((_, i) => i !== index)
+    const nextSources = Array.isArray(state.sources) ? state.sources.filter((_, i) => i !== index) : []
+    const nextIndex = state.candidateIndex >= nextCandidates.length
+      ? 0
+      : (state.candidateIndex > index ? state.candidateIndex - 1 : state.candidateIndex)
+    setAssist({
+      ...state,
+      text: nextCandidates[nextIndex],
+      candidates: nextCandidates,
+      sources: nextSources,
+      candidateIndex: nextIndex,
+    })
+    return true
+  }
+
   /** Esc / explicit dismiss for the current turn. */
   function dismissCurrent(env) {
     const state = assistStore.getSnapshot()
@@ -2975,6 +3013,7 @@ export function createClientRuntime(options) {
     markAccepted,
     markInsertRejected,
     dismissCurrent,
+    dismissCandidate,
     takeAnnouncement,
     noteShown,
     loadResults,

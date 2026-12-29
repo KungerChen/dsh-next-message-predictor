@@ -37,6 +37,7 @@ import {
   RESULT_OFFER,
   RESULT_STALE,
   RESULT_UNAVAILABLE,
+  SOURCE_CONTEXT,
   SOURCE_HABIT,
   SOURCE_PINNED,
   acceptedChoice,
@@ -48,6 +49,7 @@ import {
   validateTurnAnchor,
   validSessionVersion,
 } from '../shared/protocol.js'
+import { buildInstantCandidates, expandPinnedMacro } from './instant-candidates.js'
 import { normalizePhraseKey, parseCandidatesJson, parsePredictionJson, validateSuggestionText } from '../shared/output-validation.js'
 import { buildManualSuffix, buildSystemPrompt, estimateTokens, PROMPT_VERSION } from '../shared/prompt.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
@@ -665,6 +667,7 @@ export function createPredictorService(options) {
       providerMode(effective.config),
       request.sessionVersion?.pauseRevision ?? 0,
       request.sessionVersion?.turnRevision ?? 0,
+      request.intent ?? '',
     ].join('\u0000')
   }
 
@@ -722,8 +725,9 @@ export function createPredictorService(options) {
       : false
     const sid = request?.anchor?.sessionId
     const dismissCutoff = now() - DISMISS_MEMORY_TTL_MS
+    const rawDismissedList = (typeof sid === 'string' && sid !== '' ? (recentDismissedKeysBySession.get(sid) ?? []) : [])
     const localDismissedKeys = new Set(
-      (typeof sid === 'string' && sid !== '' ? (recentDismissedKeysBySession.get(sid) ?? []) : [])
+      rawDismissedList
         .filter((e) => e && typeof e.key === 'string' && typeof e.at === 'number' && e.at > dismissCutoff)
         .map((e) => e.key),
     )
@@ -770,10 +774,17 @@ export function createPredictorService(options) {
       for (const text of rankedHabits) add(text, SOURCE_HABIT)
     }
     const rawPinned = Array.isArray(config.pinnedPhrases) ? config.pinnedPhrases : []
+    // Expand dynamic context-variable macros (`{cmd}`, `{file}`, `{error}`), silently skipping unresolved macros.
+    const expandedPinned = []
+    for (const rawPhrase of rawPinned) {
+      if (typeof rawPhrase !== 'string') continue
+      const expanded = expandPinnedMacro(rawPhrase, ctx.contextEntities)
+      if (expanded !== '') expandedPinned.push(expanded)
+    }
     // Language-, workflow-, and dismissal-aware pinned phrase reranking (preserves user order in Chinese chats so English CLI pins like `npm run check` stay in place).
     const lang = ctx.conversationLanguage === 'en' ? 'en' : ctx.conversationLanguage === 'zh' ? 'zh' : ''
-    const rankedPinned = rawPinned.length > 1 && (lang === 'en' || needsTest || hasError || localDismissedKeys.size > 0)
-      ? rawPinned
+    const rankedPinned = expandedPinned.length > 1 && (lang === 'en' || needsTest || hasError || localDismissedKeys.size > 0)
+      ? expandedPinned
           .map((text, idx) => {
             if (typeof text !== 'string') return { text, idx, score: -100 }
             const hasCjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(text)
@@ -786,8 +797,26 @@ export function createPredictorService(options) {
           })
           .sort((a, b) => b.score - a.score || a.idx - b.idx)
           .map((entry) => entry.text)
-      : rawPinned
+      : expandedPinned
     for (const text of rankedPinned) add(text, SOURCE_PINNED)
+    // Zero-latency contextual instant follow-ups fill remaining slots behind explicit user habits & pins
+    // (and lead automatically when the user has no pins/habits), strictly redacted, safety-filtered & zero-send.
+    if (out.length < LOCAL_PHRASES_MAX && (ctx.evidenceStatus === 'readable' || ctx.contextEntities !== undefined)) {
+      const instantList = buildInstantCandidates({
+        constraints: ctx,
+        turnStats: ctx.turnStats,
+        entities: ctx.contextEntities,
+        openLoopTarget: ctx.openLoopTarget ?? '',
+        finalAssistantText,
+        conversationLanguage: ctx.conversationLanguage,
+        maxChars: config.maxSuggestionGraphemes,
+        maxCount: 3,
+      })
+      for (const text of instantList) {
+        if (localDismissedKeys.size > 0 && localDismissedKeys.has(normalizePhraseKey(text))) continue
+        add(text, SOURCE_CONTEXT)
+      }
+    }
     return out
   }
 
@@ -1176,7 +1205,7 @@ export function createPredictorService(options) {
     // Keep system prompt byte-invariant across auto & manual/multi-candidate calls for KV-cache hits;
     // carry multi-candidate JSON schema override in manualSuffix instead.
     const manualSuffix = request.trigger === 'manual'
-      ? buildManualSuffix(earlier, { candidates: candidateCount, formatOverride: candidateCount > 1, conversationLanguage })
+      ? buildManualSuffix(earlier, { candidates: candidateCount, formatOverride: candidateCount > 1, conversationLanguage, intent: request.intent })
       : ''
     const effectiveMaxOutput = Math.max(1, Number(preparedHandle?.config?.maxTokens ?? callConfig.maxOutputTokens) || 256)
     const targetInputTokens = Number(config.targetInputTokens) > 0 ? Number(config.targetInputTokens) : 0
@@ -1224,6 +1253,7 @@ export function createPredictorService(options) {
           conversationLanguage,
           activeConstraints: context.activeRestrictionsText ?? '',
           stateCue: context.stateCue ?? '',
+          intent: request.intent,
           predReasoningEffort: preparedHandle?.config?.reasoningEffort,
         })
         if (mp.ok) {
@@ -1506,6 +1536,8 @@ export function createPredictorService(options) {
         finalAssistantText,
         conversationLanguage: context.conversationLanguage,
         turnStats: context.turnStats,
+        contextEntities: context.contextEntities,
+        openLoopTarget: context.openLoopTarget,
       }
       if (parsed.suggestions.length === 0) {
         diagnostics.record('model-abstained', { elapsedMs })
@@ -1705,6 +1737,8 @@ export function createPredictorService(options) {
       finalAssistantText: context.messages.at(-1)?.text ?? '',
       conversationLanguage,
       turnStats: context.turnStats,
+      contextEntities: context.contextEntities,
+      openLoopTarget: context.openLoopTarget,
     }
     if (effectiveOutcome.kind === 'abstain') {
       diagnostics.count('abstains')

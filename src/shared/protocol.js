@@ -38,10 +38,16 @@ export const RESULT_UNAVAILABLE = 'unavailable'
  * pinned phrases. The last two are produced on this machine without a model call.
  */
 export const SOURCE_MODEL = 'model'
+export const SOURCE_CONTEXT = 'context'
 export const SOURCE_HABIT = 'habit'
 export const SOURCE_PINNED = 'pinned'
-export const LOCAL_SOURCES = Object.freeze([SOURCE_HABIT, SOURCE_PINNED])
-export const SUGGESTION_SOURCES = Object.freeze([SOURCE_MODEL, SOURCE_HABIT, SOURCE_PINNED])
+export const LOCAL_SOURCES = Object.freeze([SOURCE_CONTEXT, SOURCE_HABIT, SOURCE_PINNED])
+export const SUGGESTION_SOURCES = Object.freeze([SOURCE_MODEL, SOURCE_CONTEXT, SOURCE_HABIT, SOURCE_PINNED])
+/** Whitelisted steering intents for Candidate Deck 2.0 (tail-only prompt suffix, 100% KV-cache safe). */
+export const PREDICT_INTENTS = Object.freeze(['continue', 'verify', 'explain', 'shorter'])
+export function normalizePredictIntent(value) {
+  return typeof value === 'string' && PREDICT_INTENTS.includes(value) ? value : ''
+}
 /** Longest candidate ring the page accepts (model candidates + local phrases). */
 export const MAX_RING_ENTRIES = 20
 
@@ -158,6 +164,7 @@ export function validatePredictRequest(raw) {
       }),
       trigger: raw.trigger,
       attempt: raw.trigger === TRIGGER_MANUAL && Number.isInteger(raw.attempt) ? raw.attempt : 0,
+      ...(normalizePredictIntent(raw.intent) !== '' ? { intent: normalizePredictIntent(raw.intent) } : {}),
       ...(raw.cacheOnly === true ? { cacheOnly: true } : {}),
     },
   }

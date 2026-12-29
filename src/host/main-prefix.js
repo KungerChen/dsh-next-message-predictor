@@ -68,6 +68,7 @@ export function buildMainPrefixRequest(input) {
     conversationLanguage = 'zh',
     activeConstraints = '',
     stateCue = '',
+    intent,
     predReasoningEffort,
   } = input ?? {}
 
@@ -201,7 +202,7 @@ function findLastAssistant(derived) {
     return { ok: false, reason: 'prefix-ineligible:reasoning-mode-mismatch' }
   }
 
-  const tailText = buildTailPredictionPrompt({ maxChars: maxPromptChars, candidates, trigger, earlier, conversationLanguage, activeConstraints, stateCue })
+  const tailText = buildTailPredictionPrompt({ maxChars: maxPromptChars, candidates, trigger, earlier, conversationLanguage, activeConstraints, stateCue, intent })
   const tailMessage = { role: 'user', content: [{ type: 'text', text: tailText }] }
   const messages = [...derived, tailMessage]
   let system

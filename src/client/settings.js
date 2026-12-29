@@ -1455,6 +1455,28 @@ export function createSettingsComponent(react, runtime, t) {
           t('settings.pinnedAdd'),
         ),
       ),
+      h(
+        'div',
+        { 'data-nmp-setting': 'pinnedMacros', style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+        h('span', { style: { ...NMP_HINT_STYLE, fontSize: '11px' } }, t('settings.pinnedMacroHint')),
+        ['{cmd}', '{file}', '{error}'].map((token) =>
+          h('button', {
+            key: token,
+            type: 'button',
+            'data-nmp-macro': token,
+            disabled: busy,
+            onClick: () => setPinnedText((prev) => `${prev}${prev && !/\s$/u.test(prev) ? ' ' : ''}${token}`),
+            style: {
+              ...buttonStyle(busy),
+              height: '22px',
+              padding: '0 7px',
+              fontSize: '11px',
+              borderRadius: '999px',
+              fontFamily: 'var(--ds-font-family-code, monospace)',
+            },
+          }, `+ ${token}`),
+        ),
+      ),
       pinnedError !== '' ? h('div', { 'data-nmp-setting': 'pinnedError', role: 'alert', style: { ...NMP_HINT_STYLE, color: NMP_DANGER } }, pinnedError) : null,
       pinnedList.length === 0
         ? h('div', { 'data-nmp-setting': 'pinnedEmpty', style: NMP_HINT_STYLE }, t('settings.pinnedEmpty'))
@@ -1710,11 +1732,12 @@ export function createSettingsComponent(react, runtime, t) {
       ),
     )
 
-    // ── Card 5: results (last 7 days) + today's allowance ───────────────────
+    // ── Card 5: results (last 7 days) + Hero KPI tiles + 7-day bar chart + today's allowance ──
     const summary = results !== null && results.available === true && results.summary !== null && typeof results.summary === 'object'
       ? results.summary
       : null
     const resultRows = []
+    let resultHero = null
     let resultNote = ''
     if (summary !== null && Number(summary.requests) > 0) {
       const pct = (value) => (typeof value === 'number' ? `${value}%` : t('settings.noData'))
@@ -1723,10 +1746,71 @@ export function createSettingsComponent(react, runtime, t) {
       const totalOutput = days.reduce((sum, day) => sum + (Number(day.output) || 0), 0)
       const totalReasoning = days.reduce((sum, day) => sum + (Number(day.reasoning) || 0), 0)
       const totalCacheRead = Number(summary.callUsage?.cacheRead) || 0
+      const savedChars = Math.max(0, Number(summary.savedChars) || 0)
+      const savedMins = Number.isFinite(Number(summary.estimatedSavedMinutes)) ? Number(summary.estimatedSavedMinutes) : 0
+      const kpiTile = (key, label, value, sub) => h(
+        'div',
+        {
+          key,
+          'data-nmp-kpi': key,
+          style: {
+            flex: '1 1 110px',
+            minWidth: 0,
+            padding: '8px 10px',
+            borderRadius: '8px',
+            border: '1px solid var(--dsw-alias-border-l2)',
+            background: 'var(--dsw-alias-bg-layer-2, transparent)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '2px',
+          },
+        },
+        h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, label),
+        h('div', { style: { fontSize: '16px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)', lineHeight: '22px' } }, value),
+        sub ? h('div', { style: { fontSize: '10px', color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, sub) : null,
+      )
+      const maxDayReqs = Math.max(1, ...days.map((d) => Number(d.requests) || 0))
+      const dayBars = days.length > 0
+        ? h(
+            'div',
+            { 'data-nmp-day-chart': '', style: { display: 'flex', alignItems: 'flex-end', gap: '4px', height: '40px', padding: '6px 0 2px' } },
+            days.slice(-7).map((d) => {
+              const reqs = Number(d.requests) || 0
+              const pctH = reqs > 0 ? Math.max(12, Math.round((reqs / maxDayReqs) * 100)) : 4
+              const tip = `${d.day}: ${nmpNumber(reqs)} · ${t('settings.tokensIn')}${nmpNumber(Number(d.input) || 0)} / ${t('settings.tokensOut')}${nmpNumber(Number(d.output) || 0)}`
+              return h('div', {
+                key: d.day,
+                title: tip,
+                style: { flex: 1, height: '100%', display: 'flex', alignItems: 'flex-end' },
+              }, h('div', {
+                style: {
+                  width: '100%',
+                  height: `${pctH}%`,
+                  borderRadius: '3px 3px 1px 1px',
+                  background: reqs > 0 ? NMP_ACCENT : 'var(--dsw-alias-border-l2)',
+                  opacity: reqs > 0 ? 0.85 : 0.4,
+                },
+              }))
+            }),
+          )
+        : null
+      resultHero = h(
+        'div',
+        { 'data-nmp-telemetry-hero': '', style: { display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '6px' } },
+        h(
+          'div',
+          { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+          kpiTile('accept', t('settings.kpiAccept'), pct(summary.acceptRate), typeof summary.acceptedUnalteredRate === 'number' ? `${t('settings.kpiUnaltered')} ${summary.acceptedUnalteredRate}%` : ''),
+          kpiTile('kv', t('settings.kpiKvHit'), pct(summary.kvCacheHitRate), totalCacheRead > 0 ? `${t('settings.tokensCacheRead')}${nmpNumber(totalCacheRead)}` : ''),
+          kpiTile('latency', t('settings.kpiLatency'), nmpSeconds(summary.latencyP50, t('settings.unitSeconds')), `P95 ${nmpSeconds(summary.latencyP95, t('settings.unitSeconds'))}`),
+          kpiTile('saved', t('settings.kpiSaved'), `${nmpNumber(savedChars)}${t('settings.kpiChars')}`, savedMins > 0 ? `≈ ${savedMins} ${t('settings.kpiMin')}` : ''),
+        ),
+        dayBars,
+      )
       resultRows.push([t('settings.resultRequests'), `${nmpNumber(summary.requests)}${t('settings.unitTimes')}`])
       resultRows.push([t('settings.resultShown'), `${nmpNumber(summary.shown ?? 0)}${t('settings.unitItems')}`])
       // The rate covers the model's suggestions only; the user's own phrases taken are named apart.
-      const ownAccepted = (Number(summary.acceptedBySource?.habit) || 0) + (Number(summary.acceptedBySource?.pinned) || 0)
+      const ownAccepted = (Number(summary.acceptedBySource?.context) || 0) + (Number(summary.acceptedBySource?.habit) || 0) + (Number(summary.acceptedBySource?.pinned) || 0)
       resultRows.push([
         t('settings.resultAccepted'),
         `${nmpNumber(summary.accepted ?? 0)}${t('settings.unitItems')}${ownAccepted > 0 ? t('settings.resultAcceptedOwn').split('{n}').join(nmpNumber(ownAccepted)) : ''}${t('settings.resultAcceptedOf')}${pct(summary.acceptRate)}`,
@@ -1826,6 +1910,7 @@ export function createSettingsComponent(react, runtime, t) {
             style: buttonStyle(resultsBusy),
           }, t('settings.refresh')),
         ),
+        resultHero,
         resultNote !== '' ? h('div', { style: NMP_HINT_STYLE }, resultNote) : null,
         summary?.recordingPaused === true ? h('div', { style: { ...NMP_HINT_STYLE, color: NMP_WARNING } }, t('settings.recordingPaused')) : null,
         summary?.recordingGaps === true ? h('div', { style: { ...NMP_HINT_STYLE, color: NMP_WARNING } }, t('settings.recordingGaps')) : null,

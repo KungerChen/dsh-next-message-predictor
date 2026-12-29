@@ -758,6 +758,7 @@ export function createOverlayComponent(react, runtime, t) {
     const [partialModHeld, setPartialModHeld] = useState(false)
     const [hoverChunkIdx, setHoverChunkIdx] = useState(-1)
     const [deckOpen, setDeckOpen] = useState(false)
+    const [deckFilter, setDeckFilter] = useState('')
     const [deckRect, setDeckRect] = useState(null)
     const deckOpenRef = useRef(false)
     deckOpenRef.current = deckOpen
@@ -1451,7 +1452,10 @@ export function createOverlayComponent(react, runtime, t) {
         setPartialModHeld(false)
         setHoverChunkIdx(-1)
       }
-      if (!canOpenDeck) setDeckOpen(false)
+      if (!canOpenDeck) {
+        setDeckOpen(false)
+        setDeckFilter('')
+      }
     }, [showGhost, env?.focused, canOpenDeck, assist.suggestionId])
 
     useEffect(() => {
@@ -1574,7 +1578,13 @@ export function createOverlayComponent(react, runtime, t) {
     const sources = Array.isArray(assist.sources) ? assist.sources : []
     const currentSource = sources[assist.candidateIndex] ?? 'model'
     const ringHasLocal = sources.some((source) => source !== 'model')
-    const localHint = currentSource === 'habit' ? t('ghost.localHabit') : currentSource === 'pinned' ? t('ghost.localPinned') : ''
+    const localHint = currentSource === 'context'
+      ? t('ghost.localContext')
+      : currentSource === 'habit'
+        ? t('ghost.localHabit')
+        : currentSource === 'pinned'
+          ? t('ghost.localPinned')
+          : ''
     const parsedShortcutObj = parseShortcut(configState.config.predictShortcut)
     const canReverseShortcut = parsedShortcutObj !== null && parsedShortcutObj.shift !== true
     const anotherBase = !anotherAvailable
@@ -2181,9 +2191,29 @@ export function createOverlayComponent(react, runtime, t) {
         )
       : null
 
-    const deckRowIndices = isContinuation
+    const baseDeckIndices = isContinuation
       ? continuationMatchList
       : assist.candidates.map((_, idx) => idx)
+    const trimmedDeckFilter = deckFilter.trim().toLowerCase()
+    const deckRowIndices = trimmedDeckFilter === ''
+      ? baseDeckIndices
+      : baseDeckIndices.filter((idx) => (assist.candidates[idx] ?? '').toLowerCase().includes(trimmedDeckFilter))
+    const renderFilteredText = (text) => {
+      if (trimmedDeckFilter === '') return text
+      const pos = text.toLowerCase().indexOf(trimmedDeckFilter)
+      if (pos < 0) return text
+      return [
+        text.slice(0, pos),
+        h('mark', { key: 'hl', style: { background: 'var(--dsw-alias-accent-primary-soft, rgba(77,107,254,0.22))', color: 'inherit', borderRadius: '2px', padding: '0 1px' } }, text.slice(pos, pos + trimmedDeckFilter.length)),
+        text.slice(pos + trimmedDeckFilter.length),
+      ]
+    }
+    const DECK_INTENTS = [
+      ['continue', 'ghost.intentContinue'],
+      ['verify', 'ghost.intentVerify'],
+      ['explain', 'ghost.intentExplain'],
+      ['shorter', 'ghost.intentShorter'],
+    ]
 
     const candidateDeckPopover = deckOpen && canOpenDeck && deckRect !== null
       ? h(
@@ -2259,11 +2289,77 @@ export function createOverlayComponent(react, runtime, t) {
               zIndex: 9999,
             },
           },
+          env?.turnId ? h('div', {
+            'data-nmp-intent-bar': '',
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '2px 4px 4px',
+              borderBottom: '1px solid var(--dsw-alias-border-l2)',
+              flexWrap: 'wrap',
+            },
+          }, DECK_INTENTS.map(([intentId, labelKey]) =>
+            h('button', {
+              key: intentId,
+              type: 'button',
+              'data-nmp-intent': intentId,
+              tabIndex: -1,
+              onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
+              onClick: (event) => {
+                event.stopPropagation()
+                setDeckOpen(false)
+                setDeckFilter('')
+                runtime.predictNow({ intent: intentId })
+              },
+              style: {
+                flex: 'none',
+                border: '1px solid var(--dsw-alias-border-l2)',
+                borderRadius: '999px',
+                background: 'var(--dsw-alias-bg-layer-2, transparent)',
+                color: 'var(--dsw-alias-label-secondary)',
+                font: 'inherit',
+                fontSize: '10px',
+                lineHeight: '16px',
+                padding: '0 7px',
+                cursor: 'pointer',
+              },
+            }, t(labelKey)),
+          )) : null,
+          assist.candidates.length >= 2 ? h('input', {
+            type: 'text',
+            'data-nmp-deck-filter': '',
+            value: deckFilter,
+            placeholder: t('ghost.deckFilterPlaceholder'),
+            'aria-label': t('ghost.deckFilterPlaceholder'),
+            onMouseDown: (event) => event.stopPropagation(),
+            onClick: (event) => event.stopPropagation(),
+            onChange: (event) => setDeckFilter(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Escape') {
+                event.stopPropagation()
+                if (deckFilter !== '') setDeckFilter('')
+                else setDeckOpen(false)
+              }
+            },
+            style: {
+              width: '100%',
+              boxSizing: 'border-box',
+              padding: '3px 6px',
+              borderRadius: '5px',
+              border: '1px solid var(--dsw-alias-border-l2)',
+              background: 'transparent',
+              color: 'var(--dsw-alias-label-primary)',
+              font: 'inherit',
+              fontSize: '11px',
+              outline: 'none',
+            },
+          }) : null,
           deckRowIndices.map((idx, rowNum) => {
             const candText = assist.candidates[idx]
             const active = idx === assist.candidateIndex
             const src = sources[idx] ?? 'model'
-            const srcHint = src === 'habit' ? t('ghost.localHabit') : src === 'pinned' ? t('ghost.localPinned') : ''
+            const srcHint = src === 'context' ? t('ghost.localContext') : src === 'habit' ? t('ghost.localHabit') : src === 'pinned' ? t('ghost.localPinned') : ''
             const remainingForRow = isContinuation ? candText.slice(draft.length) : candText
             const rowChunks = active && partialModHeld && env?.focused
               ? nmpSplitPartialChunks(remainingForRow, 12)
@@ -2299,6 +2395,7 @@ export function createOverlayComponent(react, runtime, t) {
                     return
                   }
                   setDeckOpen(false)
+                  setDeckFilter('')
                   const latestAssist = syncVisibleRefFromStore()
                   adopt(undefined, latestAssist, true)
                 },
@@ -2336,13 +2433,36 @@ export function createOverlayComponent(react, runtime, t) {
                       h('span', { key: 'pf', style: { opacity: 0.55 } }, candText.slice(0, draft.length)),
                       rowChunks !== null
                         ? renderInteractiveChunks(rowChunks, remainingForRow, () => setDeckOpen(false))
-                        : remainingForRow,
+                        : renderFilteredText(remainingForRow),
                     ]
                   : rowChunks !== null
                     ? renderInteractiveChunks(rowChunks, candText, () => setDeckOpen(false))
-                    : candText,
+                    : renderFilteredText(candText),
               ),
               src !== 'model' ? nmpSourceMark(h, src, srcHint) : null,
+              assist.candidates.length > 1
+                ? h('span', {
+                    role: 'button',
+                    'data-nmp-deck-dismiss': String(idx),
+                    title: t('ghost.dismissOne'),
+                    'aria-label': t('ghost.dismissOne'),
+                    onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
+                    onClick: (event) => {
+                      event.stopPropagation()
+                      if (runtime.dismissCandidate?.(idx)) syncVisibleRefFromStore()
+                    },
+                    style: {
+                      flex: 'none',
+                      padding: '0 3px',
+                      fontSize: '11px',
+                      lineHeight: '16px',
+                      borderRadius: '4px',
+                      color: 'var(--dsw-alias-label-tertiary)',
+                      opacity: active ? 0.85 : 0.45,
+                      cursor: 'pointer',
+                    },
+                  }, '×')
+                : null,
             )
           }),
           h('div', {
@@ -2496,7 +2616,7 @@ export function createSessionPauseComponent(react, runtime, t) {
  * For a model candidate the slot stays, invisible, so the chip keeps its width.
  */
 function nmpSourceMark(h, source, label) {
-  const local = source === 'habit' || source === 'pinned'
+  const local = source === 'context' || source === 'habit' || source === 'pinned'
   return h(
     'span',
     {
@@ -2507,9 +2627,11 @@ function nmpSourceMark(h, source, label) {
     h(
       'svg',
       { width: 11, height: 11, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', focusable: 'false' },
-      source === 'pinned'
-        ? h('path', { d: 'M6 2.5h4M7 2.5v4L4.5 9h7L9 6.5v-4M8 9v4.5' })
-        : h('path', { d: 'M3 8a5 5 0 0 1 8.6-3.5M13 8a5 5 0 0 1-8.6 3.5M11.8 2.2v2.5H9.3M4.2 13.8v-2.5h2.5' }),
+      source === 'context'
+        ? h('path', { d: 'M9 1.5L3.5 9H8l-1 5.5L12.5 7H8l1-5.5z' })
+        : source === 'pinned'
+          ? h('path', { d: 'M6 2.5h4M7 2.5v4L4.5 9h7L9 6.5v-4M8 9v4.5' })
+          : h('path', { d: 'M3 8a5 5 0 0 1 8.6-3.5M13 8a5 5 0 0 1-8.6 3.5M11.8 2.2v2.5H9.3M4.2 13.8v-2.5h2.5' }),
     ),
   )
 }
