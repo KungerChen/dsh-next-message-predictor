@@ -1096,8 +1096,18 @@ export function createClientRuntime(options) {
     return { sessionId: env.sessionId, ...(anchor === undefined ? {} : { anchor }) }
   }
 
-  function queryKey(query) {
-    return query === null ? '' : JSON.stringify(query)
+  function sameSessionQuery(a, b) {
+    if (a === b) return true
+    if (a === null || b === null) return false
+    if (a.sessionId !== b.sessionId) return false
+    const aa = a.anchor
+    const ba = b.anchor
+    if (aa === ba) return true
+    if (aa === undefined || ba === undefined) return false
+    return aa.turnId === ba.turnId &&
+      aa.completedEventSeq === ba.completedEventSeq &&
+      aa.contextRevision === ba.contextRevision &&
+      aa.branchEpoch === ba.branchEpoch
   }
 
   function sessionStateReason(env, opts) {
@@ -1105,7 +1115,7 @@ export function createClientRuntime(options) {
     const state = sessionStore.getSnapshot()
     const staleThreshold = sessionRead !== null ? SESSION_FRESH_MS * 2 : SESSION_FRESH_MS
     if (state.sessionId !== env.sessionId || state.pending || !state.available ||
-      queryKey(sessionQuery) !== queryKey(stateQueryFor(env)) || now() - lastSessionCheckAt > staleThreshold) {
+      !sameSessionQuery(sessionQuery, stateQueryFor(env)) || now() - lastSessionCheckAt > staleThreshold) {
       return state.reason || 'session-state-unavailable'
     }
     if (state.paused) return 'session-paused'
@@ -1189,23 +1199,26 @@ export function createClientRuntime(options) {
     const next = { ...value, available: true, pauseAvailable: true, pending: false, reason: '' }
     knownSessionSnapshot = { query, value }
     lastSessionCheckAt = now()
-    if (!previous.available || !previous.pauseAvailable || previous.pending || previous.reason || !sameSessionVersion(previous, next) ||
-      previous.paused !== next.paused || previous.terminal !== next.terminal) sessionStore.set(() => next)
+    const sessionStateChanged = !previous.available || !previous.pauseAvailable || previous.pending || previous.reason ||
+      !sameSessionVersion(previous, next) || previous.paused !== next.paused || previous.terminal !== next.terminal
+    if (sessionStateChanged) sessionStore.set(() => next)
     const active = assistStore.getSnapshot()
     if (value.paused) offersBySession.delete(query.sessionId)
     const keepLocalUndo = !pauseChanged && !value.paused && active.status === 'offered' &&
       active.suggestionId.startsWith('local-undo:') &&
       active.sessionVersion?.hostId === value.hostId &&
       active.sessionVersion?.pauseRevision === value.pauseRevision
+    let workInvalidated = false
     if (!keepLocalUndo && (pauseChanged || (value.paused && active.status !== 'paused') || terminalChanged ||
       (value.terminal === 'accepted' && active.status === 'offered') ||
       (value.terminal === 'dismissed' && active.status === 'offered' && !sameSessionVersion(active.sessionVersion, value)))) {
       const currentTurnKey = latestEnv !== null ? turnKeyOf(latestEnv) : ''
       if (pauseChanged || value.paused || !terminalChanged || active.status !== value.terminal || active.turnKey !== currentTurnKey) {
         invalidateSessionWork(query.sessionId, pauseChanged || value.paused, value)
+        workInvalidated = true
       }
     }
-    if (latestEnv !== null) sync(latestEnv)
+    if (latestEnv !== null && (sessionStateChanged || workInvalidated || active.status === 'waiting')) sync(latestEnv)
     return true
   }
 
@@ -1246,7 +1259,7 @@ export function createClientRuntime(options) {
       return
     }
     const query = stateQueryFor(env)
-    if (queryKey(query) !== queryKey(sessionQuery)) {
+    if (!sameSessionQuery(query, sessionQuery)) {
       cancelSessionRead()
       if (sessionQuery?.sessionId !== query.sessionId) {
         stopSessionTracking()
@@ -1339,6 +1352,11 @@ export function createClientRuntime(options) {
       configRevision: configStore.getSnapshot().revision,
     })
     const delay = Math.max(0, Number(configStore.getSnapshot().config.triggerDelayMs) || 0)
+    // Overlap session.state RTT with triggerDelayMs instead of waiting sequentially after session.state returns.
+    const elapsedSinceIdle = completionArm !== null && completionArm.turnKey === tkey && typeof completionArm.idleAt === 'number'
+      ? Math.max(0, now() - completionArm.idleAt)
+      : 0
+    const remainingDelay = Math.max(0, delay - elapsedSinceIdle)
     timer = setTimeout(() => {
       timer = undefined
       const current = latestEnv
@@ -1361,7 +1379,7 @@ export function createClientRuntime(options) {
         return
       }
       void requestPrediction('auto', current)
-    }, delay)
+    }, remainingDelay)
   }
 
   function makeRequestId() {
@@ -2880,6 +2898,21 @@ export function createClientRuntime(options) {
     stopSessionTracking()
     sessionHabitsBySession.clear()
     localPhraseRecency.clear()
+    opportunities.clear()
+    pendingBySession.clear()
+    offersBySession.clear()
+    suspendedOffers.clear()
+    runningSessions.clear()
+    cachePeekedAnchors.clear()
+    backgroundRequestedAnchors.clear()
+    invalidatedAnchors.clear()
+    reportedOutcomes.clear()
+    servedAuto.clear()
+    servedManual.clear()
+    suppressedTurns.clear()
+    dismissedTurns.clear()
+    acceptedTurns.clear()
+    announced.clear()
     lastAcceptedOffer = null
   }
 

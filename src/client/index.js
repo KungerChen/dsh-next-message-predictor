@@ -129,7 +129,7 @@ function createClient(react) {
           if (typeof document !== 'undefined' && document.hidden) return
           if (runtime.configStore.getSnapshot().config.language !== LANGUAGE_AUTO) return
           check()
-        }, 2000)
+        }, 10000)
         return () => {
           unsubscribe()
           clearInterval(timer)
@@ -149,20 +149,33 @@ function createClient(react) {
           else runtime.clearConflict()
         }
         detect()
+        const onFocusCheck = () => {
+          if (runtime.configStore.getSnapshot().config.enabled !== true) return
+          detect()
+        }
+        window.addEventListener('focus', onFocusCheck)
         const timer = setInterval(() => {
           if (typeof document !== 'undefined' && document.hidden) return
           if (runtime.configStore.getSnapshot().config.enabled !== true) return
           detect()
-        }, 2000)
-        return () => clearInterval(timer)
+        }, 15000)
+        return () => {
+          window.removeEventListener('focus', onFocusCheck)
+          clearInterval(timer)
+        }
       }, 'next-message-predictor: conflict detection')
 
       // Page-level signals only: focus/blur and tab visibility change whether a
       // suggestion may be painted. Composer-scoped observers live in the overlay.
       ctx.effect(() => {
         let lastFocusStatusAt = 0
+        const RELEVANT_FOCUS_SEL = '[data-composer-card],[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[data-trigger-menu]'
+        const isRelevantFocusTarget = (el) =>
+          el !== null && el !== undefined && typeof el.closest === 'function' && el.closest(RELEVANT_FOCUS_SEL) !== null
         const bump = () => runtime.noteDomMutation()
-        const onFocusIn = () => bump()
+        const onFocusIn = (event) => {
+          if (isRelevantFocusTarget(event?.target) || isRelevantFocusTarget(event?.relatedTarget)) bump()
+        }
         const activate = () => {
           bump()
           if (pageVisible() && pageFocused()) {

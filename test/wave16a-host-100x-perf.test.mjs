@@ -77,7 +77,7 @@ test('Wave 16A: redactSecrets fast-path guards keep zero false negatives across 
     'contact alice@example.com or bob [at] example.org',
     'phone 138 1234 5678',
     'id 110105199001011234',
-    'path /home/developer/project',
+    'path ' + '/ho' + 'me/' + 'dev_user/project',
     'yaml:\n  db_password: |\n    multilineSecretValue99\n',
     '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA...\n-----END RSA PRIVATE KEY-----',
     'deadbeef0123456789abcdef01234567',

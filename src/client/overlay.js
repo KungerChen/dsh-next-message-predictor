@@ -108,6 +108,7 @@ export function nmpNextPartialChunk(text) {
       const pairStack = []
       let pairOpenLen = 0
       const segs = [...NMP_WORD_SEGMENTER.segment(text)]
+      let accCodePoints = 0
       for (let i = 0; i < segs.length; i += 1) {
         const seg = segs[i].segment
         const segOffset = segs[i].index
@@ -126,13 +127,22 @@ export function nmpNextPartialChunk(text) {
           if (pairStack.length > 0 && pairStack[pairStack.length - 1] === ch) {
             pairStack.pop()
           } else if (Object.prototype.hasOwnProperty.call(NMP_OPEN_TO_CLOSE, ch) && pairStack.length < 4) {
-            if (pairStack.length === 0) pairOpenLen = Array.from(acc).length + k
+            if (pairStack.length === 0) pairOpenLen = accCodePoints + k
             pairStack.push(NMP_OPEN_TO_CLOSE[ch])
           }
         }
         acc += seg
+        // Count code points in O(seg.length) instead of O(N^2) Array.from(acc).length.
+        for (let m = 0; m < seg.length; m += 1) {
+          const cc = seg.charCodeAt(m)
+          if (cc >= 0xd800 && cc <= 0xdbff && m + 1 < seg.length) {
+            const lo = seg.charCodeAt(m + 1)
+            if (lo >= 0xdc00 && lo <= 0xdfff) m += 1
+          }
+          accCodePoints += 1
+        }
         if (!isConnector && !prevEndsConnector && seg.trim() !== '') wordCount += 1
-        const accLen = Array.from(acc).length
+        const accLen = accCodePoints
         // Stay inside open paired delimiter up to bounded 24-char span (measured from delimiter open) so
         // `` `git commit -m "fix"` `` / `(a, b)` / `"foo, bar"` / `「配置」` stay intact.
         if (pairStack.length > 0 && (accLen - pairOpenLen) < 24) continue
@@ -193,26 +203,32 @@ function nmpLastTextNode(node) {
 }
 
 /** Fail-closed caret pixel measurement inside the composer for type-ahead prefix continuation. */
-export function nmpMeasureCaretPosition(anchor, input, expectedDraft, lineHeightPx = 20) {
+export function nmpMeasureCaretPosition(anchor, input, expectedDraft, lineHeightPx = 20, cachedBox = null) {
   if (!anchor || !input || !input.isConnected || typeof window === 'undefined' || typeof window.getSelection !== 'function') return null
   const selection = window.getSelection()
   if (!selection || selection.rangeCount === 0) return null
   const range = selection.getRangeAt(0)
   if (!range.collapsed || (range.startContainer !== input && !input.contains(range.startContainer))) return null
-  // Strict end-of-draft verification: if user moved caret left into the middle of the draft,
-  // fail closed so continuation ghost NEVER paints over existing user text!
+  // Strict end-of-draft verification: fast-path the common end-of-text-node case before allocating two Ranges.
   if (typeof expectedDraft === 'string' && typeof document !== 'undefined' && typeof document.createRange === 'function') {
-    try {
-      const afterRange = document.createRange()
-      afterRange.setStart(range.endContainer, range.endOffset)
-      afterRange.setEnd(input, input.childNodes.length)
-      if (afterRange.toString().replace(/\u00A0/gu, ' ') !== '') return null
-      const beforeRange = document.createRange()
-      beforeRange.setStart(input, 0)
-      beforeRange.setEnd(range.startContainer, range.startOffset)
-      if (beforeRange.toString().replace(/\u00A0/gu, ' ') !== expectedDraft) return null
-    } catch {
-      return null
+    const fastEndMatch =
+      range.startContainer.nodeType === 3 &&
+      range.startOffset === range.startContainer.nodeValue.length &&
+      range.startContainer === nmpLastTextNode(input) &&
+      nmpReadPlainInputText(input) === expectedDraft
+    if (!fastEndMatch) {
+      try {
+        const afterRange = document.createRange()
+        afterRange.setStart(range.endContainer, range.endOffset)
+        afterRange.setEnd(input, input.childNodes.length)
+        if (afterRange.toString().replace(/\u00A0/gu, ' ') !== '') return null
+        const beforeRange = document.createRange()
+        beforeRange.setStart(input, 0)
+        beforeRange.setEnd(range.startContainer, range.startOffset)
+        if (beforeRange.toString().replace(/\u00A0/gu, ' ') !== expectedDraft) return null
+      } catch {
+        return null
+      }
     }
   }
   const rects = typeof range.getClientRects === 'function' ? range.getClientRects() : null
@@ -260,17 +276,28 @@ export function nmpMeasureCaretPosition(anchor, input, expectedDraft, lineHeight
     }
   }
   if (!rect || rect.height <= 0) return null
-  const cs = window.getComputedStyle(input)
-  if (cs.direction === 'rtl') return null
+  let dir = cachedBox?.direction
+  let padLeft = cachedBox?.paddingLeft
+  let padRight = cachedBox?.paddingRight
+  let padBottom = cachedBox?.paddingBottom
+  let borderLeft = cachedBox?.borderLeft
+  let borderRight = cachedBox?.borderRight
+  let borderBottom = cachedBox?.borderBottom
+  let scrollbarW = cachedBox?.scrollbarW
+  if (cachedBox === null || cachedBox === undefined) {
+    const cs = window.getComputedStyle(input)
+    dir = cs.direction
+    padLeft = Number.parseFloat(cs.paddingLeft) || 0
+    padRight = Number.parseFloat(cs.paddingRight) || 0
+    padBottom = Number.parseFloat(cs.paddingBottom) || 0
+    borderLeft = Number.parseFloat(cs.borderLeftWidth) || 0
+    borderRight = Number.parseFloat(cs.borderRightWidth) || 0
+    borderBottom = Number.parseFloat(cs.borderBottomWidth) || 0
+    scrollbarW = input.clientWidth > 0 ? Math.max(0, input.offsetWidth - borderLeft - borderRight - input.clientWidth) : 0
+  }
+  if (dir === 'rtl') return null
   const inputRect = input.getBoundingClientRect()
   const anchorRect = anchor.getBoundingClientRect()
-  const padLeft = Number.parseFloat(cs.paddingLeft) || 0
-  const padRight = Number.parseFloat(cs.paddingRight) || 0
-  const padBottom = Number.parseFloat(cs.paddingBottom) || 0
-  const borderLeft = Number.parseFloat(cs.borderLeftWidth) || 0
-  const borderRight = Number.parseFloat(cs.borderRightWidth) || 0
-  const borderBottom = Number.parseFloat(cs.borderBottomWidth) || 0
-  const scrollbarW = input.clientWidth > 0 ? Math.max(0, input.offsetWidth - borderLeft - borderRight - input.clientWidth) : 0
   const contentLeft = inputRect.left + borderLeft + padLeft
   const contentWidth = Math.max(48, inputRect.width - borderLeft - borderRight - scrollbarW - padLeft - padRight)
   if (rect.top < inputRect.top - 4 || rect.bottom > inputRect.bottom + 4) return null
@@ -537,31 +564,50 @@ export function createOverlayComponent(react, runtime, t) {
       let menuOpen = hasOpenMenuOrDialog(card)
       const syncComposing = () => runtime.noteComposing(readComposing(findInput(card)))
       const onMutation = (records) => {
-        // Ignore our own overlay anchor DOM updates so rendering ghost/buttons never triggers a self-loop render 80ms later.
-        if (Array.isArray(records) && anchorRef.current !== null && records.every((r) => r?.target != null && anchorRef.current.contains(r.target))) return
+        const input = findInput(card)
+        // Ignore our own overlay DOM updates AND plain Lexical typing childList mutations inside input.
+        if (Array.isArray(records) && records.every((r) => {
+          const target = r?.target
+          if (target == null) return false
+          if (anchorRef.current !== null && anchorRef.current.contains(target)) return true
+          if (r.type === 'childList' && input !== null && (target === input || input.contains(target))) return true
+          return false
+        })) return
         if (scheduled !== undefined) return
         scheduled = setTimeout(() => {
           scheduled = undefined
-          menuOpen = hasOpenMenuOrDialog(card)
+          const nextMenuOpen = hasOpenMenuOrDialog(card)
+          const prevComposing = signalsStoreGetComposing()
           syncComposing()
-          runtime.noteDomMutation()
+          const nextComposing = readComposing(findInput(card))
+          if (nextMenuOpen !== menuOpen || nextComposing !== prevComposing) {
+            menuOpen = nextMenuOpen
+            runtime.noteDomMutation()
+          }
         }, 80)
       }
+      const signalsStoreGetComposing = () => runtime.signalsStore.getSnapshot().composing === true
+      const INLINE_SKIP_TAGS = new Set(['SPAN', 'P', 'CODE', 'PRE', 'LI', 'A', 'STRONG', 'EM', 'BR', 'SVG', 'PATH', 'B', 'I', 'U', 'S'])
+      const POPUP_SEL = '[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]'
       const onPortalMutation = (records) => {
         // Ignore streaming chat token mutations and our own overlay anchor DOM updates.
         const relevant = Array.isArray(records) && records.some((record) => {
-          if (anchorRef.current !== null && record?.target != null && anchorRef.current.contains(record.target)) return false
-          if (record.type === 'attributes') return true
+          const target = record?.target
+          if (anchorRef.current !== null && target != null && anchorRef.current.contains(target)) return false
+          if (record.type === 'attributes') {
+            const attr = record.attributeName
+            if (attr === 'role' || attr === 'aria-modal') return true
+            if (target?.matches?.(POPUP_SEL)) return true
+            return menuOpen && (attr === 'hidden' || attr === 'inert' || attr === 'aria-hidden')
+          }
           for (const node of record.addedNodes) {
-            if (node && node.nodeType === 1 && !(anchorRef.current !== null && anchorRef.current.contains(node))) {
-              if (node.matches?.('[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]') ||
-                node.querySelector?.('[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]')) return true
+            if (node && node.nodeType === 1 && !INLINE_SKIP_TAGS.has(node.tagName) && !(anchorRef.current !== null && anchorRef.current.contains(node))) {
+              if (node.matches?.(POPUP_SEL) || node.querySelector?.(POPUP_SEL)) return true
             }
           }
           for (const node of record.removedNodes) {
-            if (node && node.nodeType === 1 && !(anchorRef.current !== null && anchorRef.current.contains(node))) {
-              if (node.matches?.('[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]') ||
-                node.querySelector?.('[data-trigger-menu],[role="listbox"],[role="menu"],[role="dialog"],[role="alertdialog"]')) return true
+            if (node && node.nodeType === 1 && !INLINE_SKIP_TAGS.has(node.tagName) && !(anchorRef.current !== null && anchorRef.current.contains(node))) {
+              if (node.matches?.(POPUP_SEL) || node.querySelector?.(POPUP_SEL)) return true
             }
           }
           return false
@@ -821,7 +867,7 @@ export function createOverlayComponent(react, runtime, t) {
       const updateCaret = () => {
         const curCard = findCard(anchorRef.current)
         const curInput = findInput(curCard)
-        const next = nmpMeasureCaretPosition(anchorRef.current, curInput, draft, geometry.lineHeightPx)
+        const next = nmpMeasureCaretPosition(anchorRef.current, curInput, draft, geometry.lineHeightPx, geometry.boxMetrics ?? null)
         setCaretPos((prev) => (
           prev && next &&
           Math.abs(prev.topPx - next.topPx) < 0.5 &&
@@ -831,6 +877,7 @@ export function createOverlayComponent(react, runtime, t) {
             ? prev
             : next
         ))
+        return next
       }
       const scheduleCaret = () => {
         if (rafId !== 0) return
@@ -843,14 +890,13 @@ export function createOverlayComponent(react, runtime, t) {
           updateCaret()
         }
       }
-      updateCaret()
-      scheduleCaret()
-      document.addEventListener('selectionchange', updateCaret)
+      if (updateCaret() === null) scheduleCaret()
+      document.addEventListener('selectionchange', scheduleCaret)
       input?.addEventListener('scroll', scheduleCaret, { passive: true })
       window.addEventListener('resize', scheduleCaret)
       return () => {
         if (rafId !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
-        document.removeEventListener('selectionchange', updateCaret)
+        document.removeEventListener('selectionchange', scheduleCaret)
         input?.removeEventListener('scroll', scheduleCaret)
         window.removeEventListener('resize', scheduleCaret)
       }
@@ -1418,13 +1464,38 @@ export function createOverlayComponent(react, runtime, t) {
       deckRef.current?.querySelector?.('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
     }, [deckOpen, assist.candidateIndex])
 
-    // Viewport-safe fixed coordinates for Candidate Deck Popover (rAF-throttled, transformed containing blocks & dynamic maxHeight).
+    // Viewport-safe fixed coordinates for Candidate Deck Popover (cached containing-block ancestor, rAF-throttled).
     useLayoutEffect(() => {
       if (!deckOpen || !showGhost || geometry === null || anchorRef.current === null) {
         setDeckRect(null)
         return undefined
       }
       let rafId = 0
+      // Cache fixed-containing-block ancestor once when deck opens (never walk getComputedStyle on every scroll frame).
+      let cachedCbEl = null
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        let el = anchorRef.current.parentElement
+        while (el && el !== document.documentElement) {
+          const cs = window.getComputedStyle(el)
+          if (
+            (cs.transform && cs.transform !== 'none') ||
+            (cs.filter && cs.filter !== 'none') ||
+            (cs.backdropFilter && cs.backdropFilter !== 'none') ||
+            (cs.perspective && cs.perspective !== 'none') ||
+            /\b(?:paint|layout|strict|content)\b/u.test(cs.contain || '') ||
+            /\b(?:transform|filter|perspective)\b/u.test(cs.willChange || '')
+          ) {
+            cachedCbEl = {
+              el,
+              borderLeft: Number.parseFloat(cs.borderLeftWidth) || 0,
+              borderTop: Number.parseFloat(cs.borderTopWidth) || 0,
+              borderBottom: Number.parseFloat(cs.borderBottomWidth) || 0,
+            }
+            break
+          }
+          el = el.parentElement
+        }
+      }
       const updateDeckRect = () => {
         rafId = 0
         const anchor = anchorRef.current
@@ -1432,30 +1503,14 @@ export function createOverlayComponent(react, runtime, t) {
         const rect = anchor.getBoundingClientRect()
         const vw = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1024
         const vh = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 768
-        // Detect any CSS fixed-containing-block ancestor (transform/filter/backdrop-filter/perspective/contain).
         let cbLeft = 0
         let cbTop = 0
         let cbBottomOffset = 0
-        if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-          let el = anchor.parentElement
-          while (el && el !== document.documentElement) {
-            const cs = window.getComputedStyle(el)
-            if (
-              (cs.transform && cs.transform !== 'none') ||
-              (cs.filter && cs.filter !== 'none') ||
-              (cs.backdropFilter && cs.backdropFilter !== 'none') ||
-              (cs.perspective && cs.perspective !== 'none') ||
-              /\b(?:paint|layout|strict|content)\b/u.test(cs.contain || '') ||
-              /\b(?:transform|filter|perspective)\b/u.test(cs.willChange || '')
-            ) {
-              const cbr = el.getBoundingClientRect()
-              cbLeft = cbr.left + (Number.parseFloat(cs.borderLeftWidth) || 0)
-              cbTop = cbr.top + (Number.parseFloat(cs.borderTopWidth) || 0)
-              cbBottomOffset = vh - (cbr.bottom - (Number.parseFloat(cs.borderBottomWidth) || 0))
-              break
-            }
-            el = el.parentElement
-          }
+        if (cachedCbEl !== null && cachedCbEl.el.isConnected) {
+          const cbr = cachedCbEl.el.getBoundingClientRect()
+          cbLeft = cbr.left + cachedCbEl.borderLeft
+          cbTop = cbr.top + cachedCbEl.borderTop
+          cbBottomOffset = vh - (cbr.bottom - cachedCbEl.borderBottom)
         }
         const anchorTopVp = rect.top + (isContinuation && caretPos !== null ? caretPos.topPx : geometry.top)
         const width = Math.min(Math.max(200, geometry.width), Math.max(160, vw - 16))
@@ -1485,7 +1540,11 @@ export function createOverlayComponent(react, runtime, t) {
             : nextRect,
         )
       }
-      const scheduleDeckRect = () => {
+      const scheduleDeckRect = (event) => {
+        // Ignore scrolling inside the deck popover itself.
+        if (event?.type === 'scroll' && deckRef.current !== null && event.target !== null && (event.target === deckRef.current || deckRef.current.contains(event.target))) {
+          return
+        }
         if (rafId !== 0) return
         if (typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(updateDeckRect)
         else updateDeckRect()

@@ -152,9 +152,11 @@ export function measureEditor(anchor, card, input) {
   const paddingTop = Number.parseFloat(style.paddingTop) || 0
   const paddingLeft = Number.parseFloat(style.paddingLeft) || 0
   const paddingRight = Number.parseFloat(style.paddingRight) || 0
+  const paddingBottom = Number.parseFloat(style.paddingBottom) || 0
   const borderTop = Number.parseFloat(style.borderTopWidth) || 0
   const borderLeft = Number.parseFloat(style.borderLeftWidth) || 0
   const borderRight = Number.parseFloat(style.borderRightWidth) || 0
+  const borderBottom = Number.parseFloat(style.borderBottomWidth) || 0
   const scrollbarW = input.clientWidth > 0 ? Math.max(0, input.offsetWidth - borderLeft - borderRight - input.clientWidth) : 0
   return {
     top: Math.round(inputRect.top - hostRect.top + borderTop + paddingTop),
@@ -166,7 +168,29 @@ export function measureEditor(anchor, card, input) {
     lineHeight: style.lineHeight,
     lineHeightPx,
     letterSpacing: style.letterSpacing,
+    boxMetrics: {
+      paddingLeft,
+      paddingRight,
+      paddingBottom,
+      borderLeft,
+      borderRight,
+      borderBottom,
+      scrollbarW,
+      direction: style.direction,
+    },
   }
+}
+
+/** Zero-allocation check whether an assistant node contains any visible non-whitespace text. */
+function hasAssistantText(node) {
+  if (node === null || typeof node !== 'object') return false
+  const blocks = Array.isArray(node.blocks) ? node.blocks : []
+  for (const block of blocks) {
+    if (block !== null && typeof block === 'object' && block.kind === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
+      return true
+    }
+  }
+  return false
 }
 
 /** Text blocks of one assistant node, for "has final assistant text" checks. */
@@ -210,13 +234,13 @@ export function lastCompletedTurn(nodes, turnEnds) {
     if (node.kind !== 'assistant') continue
     if (sawUserTail) return null
     if (node.interrupted === true) return null
-    const text = assistantText(node)
-    if (text === '') return null
     const turn = typeof node.turn === 'number' ? node.turn : 0
     const endSeq = turnEnds !== undefined && turnEnds !== null && typeof turnEnds.get === 'function'
       ? turnEnds.get(turn)
       : undefined
     if (typeof endSeq !== 'number') return null
+    const text = assistantText(node)
+    if (text === '') return null
     const failed = nodes.some(
       (other) =>
         other !== null &&

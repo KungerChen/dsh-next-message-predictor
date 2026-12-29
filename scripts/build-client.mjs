@@ -101,6 +101,7 @@ function compactJsChunk(source) {
   let collapsed = ''
   let lineBuf = ''
   let lineHadTpl = false
+  let lineStartedInTpl = false
   let i = 0
   let mode = 'code'
   const tplBraces = []
@@ -113,9 +114,12 @@ function compactJsChunk(source) {
   let afterDot = false
 
   const flushLine = () => {
-    if (lineHadTpl || lineBuf.trim() !== '') collapsed += lineBuf + '\n'
+    const trimmed = lineStartedInTpl ? lineBuf : lineBuf.trimStart()
+    const outLine = mode === 'tpl' ? trimmed : trimmed.trimEnd()
+    if (lineHadTpl || outLine !== '') collapsed += outLine + '\n'
     lineBuf = ''
     lineHadTpl = false
+    lineStartedInTpl = mode === 'tpl'
   }
   const emit = (str, inTpl = false) => {
     if (str === '\n') {
@@ -359,6 +363,88 @@ function escapePackedValue(value) {
     .replace(/\$\{/g, '\\${')
 }
 
+// Safe 88-char printable ASCII alphabet (no `\`, `` ` ``, `$`, control chars, or non-ASCII -> 1 byte in UTF-8, zero template-literal escaping).
+const LZ_ALPHA = (() => {
+  let s = ''
+  for (let c = 35; c <= 125; c += 1) {
+    if (c === 36 || c === 92 || c === 96) continue
+    s += String.fromCharCode(c)
+  }
+  return s
+})()
+const LZ_BASE = LZ_ALPHA.length // 88
+const LZ_MARK_LONG = '\x01'
+const LZ_MARK_SHORT = '\x02'
+const LZ_MAX_DIST = LZ_BASE * LZ_BASE // 7744
+const LZ_MAX_LEN = LZ_BASE + 4 // 92
+const LZ_SHORT_MAX_DIST = 256
+const LZ_SHORT_MAX_LEN = 33
+
+/** Deterministic zero-dep UTF-8-safe LZ77 compressor for packed locale tables. */
+function compressLocaleLz(input) {
+  const n = input.length
+  const head = new Map()
+  let out = ''
+  let i = 0
+  while (i < n) {
+    const ch = input[i]
+    let bestLen = 0
+    let bestDist = 0
+    if (i + 4 <= n) {
+      const key = input.slice(i, i + 4)
+      const candidates = head.get(key)
+      if (candidates !== undefined) {
+        const limit = Math.max(0, i - LZ_MAX_DIST)
+        for (let ci = candidates.length - 1; ci >= 0; ci -= 1) {
+          const pos = candidates[ci]
+          if (pos < limit) break
+          let len = 4
+          const maxL = Math.min(LZ_MAX_LEN, n - i)
+          while (len < maxL && input.charCodeAt(pos + len) === input.charCodeAt(i + len)) len += 1
+          const dist = i - pos
+          if (len > bestLen && (len >= 5 || (dist <= LZ_SHORT_MAX_DIST && len >= 4))) {
+            bestLen = len
+            bestDist = dist
+            if (len === maxL) break
+          }
+        }
+      }
+    }
+    if (bestLen >= 4) {
+      // Index skipped positions for stronger compression ratio.
+      const end = Math.min(i + bestLen, n - 3)
+      for (let k = i; k < end; k += 1) {
+        const kk = input.slice(k, k + 4)
+        let arr = head.get(kk)
+        if (arr === undefined) { arr = []; head.set(kk, arr) }
+        if (arr.length >= 16) arr.shift()
+        arr.push(k)
+      }
+      if (bestDist <= LZ_SHORT_MAX_DIST && bestLen <= LZ_SHORT_MAX_LEN) {
+        const code = (bestDist - 1) * 30 + (bestLen - 4)
+        out += LZ_MARK_SHORT + LZ_ALPHA[(code / LZ_BASE) | 0] + LZ_ALPHA[code % LZ_BASE]
+      } else {
+        const d = bestDist - 1
+        out += LZ_MARK_LONG + LZ_ALPHA[(d / LZ_BASE) | 0] + LZ_ALPHA[d % LZ_BASE] + LZ_ALPHA[bestLen - 5]
+      }
+      i += bestLen
+    } else {
+      if (i + 4 <= n) {
+        const key = input.slice(i, i + 4)
+        let arr = head.get(key)
+        if (arr === undefined) { arr = []; head.set(key, arr) }
+        if (arr.length >= 16) arr.shift()
+        arr.push(i)
+      }
+      if (ch === LZ_MARK_LONG) out += LZ_MARK_LONG + LZ_MARK_LONG
+      else if (ch === LZ_MARK_SHORT) out += LZ_MARK_LONG + LZ_MARK_SHORT
+      else out += ch
+      i += 1
+    }
+  }
+  return out
+}
+
 const LOCALE_FILE_RE = /^src\/client\/locales\/([a-z]+)\.js$/
 let packedLocaleKeys = null
 
@@ -392,17 +478,24 @@ for (const relative of INPUTS) {
     }
     if (declared.has(constName)) throw new Error(`"${constName}" is declared in both ${declared.get(constName)} and ${relative}`)
     declared.set(constName, relative)
-    const packed = packedLocaleKeys.map((k) => escapePackedValue(dict[k])).join('\n')
-    chunks.push(`// ===== ${relative} (packed) =====\nconst ${constName} = { __packed: \`${packed}\` };`)
+    const packedPlain = packedLocaleKeys.map((k) => escapePackedValue(dict[k])).join('\n')
+    const compressed = compressLocaleLz(packedPlain)
+    const navVal = JSON.stringify(dict['settings.nav'] ?? '')
+    if (compressed.length < packedPlain.length) {
+      chunks.push(`// ===== ${relative} (lz77-packed) =====\nconst ${constName} = { __nav: ${navVal}, __lz: 1, __packed: \`${compressed}\` };`)
+    } else {
+      chunks.push(`// ===== ${relative} (packed) =====\nconst ${constName} = { __nav: ${navVal}, __packed: \`${packedPlain}\` };`)
+    }
     continue
   }
   const raw = (relative === 'src/shared/build-id.js' ? buildIdSource : readFileSync(absolute, 'utf8')).replace(/\r\n/g, '\n')
-  const body = compactJsChunk(stripExports(stripImports(raw))).trim()
+  const stripped = stripExports(stripImports(raw))
+  const body = compactJsChunk(stripped).trim()
   if (body === '') throw new Error(`empty module after stripping: ${relative}`)
   if (/^\s*(import|export)\s/m.test(body)) throw new Error(`import/export left after stripping: ${relative}`)
-  // All modules share one function scope in the bundle: a top-level name
-  // declared twice would be a SyntaxError in the browser, so catch it here.
-  for (const match of body.matchAll(/^(?:async\s+)?(?:const|let|var|function\*?|class)\s+([A-Za-z_$][\w$]*)/gm)) {
+  // All modules share one function scope in the bundle: check top-level (column-0)
+  // declarations BEFORE indentation trimming so local vars inside functions never collide.
+  for (const match of stripped.matchAll(/^(?:async\s+)?(?:const|let|var|function\*?|class)\s+([A-Za-z_$][\w$]*)/gm)) {
     const name = match[1]
     if (declared.has(name)) throw new Error(`"${name}" is declared in both ${declared.get(name)} and ${relative}`)
     declared.set(name, relative)
