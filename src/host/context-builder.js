@@ -297,7 +297,7 @@ const REDACTION_RULES = [
   ],
   // curl --oauth2-bearer / wget --(http-|proxy-)password / httpie -a|--auth（区分大小写 -a vs -A，支持无空格 -auser:pass 与多项重复）
   [
-    /\b(curl\b(?:\\\r?\n|[^\r\n]){0,1024}?--oauth2-bearer(?:[ \t]+|=)|wget\b[^\r\n]{0,512}?--(?:http-|proxy-)?password(?:[ \t]+|=)|(?:https?(?:ie)?|HTTPS?(?:IE)?)\b[^\r\n]{0,512}?[ \t]+(?:--auth(?:[ \t]+|=)|(?-i:-a)[ \t]*))(?:"([^":\r\n]{0,64}:)?((?:\\.|[^"\\\r\n]){4,256})"|'([^':\r\n]{0,64}:)?((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&:]{0,64}:)?([^\s"'`;|&]{4,256}))/gu,
+    /\b(curl\b(?:\\\r?\n|[^\r\n]){0,1024}?--oauth2-bearer(?:[ \t]+|=)|wget\b[^\r\n]{0,512}?--(?:http-|proxy-)?password(?:[ \t]+|=)|(?:https?(?:ie)?|HTTPS?(?:IE)?)\b[^\r\n]{0,512}?[ \t]+(?:--auth(?:[ \t]+|=)|-a[ \t]*))(?:"([^":\r\n]{0,64}:)?((?:\\.|[^"\\\r\n]){4,256})"|'([^':\r\n]{0,64}:)?((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&:]{0,64}:)?([^\s"'`;|&]{4,256}))/gu,
     (match, prefix, dqU, dqP, sqU, sqP, bU, bP) => {
       const user = dqU ?? sqU ?? bU ?? ''
       const val = dqP ?? sqP ?? bP
