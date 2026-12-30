@@ -140,6 +140,7 @@ export function pageVisible() {
 
 /** Whether the browser window currently owns keyboard focus. */
 export function pageFocused() {
+  if (typeof document === 'undefined' || document === null) return false
   return typeof document.hasFocus !== 'function' || document.hasFocus() !== false
 }
 
@@ -355,8 +356,8 @@ export function lastCompletedTurnFromTimeline(timeline, order, nodeStore) {
  * while in-place `turn-tail` / `assistant-step` updates are always observed immediately.
  */
 export function selectChatTurnKey(state) {
-  // Prefer authoritative DSH 0.4+ `timeline` whenever present; fall back to `legacy` on DSH 0.2/0.3.
-  const hasTimeline = Array.isArray(state?.timeline?.turnOrder) && typeof state?.timeline?.turns?.get === 'function'
+  // Prefer authoritative DSH 0.4+ `timeline` whenever present; fall back to `legacy` on DSH 0.2/0.3 or hybrid empty-timeline snapshots.
+  const hasTimeline = Array.isArray(state?.timeline?.turnOrder) && state.timeline.turnOrder.length > 0 && typeof state?.timeline?.turns?.get === 'function'
   if (hasTimeline) {
     const orderLen = Array.isArray(state?.order) ? state.order.length : 0
     const c = lastCompletedTurnFromTimeline(state.timeline, state.order, state.nodes)

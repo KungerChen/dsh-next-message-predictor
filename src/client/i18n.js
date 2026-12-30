@@ -59,6 +59,11 @@ function nmpUnpackLzAll(s, l1, seed = '') {
   const [M, P, S2, S3] = nmpLzTables()
   let out = seed
   const n = s.length
+  const cp = (dist, len) => {
+    const start = out.length - dist
+    if (dist >= len) out += out.slice(start, start + len)
+    else for (let k = 0; k < len; k += 1) out += out[start + k]
+  }
   let i = 0
   while (i < n) {
     const c = s.charCodeAt(i)
@@ -69,40 +74,30 @@ function nmpUnpackLzAll(s, l1, seed = '') {
         i += 2
       } else {
         const code = (P[next] * 122 + M[s.charCodeAt(i + 2)]) * 122 + M[s.charCodeAt(i + 3)]
-        const dist = ((code / 17) | 0) + 1
-        const len = (code % 17) + 2
-        const start = out.length - dist
-        if (dist >= len) out += out.slice(start, start + len)
-        else for (let k = 0; k < len; k += 1) out += out[start + k]
+        cp(((code / 17) | 0) + 1, (code % 17) + 2)
         i += 4
       }
     } else if (c === 3) {
       const code = (M[s.charCodeAt(i + 1)] * 122 + M[s.charCodeAt(i + 2)]) * 122 + M[s.charCodeAt(i + 3)]
-      const dist = ((code / 72) | 0) + 1
-      const len = (code % 72) + 19
-      const start = out.length - dist
-      if (dist >= len) out += out.slice(start, start + len)
-      else for (let k = 0; k < len; k += 1) out += out[start + k]
+      cp(((code / 72) | 0) + 1, (code % 72) + 19)
       i += 4
     } else if (c < 128 && S3[c] >= 0) {
       const code = (S3[c] * 122 + M[s.charCodeAt(i + 1)]) * 122 + M[s.charCodeAt(i + 2)]
-      const dist = ((code / 17) | 0) + 1
-      const len = (code % 17) + 2
-      const start = out.length - dist
-      if (dist >= len) out += out.slice(start, start + len)
-      else for (let k = 0; k < len; k += 1) out += out[start + k]
+      cp(((code / 17) | 0) + 1, (code % 17) + 2)
       i += 3
     } else if (c < 128 && S2[c] >= 0) {
       const code = S2[c] * 122 + M[s.charCodeAt(i + 1)]
-      const dist = ((code / 4) | 0) + 1
-      const len = (code % 4) + (l1 ? 1 : 2)
-      const start = out.length - dist
-      if (dist >= len) out += out.slice(start, start + len)
-      else for (let k = 0; k < len; k += 1) out += out[start + k]
+      cp(((code / 4) | 0) + 1, (code % 4) + (l1 ? 1 : 2))
       i += 2
     } else {
-      out += s[i]
-      i += 1
+      let j = i + 1
+      while (j < n) {
+        const cj = s.charCodeAt(j)
+        if (cj === 1 || cj === 3 || (cj < 128 && (S2[cj] >= 0 || S3[cj] >= 0))) break
+        j += 1
+      }
+      out += j === i + 1 ? s[i] : s.slice(i, j)
+      i = j
     }
   }
   return seed ? out.slice(seed.length) : out
@@ -168,7 +163,7 @@ function nmpPeekLocaleKey(id, key) {
 /** Language id -> dictionary. The ids are LANGUAGE_IDS (src/shared/config.js). */
 export const NMP_DICTIONARIES = Object.freeze(LANGUAGE_IDS.reduce((acc, id) => (
   Object.defineProperty(acc, id, { enumerable: true, get: () => nmpDictionaryOf(id) })
-), {}))
+), Object.create(null)))
 
 /** Each language under its own name, as the language list shows it. */
 export const NMP_LANGUAGE_NAMES = Object.freeze({

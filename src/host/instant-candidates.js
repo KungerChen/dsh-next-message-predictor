@@ -127,9 +127,7 @@ export function buildInstantCandidates(input) {
 
   // 1) Unresolved error / non-zero exit (class-specific type/lint/build/test, respects readonly/no-code restrictions).
   const assistantTextEarly = typeof finalAssistantText === 'string' ? finalAssistantText : ''
-  const errClass = typeof entities.errorClass === 'string' && entities.errorClass !== ''
-    ? entities.errorClass
-    : (typeof rawEntities?.errorClass === 'string' ? rawEntities.errorClass : '')
+  const errClass = typeof rawEntities?.errorClass === 'string' ? rawEntities.errorClass : ''
   if (detectConflictPhase(assistantTextEarly)) {
     rawProposals.push(
       codeRestricted
@@ -144,9 +142,7 @@ export function buildInstantCandidates(input) {
     const isTimedOut = lastOutcome !== '' ? lastOutcome === 'timed-out' : (struct?.timedOut ?? 0) > 0
     if (deniedOnly) {
       rawProposals.push(lang === 'en' ? 'Try an alternative without that permission' : '换个不需要该权限的方案')
-    } else if (isTimedOut && lastOutcome === 'timed-out') {
-      rawProposals.push(lang === 'en' ? 'Check why the command timed out' : '排查命令超时的原因')
-    } else if (isTimedOut && !entities.error) {
+    } else if (isTimedOut && (lastOutcome === 'timed-out' || !entities.error)) {
       rawProposals.push(lang === 'en' ? 'Check why the command timed out' : '排查命令超时的原因')
     } else if (entities.error) {
       if (/^HTTP-429$/iu.test(entities.error)) {
@@ -172,9 +168,29 @@ export function buildInstantCandidates(input) {
       } else if (/^EBUSY$/iu.test(entities.error)) {
         rawProposals.push(lang === 'en' ? 'Check which process is locking the file' : '检查哪个进程占用了该文件或资源')
       } else if (/^(?:ENOSPC)$/iu.test(entities.error)) {
-        rawProposals.push(lang === 'en' ? 'Check disk space and clean temp artifacts' : '检查磁盘空间并清理临时产物')
+        rawProposals.push(codeRestricted
+          ? (lang === 'en' ? 'Check disk space usage' : '检查磁盘空间占用')
+          : (lang === 'en' ? 'Check disk space and clean temp artifacts' : '检查磁盘空间并清理临时产物'))
       } else if (/^(?:ENOMEM|OOMKilled|SIGKILL)$/iu.test(entities.error)) {
         rawProposals.push(lang === 'en' ? `Check memory usage for \`${entities.error}\`` : `排查内存占用或 OOM（\`${entities.error}\`）`)
+      } else if (/^(?:ENOTFOUND|EAI_AGAIN)$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? `Check DNS resolution and hostname (\`${entities.error}\`)` : `排查 DNS 解析或域名配置（\`${entities.error}\`）`)
+      } else if (/^(?:EMFILE|ENFILE)$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? `Check open file descriptors limit (\`${entities.error}\`)` : `排查文件句柄数上限或泄漏（\`${entities.error}\`）`)
+      } else if (/^(?:EEXIST|EISDIR|ENOTDIR)$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? `Check the target path type (\`${entities.error}\`)` : `检查目标路径类型或是否已存在（\`${entities.error}\`）`)
+      } else if (/^TimeoutError$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check why the operation timed out' : '排查操作超时的原因')
+      } else if (/^JSONDecodeError$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check the JSON format or response body' : '检查 JSON 格式或接口响应内容')
+      } else if (/^SyntaxError$/iu.test(entities.error)) {
+        rawProposals.push(codeRestricted
+          ? (lang === 'en' ? 'Inspect the syntax error around the failing line' : '排查报错行附近的语法问题')
+          : (lang === 'en' ? 'Check and fix the syntax error' : '检查并修复语法报错'))
+      } else if (/^(?:ReferenceError|TypeError|RangeError|KeyError|AttributeError)$/iu.test(entities.error)) {
+        rawProposals.push(codeRestricted
+          ? (lang === 'en' ? `Inspect the \`${entities.error}\` source value` : `排查引发 \`${entities.error}\` 的变量或字段`)
+          : (lang === 'en' ? `Trace and fix the \`${entities.error}\`` : `定位并修复 \`${entities.error}\``))
       } else if (/^(?:SQLITE_BUSY|OperationalError|IntegrityError|ProgrammingError)$/iu.test(entities.error)) {
         rawProposals.push(lang === 'en' ? `Check database lock or schema (\`${entities.error}\`)` : `排查数据库锁或表结构（\`${entities.error}\`）`)
       } else if (/^(?:CERT_HAS_EXPIRED|SELF_SIGNED_CERT_IN_CHAIN|SSLError)$/iu.test(entities.error)) {
@@ -192,7 +208,9 @@ export function buildInstantCandidates(input) {
       } else if (/^(?:ELIFECYCLE|ERR_PNPM_)/iu.test(entities.error)) {
         rawProposals.push(lang === 'en' ? `Check which script step failed (\`${entities.error}\`)` : `排查脚本执行失败的具体步骤（\`${entities.error}\`）`)
       } else if (/^non-fast-forward$/iu.test(entities.error)) {
-        rawProposals.push(lang === 'en' ? 'Check git status and pull/rebase first' : '先看 git status，拉取或变基后再决定')
+        rawProposals.push(codeRestricted
+          ? (lang === 'en' ? 'Check git status and branch divergence' : '先看 git status 确认分支分叉情况')
+          : (lang === 'en' ? 'Check git status and pull/rebase first' : '先看 git status，拉取或变基后再决定'))
       } else if (codeRestricted) {
         rawProposals.push(lang === 'en' ? `Investigate the \`${entities.error}\` error` : `排查 \`${entities.error}\` 的报错原因`)
       } else if (errClass === 'type') {
@@ -220,7 +238,7 @@ export function buildInstantCandidates(input) {
   }
 
   // 2) Files edited without verification test run (docs-only edits reuse turnStats.docsOnlyEdit when available).
-  const hasNonDocCodeMention = /(?:^|[\s`"'(])(?:(?:src|lib|app|packages|cmd|internal|pkg|server|api|client|host|web|ui|test|tests|e2e|scripts|tools)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|vue|svelte|c|cpp|h|rb|php|swift|kt)|(?:package\.json|tsconfig(?:\.\w+)?\.json|Makefile|Dockerfile|pyproject\.toml|Cargo\.toml|go\.mod|[\w.-]+\.config\.[cm]?[jt]s|\.eslintrc[\w.]*))(?=$|[\s`"'),:;])/iu.test(assistantTextEarly)
+  const hasNonDocCodeMention = /(?:^|[\s`"'(])(?:(?:src|lib|app|packages|cmd|internal|pkg|server|api|client|host|web|ui|test|tests|e2e|scripts|tools|\.github)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|ya?ml|json|sql|sh|ps1|vue|svelte|c|cpp|h|rb|php|swift|kt)|(?:index|main|app|server|worker|cli)\.(?:[cm]?[jt]s|py|go|rs)|package\.json|tsconfig(?:\.\w+)?\.json|jsconfig\.json|biome\.json|Makefile|Dockerfile|pyproject\.toml|Cargo\.toml|go\.mod|[\w.-]+\.config\.[cm]?[jt]s|\.eslintrc[\w.]*|[A-Za-z0-9_.-]+\.(?:sql|sh|ps1|json))(?=$|[\s`"'),:;。，、；！？])/iu.test(assistantTextEarly)
   const isDocsOnlyEdit = needsTest && (typeof turnStats?.docsOnlyEdit === 'boolean'
     ? turnStats.docsOnlyEdit
     : (entities.file !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(entities.file) && !hasNonDocCodeMention && (assistantTextEarly.trim() === '' || /(?:更新|修改|编辑|整理|写入|补全|updated|edited|modified|wrote|revised)/iu.test(assistantTextEarly))))
@@ -314,7 +332,7 @@ export function buildInstantCandidates(input) {
 
   // 6) Clean file target follow-up (error-location cue when failing; skip for docs-only edits or duplicate edge-case prompt).
   const alreadyHasEdgeTest = rawProposals.some((p) => p === 'Add edge-case tests' || p === '补充边界测试用例')
-  if (entities.file !== '' && !isDocsOnlyEdit && (hasError || !alreadyHasEdgeTest) && rawProposals.length < maxCount) {
+  if (entities.file !== '' && !isDocsOnlyEdit && !(hasError && entities.file === entities.error) && (hasError || !alreadyHasEdgeTest) && rawProposals.length < maxCount) {
     rawProposals.push(
       hasError
         ? (lang === 'en' ? `Inspect \`${entities.file}\` for the error cause` : `排查 \`${entities.file}\` 中的报错位置`)

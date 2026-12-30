@@ -43,6 +43,36 @@ import { NMP_CSS_BD, NMP_CSS_BG1, NMP_CSS_FG1, NMP_CSS_FG2, NMP_CSS_FG3, NMP_CSS
  * Pure deterministic 7-day telemetry advisor (<= 2 prioritized, 1-click undoable cards).
  * Never proposes modifying `sendOnTab` or `redactSecrets`.
  */
+/** Copy text to clipboard, falling back to a Blob file download. */
+function nmpCopyOrDownload(text, filename, mimeType, onDone) {
+  const fallbackDl = () => {
+    let url = ''
+    try {
+      if (typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && typeof document?.createElement === 'function') {
+        url = URL.createObjectURL(new Blob([text], { type: mimeType }))
+        const a = document.createElement('a')
+        a.href = url
+        a.download = filename
+        document.body?.appendChild?.(a)
+        a.click?.()
+        a.remove?.()
+        setTimeout(() => { try { URL.revokeObjectURL(url) } catch {} }, 10000)
+        onDone(true)
+        return
+      }
+    } catch {
+      if (url !== '') { try { URL.revokeObjectURL(url) } catch {} }
+    }
+    onDone(false)
+  }
+  const write = globalThis.navigator?.clipboard?.writeText
+  if (typeof write === 'function') {
+    void Promise.resolve().then(() => write.call(globalThis.navigator.clipboard, text)).then(() => onDone(true)).catch(fallbackDl)
+  } else {
+    fallbackDl()
+  }
+}
+
 export function computeTelemetryInsights(summary, budget, config) {
   if (!summary || typeof summary !== 'object' || (Number(summary.requests) || 0) < 5) return []
   const cfg = config && typeof config === 'object' ? config : {}
@@ -549,32 +579,7 @@ export function createSettingsComponent(react, runtime, t) {
                   clearTimeout(diagCopiedTimerRef.current)
                   diagCopiedTimerRef.current = setTimeout(() => { if (aliveRef.current) { setDiagCopied(false); setDiagCopyFailed(false) } }, 2000)
                 }
-                const fallbackDl = () => {
-                  let url = ''
-                  try {
-                    if (typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && typeof document?.createElement === 'function') {
-                      url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }))
-                      const a = document.createElement('a')
-                      a.href = url
-                      a.download = 'nmp-diagnostics.txt'
-                      document.body?.appendChild?.(a)
-                      a.click?.()
-                      a.remove?.()
-                      setTimeout(() => { try { URL.revokeObjectURL(url) } catch {} }, 10000)
-                      mark(true)
-                      return
-                    }
-                  } catch {
-                    if (url !== '') { try { URL.revokeObjectURL(url) } catch {} }
-                  }
-                  mark(false)
-                }
-                const write = globalThis.navigator?.clipboard?.writeText
-                if (typeof write === 'function') {
-                  void Promise.resolve().then(() => write.call(globalThis.navigator.clipboard, text)).then(() => mark(true)).catch(fallbackDl)
-                } else {
-                  fallbackDl()
-                }
+                nmpCopyOrDownload(text, 'nmp-diagnostics.txt', 'text/plain;charset=utf-8', mark)
               },
               style: buttonStyle(busy),
             }, t(diagCopied ? 'settings.copied' : diagCopyFailed ? 'settings.copyFailed' : 'settings.copyDiagnostics')),
@@ -590,7 +595,7 @@ export function createSettingsComponent(react, runtime, t) {
         ),
         h(
           'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px', lineHeight: '18px', color: NMP_CSS_FG3, fontFamily: NMP_MONO, overflowWrap: 'anywhere' } },
+          { dir: 'ltr', style: { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px', lineHeight: '18px', color: NMP_CSS_FG3, fontFamily: NMP_MONO, textAlign: 'start', overflowWrap: 'anywhere' } },
           diagLines.map((line, index) => h('div', { key: index }, line)),
         ),
       ),
@@ -698,6 +703,9 @@ export function createSettingsComponent(react, runtime, t) {
      *   `undo` is the patch that puts the previous values back (offered as a button).
      */
     const save = async (patch, successKey, options) => {
+      if (patch !== null && typeof patch === 'object' && ('enabled' in patch || 'modelMode' in patch || 'provider' in patch || 'model' in patch || 'reasoningEffort' in patch)) {
+        cancelRouteTest()
+      }
       setBusy(true)
       // Hide banner locally while saving without wiping any valid sessionStorage Undo patch in case the save fails.
       setMessageState(null)
@@ -744,7 +752,7 @@ export function createSettingsComponent(react, runtime, t) {
     const recoverLedger = async (mode, confirm = false) => {
       setBusy(true)
       setConfirmLedgerReset(false)
-      setMessage(null)
+      setMessageState(null)
       const result = await runtime.recoverLedger(mode, confirm)
       if (!mountedRef.current) return
       setBusy(false)
@@ -878,8 +886,9 @@ export function createSettingsComponent(react, runtime, t) {
         return
       }
       setError('')
-      // The character cap follows the token target so the two limits never disagree.
-      const patch = field === 'targetInputTokens' ? { targetInputTokens: value, maxContextCodePoints: Math.min(60000, value * 3) } : { [field]: value }
+      // The character cap follows the token target without shrinking a larger user-configured cap.
+      const curCfgCap = Number(runtime.configStore.getSnapshot().config.maxContextCodePoints) || 6000
+      const patch = field === 'targetInputTokens' ? { targetInputTokens: value, maxContextCodePoints: Math.min(60000, Math.max(curCfgCap, value * 3)) } : { [field]: value }
       void save(patch, 'settings.saved', { onSuccess: clearDraft })
     }
 
@@ -1478,7 +1487,7 @@ export function createSettingsComponent(react, runtime, t) {
           const parsedSc = parseShortcut(config.predictShortcut)
           const revSc = parsedSc && !parsedSc.shift ? { ...parsedSc, shift: true } : null
           const onSandboxKeyDown = (event) => {
-            if (event.nativeEvent?.isComposing) return
+            if (event.isComposing === true || event.nativeEvent?.isComposing === true || event.keyCode === 229) return
             if (eventMatchesShortcut(event, parsedSc)) {
               event.preventDefault()
               if (sandboxHidden) {
@@ -1961,46 +1970,13 @@ export function createSettingsComponent(react, runtime, t) {
           disabled: busy || pinnedList.length === 0,
           onClick: () => {
             const text = JSON.stringify(pinnedList, null, 2)
-            const fallbackDownload = () => {
-              let url = ''
-              try {
-                if (typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && typeof document?.createElement === 'function') {
-                  url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
-                  const a = document.createElement('a')
-                  a.href = url
-                  a.download = 'nmp-pinned-phrases.json'
-                  document.body?.appendChild?.(a)
-                  a.click?.()
-                  a.remove?.()
-                  setTimeout(() => { try { URL.revokeObjectURL(url) } catch {} }, 10000)
-                  if (!mountedRef.current) return
-                  setPinnedCopyFailed(false)
-                  setPinnedCopied(true)
-                  clearTimeout(pinnedCopiedTimerRef.current)
-                  pinnedCopiedTimerRef.current = setTimeout(() => { if (mountedRef.current) setPinnedCopied(false) }, 2000)
-                  return
-                }
-              } catch {
-                if (url !== '') { try { URL.revokeObjectURL(url) } catch {} }
-              }
+            nmpCopyOrDownload(text, 'nmp-pinned-phrases.json', 'application/json', (ok) => {
               if (!mountedRef.current) return
-              setPinnedCopied(false)
-              setPinnedCopyFailed(true)
+              setPinnedCopyFailed(!ok)
+              setPinnedCopied(ok)
               clearTimeout(pinnedCopiedTimerRef.current)
-              pinnedCopiedTimerRef.current = setTimeout(() => { if (mountedRef.current) setPinnedCopyFailed(false) }, 2000)
-            }
-            const write = globalThis.navigator?.clipboard?.writeText
-            if (typeof write === 'function') {
-              void Promise.resolve().then(() => write.call(globalThis.navigator.clipboard, text)).then(() => {
-                if (!mountedRef.current) return
-                setPinnedCopyFailed(false)
-                setPinnedCopied(true)
-                clearTimeout(pinnedCopiedTimerRef.current)
-                pinnedCopiedTimerRef.current = setTimeout(() => { if (mountedRef.current) setPinnedCopied(false) }, 2000)
-              }).catch(fallbackDownload)
-            } else {
-              fallbackDownload()
-            }
+              pinnedCopiedTimerRef.current = setTimeout(() => { if (mountedRef.current) { setPinnedCopied(false); setPinnedCopyFailed(false) } }, 2000)
+            })
           },
           style: { ...buttonStyle(busy || pinnedList.length === 0), height: '22px', padding: '0 8px', fontSize: '11px', borderRadius: '999px' },
         }, t(pinnedCopied ? 'settings.copied' : pinnedCopyFailed ? 'settings.copyFailed' : 'settings.pinnedExport')),
@@ -2015,12 +1991,13 @@ export function createSettingsComponent(react, runtime, t) {
             'data-nmp-pinned-import-input': '',
             'aria-label': t('settings.pinnedImport'),
             'aria-describedby': pinnedImportMsg !== '' ? 'nmp-pinned-import-msg' : undefined,
+            dir: 'ltr',
             rows: 3,
             value: pinnedImportText,
             placeholder: '["npm test", "git diff"]',
             onChange: (e) => { setPinnedImportText(e.target.value); if (pinnedImportMsg !== '') setPinnedImportMsg('') },
             onKeyDown: (e) => {
-              if (e.key === 'Escape' && !e.nativeEvent?.isComposing) {
+              if (e.key === 'Escape' && e.isComposing !== true && e.nativeEvent?.isComposing !== true && e.keyCode !== 229) {
                 e.preventDefault()
                 e.stopPropagation()
                 setPinnedImportOpen(false)
@@ -2061,6 +2038,7 @@ export function createSettingsComponent(react, runtime, t) {
                       withUndo: true,
                       onSuccess: () => {
                         setPinnedDraft(null)
+                        setPinnedError('')
                         setPinnedImportText('')
                         setPinnedImportMsg(msg)
                         setEditingPinnedIdx(-1)
@@ -2135,6 +2113,8 @@ export function createSettingsComponent(react, runtime, t) {
                       type: 'text',
                       'data-nmp-pinned-edit': String(index),
                       'aria-label': t('settings.pinned'),
+                      'aria-invalid': pinnedError !== '' || undefined,
+                      'aria-describedby': pinnedError !== '' ? 'nmp-pinned-error' : undefined,
                       autoFocus: true,
                       maxLength: 200,
                       disabled: busy,
@@ -2144,7 +2124,10 @@ export function createSettingsComponent(react, runtime, t) {
                         setEditingPinnedText(event.target.value)
                         if (pinnedError !== '') setPinnedError('')
                       },
-                      onBlur: commitEditPinned,
+                      onBlur: (event) => {
+                        if (event?.relatedTarget?.closest?.('button, [data-nmp-pinned-remove], [data-nmp-setting="pinnedDiscard"]')) return
+                        commitEditPinned()
+                      },
                       onKeyDown: (event) => {
                         if (event.key === 'Escape') {
                           event.preventDefault()
@@ -2562,7 +2545,7 @@ export function createSettingsComponent(react, runtime, t) {
           const tmAcc = Math.max(0, Math.floor(Number(tm?.accepted) || 0))
           const taPct = taShown > 0 ? ` (${Math.min(100, Math.round((taAcc / taShown) * 100))}%)` : ''
           const tmPct = tmShown > 0 ? ` (${Math.min(100, Math.round((tmAcc / tmShown) * 100))}%)` : ''
-          resultRows.push([t('settings.triggerBreakdown'), `auto ${taAcc}/${taShown}${taPct} · manual ${tmAcc}/${tmShown}${tmPct}`])
+          resultRows.push([t('settings.triggerBreakdown'), h('span', { dir: 'ltr' }, `auto ${taAcc}/${taShown}${taPct} · manual ${tmAcc}/${tmShown}${tmPct}`)])
         }
       }
       // The rate covers the model's suggestions only; the user's own phrases taken are named apart.

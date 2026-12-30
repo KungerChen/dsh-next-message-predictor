@@ -106,6 +106,7 @@ function compactJsChunk(source) {
   const tplBraces = []
   const parenStack = []
   const braceStack = []
+  let pendingFuncExpr = false
   let regexInClass = false
   let lastTokenKind = 'start'
   let lastWord = ''
@@ -415,6 +416,11 @@ function compactJsChunk(source) {
         }
       }
       const isKw = !afterDot && REGEX_PRECEDING_KEYWORDS.has(word)
+      if (!afterDot && word === 'function' && (lastTokenKind === 'punct' && lastNonWsChar !== ';' && lastNonWsChar !== '{' && lastNonWsChar !== '}' || (lastTokenKind === 'keyword' && !BLOCK_PRECEDING_KEYWORDS.has(lastWord)))) {
+        pendingFuncExpr = true
+      } else if (ch === ';') {
+        pendingFuncExpr = false
+      }
       flushSep(ch, isKw ? 'keyword' : 'ident')
       out += word
       recordToken(word, isKw ? 'keyword' : 'ident', afterDot ? '' : word, false)
@@ -457,13 +463,15 @@ function compactJsChunk(source) {
     } else if (ch === ']') {
       recordToken(ch, 'closeExpr')
     } else if (ch === '{') {
-      const isFuncExprBody = lastTokenKind === 'controlClose' && braceStack.length > 0 && braceStack[braceStack.length - 1]
+      const isFuncExprBody = pendingFuncExpr || (lastTokenKind === 'controlClose' && braceStack.length > 0 && braceStack[braceStack.length - 1])
+      pendingFuncExpr = false
       braceStack.push(isFuncExprBody || isExprOpeningBrace())
       recordToken(ch, 'punct')
     } else if (ch === '}') {
       const isExprBrace = braceStack.length > 0 ? braceStack.pop() : false
       recordToken(ch, isExprBrace ? 'closeExpr' : 'closeBlock')
     } else {
+      if (ch === ';') pendingFuncExpr = false
       recordToken(ch, 'punct', '', ch === '.' || ch === '#')
     }
     i += 1
@@ -787,16 +795,20 @@ for (const relative of INPUTS) {
     throw new Error(`mismatched @nmp-host-only markers in ${relative}: ${startMatches.length} start vs ${endMatches.length} end`)
   }
   let stripped = stripExports(stripImports(raw)).replace(/\/\* @nmp-host-only-start \*\/[\s\S]*?\/\* @nmp-host-only-end \*\//g, '')
-  // Wave 30: Shrink 254 `t('settings.xxx')` calls inside `createSettingsComponent` via a local prefix helper (`~-1.2 KB`, zero source churn!).
+  // Wave 30/31: Shrink 254 `t('settings.xxx')` calls inside `createSettingsComponent` via a 1-byte local helper (`~-1.7 KB`, zero source churn!).
   if (relative === 'src/client/settings.js') {
     const sStart = stripped.indexOf('function createSettingsComponent(react, runtime, t) {')
     const sEnd = stripped.indexOf('function nmpSwitch(')
     if (sStart >= 0 && sEnd > sStart) {
       const head = stripped.slice(0, sStart)
-      const mid = stripped.slice(sStart, sEnd)
-        .replace('function createSettingsComponent(react, runtime, t) {', "function createSettingsComponent(react, runtime, t) {\n  const _ts = (k) => t('settings.' + k)")
-        .replace(/\bt\('settings\.([^']+)'\)/g, "_ts('$1')")
-        .replace(/\bt\(`settings\.\$\{([^`]+)\}`\)/g, '_ts($1)')
+      const rawMid = stripped.slice(sStart, sEnd)
+      // Pick a 1B identifier unused in this function scope (safe against inner params too).
+      const used1 = new Set(rawMid.match(/(?<![.\w$])[a-zA-Z_$](?![\w$])/g) ?? [])
+      const tsName = ['_s', 'b', 'c', 'g', 'j', 'm', 'w', 'K', 'N', 'U', 'W'].find((ch) => ch.length === 1 && !used1.has(ch)) ?? '_ts'
+      const mid = rawMid
+        .replace('function createSettingsComponent(react, runtime, t) {', `function createSettingsComponent(react, runtime, t) {\n  const ${tsName} = (k) => t('settings.' + k)`)
+        .replace(/\bt\('settings\.([^']+)'\)/g, `${tsName}('$1')`)
+        .replace(/\bt\(`settings\.\$\{([^`]+)\}`\)/g, `${tsName}($1)`)
       stripped = head + mid + stripped.slice(sEnd)
     }
   }
@@ -971,7 +983,7 @@ function applyMicroOptimizations(chunksList, rawDecls) {
   const allCode = chunksList.filter((c) => !isSkippedChunk(c)).join('\n')
   const allSkippedCode = chunksList.filter((c) => isSkippedChunk(c)).join('\n')
   // Build collision-free 2-byte short identifier pool excluding every existing 2-char token, JS keywords, and preamble helpers.
-  const USED_2B = new Set(['do','if','in','of','as','is','_g','_s','_a','_d','_o','_n','_p','_r','_f','_m','_t','_c','_e','_i'])
+  const USED_2B = new Set(['do','if','in','of','as','is','_g','_s','_a','_d','_o','_n','_p','_r','_f','_m','_t','_c','_e','_i','_0','_1','_2','_3','_4','_5','_6','_7','_8','_9','a0','a1','a2','a3','a4'])
   for (const hm of ['_ae','_re','_js','_mf','_dn','_N','_u','_S','_M','_iA','_is','_if','_io','_in','_ib','_nf','_ni','_mx','_mn','_mr','_of','_ok','_pf','_pd','_sp','_ps','_ds']) {
     if (hm.length === 2) USED_2B.add(hm)
   }
@@ -1416,7 +1428,7 @@ function replaceTypeofChecks(src) {
   const BROWSER_GLOBALS = [
     'document','window','navigator','performance','location','history','screen','localStorage','sessionStorage','crypto','fetch','console','alert','confirm','prompt','getComputedStyle','getSelection','matchMedia','requestAnimationFrame','cancelAnimationFrame','MutationObserver','ResizeObserver','IntersectionObserver','AbortController','AbortSignal','URL','URLSearchParams','Event','KeyboardEvent','MouseEvent','PointerEvent','FocusEvent','InputEvent','CustomEvent','Node','Element','HTMLElement','SVGElement','Document','Window','Range','Selection','Text','DocumentFragment','CSS','CSSStyleSheet','DOMRect','DOMParser','FormData','Headers','Request','Response','Blob','File','Intl','JSON','Math','Date','Array','Object','String','Number','Boolean','RegExp','Error','TypeError','RangeError','SyntaxError','Map','Set','WeakMap','WeakSet','Promise','Symbol','Proxy','Reflect','setTimeout','clearTimeout','setInterval','clearInterval','queueMicrotask','react','props','style','children','className','key','ref','label','title','type','name','status','origin','self','top','parent','length','frames','closed','opener',
   ]
-  const SAFE_ALPHA_LOCALS = new Set(['state','event','assist','value','result','config','painted','current','text','target','body','index','message','candidates','anchor','next','options','error','patch','card','budget','entry','items','lines','draft','notice','session','prefix','suffix','action','input','panel','timer','width','height','count','found','saved','clean','match','parts','token','field','bytes','chars','limit','delay','start','delta','score','words','depth','total'])
+  const SAFE_ALPHA_LOCALS = new Set(['state','event','assist','value','result','config','painted','current','text','target','body','index','message','candidates','anchor','next','options','error','patch','card','budget','entry','items','lines','draft','notice','session','prefix','suffix','action','input','panel','timer','width','height','count','found','saved','clean','match','parts','token','field','bytes','chars','limit','delay','start','delta','score','words','depth','total','env','now','idx','raw','key'])
   const NEVER_ALPHA = new Set([
     ...SAFE_SKIP_NAMES,
     ...TYPE_HELPER_GLOBALS,
@@ -1555,9 +1567,12 @@ function replaceTypeofChecks(src) {
   for (let ci = 0; ci < finalChunks.length; ci += 1) {
     if (isSkippedChunk(chunksList[ci])) continue
     scanAlphaTokens(finalChunks[ci], (_s, _e, word, flags) => {
-      if (word.length < 4 || NEVER_ALPHA.has(word)) return
+      if ((word.length < 4 && !SAFE_ALPHA_LOCALS.has(word)) || NEVER_ALPHA.has(word)) return
       if (flags.isLabel) { alphaLabels.add(word); return }
-      if (flags.isMethodKey || flags.isAccessor) { alphaBlocked.add(word); return }
+      if (flags.isMethodKey || flags.isAccessor) {
+        if (!SAFE_ALPHA_LOCALS.has(word)) alphaBlocked.add(word)
+        return
+      }
       if (flags.isPropAccess || flags.isObjKey) return
       let st = alphaStats.get(word)
       if (st === undefined) { st = { norm: 0, sh: 0 }; alphaStats.set(word, st) }
@@ -1575,10 +1590,10 @@ function replaceTypeofChecks(src) {
       if (m[1] && CTRL_KW.has(m[1])) continue
       const list = m[2].split(',')
       for (const rawP of list) {
-        const pm = /^\s*([a-z][a-zA-Z0-9_]{3,})(?:\s*=.*)?\s*$/.exec(rawP)
+        const pm = /^\s*([a-z][a-zA-Z0-9_]{2,})(?:\s*=.*)?\s*$/.exec(rawP)
         if (pm === null) continue
         const p = pm[1]
-        if (!PARAM_SKIP.has(p) && !NEVER_ALPHA.has(p)) alphaDecls.add(p)
+        if ((p.length >= 4 || SAFE_ALPHA_LOCALS.has(p)) && !PARAM_SKIP.has(p) && !NEVER_ALPHA.has(p)) alphaDecls.add(p)
       }
     }
   }
@@ -1595,7 +1610,8 @@ function replaceTypeofChecks(src) {
   for (const [word, st] of alphaStats) {
     if (!alphaDecls.has(word) || alphaLabels.has(word) || alphaBlocked.has(word) || NEVER_ALPHA.has(word)) continue
     if (rawDecls.has(word) && !SAFE_SHORTEN_RE.test(word)) continue
-    if (new RegExp(`\\b${word}\\b`).test(allSkippedCode)) continue
+    // Check non-string skipped code only for non-verified locals; SAFE_ALPHA_LOCALS are purely local & never shadow skipped top-levels (SAFE_SKIP_NAMES).
+    if (!SAFE_ALPHA_LOCALS.has(word) && new RegExp(`\\b${word}\\b`).test(skippedCodeOnly)) continue
     const netSave = st.norm * (word.length - 2) - st.sh * 3
     if (netSave >= 4) alphaCandidates.push([netSave, word])
   }
@@ -1723,49 +1739,7 @@ function replaceTypeofChecks(src) {
       .replace(NULL_OR_UNDEF_EQ, '$1$2==_N')
       .replace(NULL_OR_UNDEF_NE, '$1$2!=_N'))
   ))
-  const styleCounts = new Map()
-  const styleSym = internMap.get('style')
-  const styleKeyPat = styleSym ? `(?:style|\\[${styleSym}\\])` : 'style'
-  const STYLE_RE = new RegExp(`(?<![.\\w$])${styleKeyPat}:(\\{[^{}()?=;\`]+\\})`, 'g')
-  const internSymSet = new Set(internDecls.map((d) => d.slice(0, d.indexOf('='))))
-  for (let ci = 0; ci < finalOptChunks.length; ci += 1) {
-    if (isSkippedChunk(chunksList[ci])) continue
-    for (const m of finalOptChunks[ci].matchAll(STYLE_RE)) {
-      const body = m[1]
-      if (body.length < 14 || body.includes('...')) continue
-      // Verify every key is plain ident or `[internSym]` and every value is literal/interned/const.
-      let safe = true
-      for (const pm of body.slice(1, -1).split(',')) {
-        const idx = pm.indexOf(':')
-        if (idx <= 0) { safe = false; break }
-        const keyPart = pm.slice(0, idx).trim()
-        if (keyPart.startsWith('[')) {
-          if (!keyPart.endsWith(']') || !internSymSet.has(keyPart.slice(1, -1))) { safe = false; break }
-        } else if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(keyPart)) { safe = false; break }
-        const val = pm.slice(idx + 1).trim()
-        if (!/^(?:'[^'\\]*'|"[^"\\]*"|-?\d+(?:\.\d+)?|NMP_[A-Z0-9_]+|[A-Za-z_$][A-Za-z0-9_$]{1,2})$/.test(val)) { safe = false; break }
-        if (!val.startsWith("'") && !val.startsWith('"') && !/^-?\d/.test(val) && !val.startsWith('NMP_') && !internSymSet.has(val) && val !== '_N' && val !== '_u') { safe = false; break }
-      }
-      if (!safe) continue
-      styleCounts.set(body, (styleCounts.get(body) ?? 0) + 1)
-    }
-  }
-  const styleHoistMap = new Map()
-  const styleHoistDecls = []
-  for (const [body, cnt] of styleCounts) {
-    const save = cnt * (body.length - 2) - (body.length + 4)
-    if (save >= 8) {
-      const sym = nextShort()
-      styleHoistMap.set(body, sym)
-      styleHoistDecls.push(`${sym}=${body}`)
-    }
-  }
-  const styleChunks = styleHoistMap.size === 0 ? finalOptChunks : finalOptChunks.map((chunk, ci) => (
-    isSkippedChunk(chunksList[ci]) ? chunk : transformCodeOutsideStrings(chunk, (c) => c.replace(STYLE_RE, (m, body) => {
-      const sym = styleHoistMap.get(body)
-      return sym !== undefined ? `${styleSym ? `[${styleSym}]` : 'style'}:${sym}` : m
-    }))
-  ))
+  const styleChunks = finalOptChunks
   // 1-byte DOM element helpers (`D`/`E`/`G` from unused 1-byte pool) + safe browser global aliases (`document`/`window`/`rAF`/`cAF`).
   const codeIdsOnly = new Set()
   const scanBareSingleIds = (src) => {
@@ -1820,11 +1794,11 @@ function replaceTypeofChecks(src) {
   for (const ch of chunksList) {
     if (isSkippedChunk(ch) && !ch.includes('const NMP_LOCALE_') && !ch.includes('const __NMP_I18N_KEYS')) scanBareSingleIds(ch)
   }
+  const internSymSetPre = new Set(internDecls.map((d) => d.slice(0, d.indexOf('='))))
   for (const d of internDecls) codeIdsOnly.add(d.slice(0, d.indexOf('=')))
-  for (const d of styleHoistDecls) codeIdsOnly.add(d.slice(0, d.indexOf('=')))
   const free1B = []
   for (const c1 of 'DEFGJKNOQRVWXY') {
-    if (!codeIdsOnly.has(c1) && !internSymSet.has(c1)) free1B.push(c1)
+    if (!codeIdsOnly.has(c1) && !internSymSetPre.has(c1)) free1B.push(c1)
     if (free1B.length >= 7) break
   }
   const divSym = internMap.get('div')
@@ -1835,7 +1809,7 @@ function replaceTypeofChecks(src) {
   if (free1B.length >= 3 && divSym && spanSym && btnSym) {
     const dH = free1B.shift(), sH = free1B.shift(), bH = free1B.shift()
     const rEH = nextShort()
-    domHelpers.push(`${rEH}=react.createElement`, `${dH}=(p,...c)=>${rEH}('div',p,...c)`, `${sH}=(p,...c)=>${rEH}('span',p,...c)`, `${bH}=(p,...c)=>${rEH}(${btnSym},{type:${btnSym},...p},...c)`)
+    domHelpers.push(`${rEH}=react.createElement`, `${dH}=(p,...c)=>${rEH}(${divSym},p,...c)`, `${sH}=(p,...c)=>${rEH}(${spanSym},p,...c)`, `${bH}=(p,...c)=>${rEH}(${btnSym},{type:${btnSym},...p},...c)`)
     const divRe = new RegExp(`(?<![.\\w$])h\\(${divSym},`, 'g')
     const spanRe = new RegExp(`(?<![.\\w$])h\\(${spanSym},`, 'g')
     const btnRe = new RegExp(`(?<![.\\w$])h\\(${btnSym},\\{type:${btnSym},`, 'g')
@@ -2095,6 +2069,51 @@ function replaceTypeofChecks(src) {
       return out + chunk.slice(pos)
     })
   }
+  // Wave 31 P4: Run styleHoist AFTER memMap so computed `[internSym]` style objects match & hoist!
+  const styleCounts = new Map()
+  const styleSym = internMap.get('style')
+  const styleKeyPat = styleSym ? `(?:style|\\[${styleSym}\\])` : 'style'
+  const STYLE_RE = new RegExp(`(?<![.\\w$])${styleKeyPat}:(\\{[^{}()?=;\`]+\\})`, 'g')
+  const internSymSet = new Set(internDecls.map((d) => d.slice(0, d.indexOf('='))))
+  for (let ci = 0; ci < domChunks.length; ci += 1) {
+    if (isSkippedChunk(chunksList[ci])) continue
+    for (const m of domChunks[ci].matchAll(STYLE_RE)) {
+      const body = m[1]
+      if (body.length < 14 || body.includes('...')) continue
+      let safe = true
+      for (const pm of body.slice(1, -1).split(',')) {
+        const idx = pm.indexOf(':')
+        if (idx <= 0) { safe = false; break }
+        const keyPart = pm.slice(0, idx).trim()
+        if (keyPart.startsWith('[')) {
+          if (!keyPart.endsWith(']') || !internSymSet.has(keyPart.slice(1, -1))) { safe = false; break }
+        } else if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(keyPart)) { safe = false; break }
+        const val = pm.slice(idx + 1).trim()
+        if (!/^(?:'[^'\\]*'|"[^"\\]*"|-?\d+(?:\.\d+)?|NMP_[A-Z0-9_]+|[A-Za-z_$][A-Za-z0-9_$]{1,2})$/.test(val)) { safe = false; break }
+        if (!val.startsWith("'") && !val.startsWith('"') && !/^-?\d/.test(val) && !val.startsWith('NMP_') && !internSymSet.has(val) && val !== '_N' && val !== '_u') { safe = false; break }
+      }
+      if (!safe) continue
+      styleCounts.set(body, (styleCounts.get(body) ?? 0) + 1)
+    }
+  }
+  const styleHoistMap = new Map()
+  const styleHoistDecls = []
+  for (const [body, cnt] of styleCounts) {
+    const save = cnt * (body.length - 2) - (body.length + 4)
+    if (save >= 8) {
+      const sym = nextShort()
+      styleHoistMap.set(body, sym)
+      styleHoistDecls.push(`${sym}=${body}`)
+    }
+  }
+  if (styleHoistMap.size > 0) {
+    domChunks = domChunks.map((chunk, ci) => (
+      isSkippedChunk(chunksList[ci]) ? chunk : transformCodeOutsideStrings(chunk, (c) => c.replace(STYLE_RE, (m, body) => {
+        const sym = styleHoistMap.get(body)
+        return sym !== undefined ? `${styleSym ? `[${styleSym}]` : 'style'}:${sym}` : m
+      }))
+    ))
+  }
   // Wave 30: Self-contained `typeof document`/`window` check folds + boolean `===!0` / `new Map()` / `new Set()` helpers.
   const bEqH = nextShort(), nMpH = nextShort(), nStH = nextShort()
   domHelpers.push(`${bEqH}=v=>v===!0`, `${nMpH}=()=>new Map()`, `${nStH}=()=>new Set()`)
@@ -2106,8 +2125,8 @@ function replaceTypeofChecks(src) {
       let s = c
         .replace(/(?<![.\w$])new Map\(\)/g, `${nMpH}()`)
         .replace(/(?<![.\w$])new Set\(\)/g, `${nStH}()`)
-        .replace(/(?<![.\w$])([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\[\w+\])*)===!0(?![\w$])/g, `${bEqH}($1)`)
-        .replace(/(?<![.\w$])([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\[\w+\])*)!==!0(?![\w$])/g, `!${bEqH}($1)`)
+        .replace(/(?<![.\w$])([A-Za-z_$][\w$]*(?:\?\.[A-Za-z_$][\w$]*|\.[A-Za-z_$][\w$]*|\??\[[^\]]+\]|\(\))*)===!0(?![\w$])/g, `${bEqH}($1)`)
+        .replace(/(?<![.\w$])([A-Za-z_$][\w$]*(?:\?\.[A-Za-z_$][\w$]*|\.[A-Za-z_$][\w$]*|\??\[[^\]]+\]|\(\))*)!==!0(?![\w$])/g, `!${bEqH}($1)`)
         .replace(/(^|[;\n(])([A-Za-z_$][\w$]*)\+=1(?=[;\n)])/g, '$1$2++')
         .replace(/(^|[;\n(])([A-Za-z_$][\w$]*)-=1(?=[;\n)])/g, '$1$2--')
       if (docAlias) {
@@ -2139,30 +2158,29 @@ function replaceTypeofChecks(src) {
   ]
   domChunks = domChunks.map((chunk, ci) => {
     if (!chunksList[ci].includes('function nmpUnpackLzAll')) return chunk
-    let s = chunk
-    for (const [oldNm, newNm] of I18N_INTERNAL_RENAMES) {
-      s = s.replace(new RegExp(`(?<![.\\w$])${oldNm}(?![\\w$])`, 'g'), newNm)
-    }
-    // Self-contained compaction of `i18n.js` bodies (keeps wave9c slice & all contracts intact, zero external helper refs).
-    s = transformCodeOutsideStrings(s, (c) => c
-      .replace(/^const /gm, 'let ')
-      .replace(/if\(dist>=len\)out\+=out\.slice\(start,start\+len\)\nelse for\(let k=0;k<len;k\+=1\)out\+=out\[start\+k\]/g, 'if(dist>=len)out+=out.slice(start,start+len);else for(let k=0;k<len;k++)out+=out[start+k]')
-      .replace(/\bconst (?=(?:cached|nextSeen|primary|dictionary|fallback|packed|plain|lines|start|code|dist|seed|next|idx|nl|end)\b)/g, 'let ')
-      .replace(/(?<![.\w$])(cached|nextSeen|primary|dictionary|fallback|packed|plain|lines|start|code|dist|seed|next)(?![\w$])/g, (m) => ({
-        cached: '_0', nextSeen: '_1', primary: '_2', dictionary: '_3', fallback: '_4',
-        packed: '_7', plain: '_8', lines: '_9',
-        start: 'a0', code: 'a1', dist: 'a2', seed: 'a3', next: 'a4',
-      }[m] ?? m)))
-    s = s.replace(/\bconst (?!NMP_DICTIONARIES\b)/g, 'let ')
-    return s
+    // Self-contained compaction of `i18n.js` bodies inside transformCodeOutsideStrings (zero string mutation!).
+    return transformCodeOutsideStrings(chunk, (c) => {
+      let s = c
+      for (const [oldNm, newNm] of I18N_INTERNAL_RENAMES) {
+        s = s.replace(new RegExp(`(?<![.\\w$])${oldNm}(?![\\w$])`, 'g'), newNm)
+      }
+      return s
+        .replace(/^const /gm, 'let ')
+        .replace(/\bconst (?!NMP_DICTIONARIES\b)/g, 'let ')
+        .replace(/(?<![.\w$])(cached|nextSeen|primary|dictionary|fallback|packed|plain|lines|start|code|dist|seed|next)(?![\w$])/g, (m) => ({
+          cached: '_0', nextSeen: '_1', primary: '_2', dictionary: '_3', fallback: '_4',
+          packed: '_7', plain: '_8', lines: '_9',
+          start: 'a0', code: 'a1', dist: 'a2', seed: 'a3', next: 'a4',
+        }[m] ?? m))
+    })
   })
   // Wave 30: Fold repeated `{ok:!1,[reasonKey]:x}` failure objects into a 2B helper per top key (net ~-550 B).
   const failKeyCounts = new Map()
-  const FAIL_OBJ_RE = /\{ok:!1,\[([A-Za-z_$][\w$]*)\]:/g
+  const F_CALL_RE = /\{ok:!1,\[([A-Za-z_$][\w$]*)\]:([^,{}]+)\}/g
   for (let ci = 0; ci < domChunks.length; ci += 1) {
     if (isSkippedChunk(chunksList[ci])) continue
     transformCodeOutsideStrings(domChunks[ci], (c) => {
-      for (const m of c.matchAll(FAIL_OBJ_RE)) failKeyCounts.set(m[1], (failKeyCounts.get(m[1]) ?? 0) + 1)
+      for (const m of c.matchAll(F_CALL_RE)) failKeyCounts.set(m[1], (failKeyCounts.get(m[1]) ?? 0) + 1)
       return c
     })
   }
@@ -2176,7 +2194,6 @@ function replaceTypeofChecks(src) {
   }
   if (failHelpers.length > 0) {
     const fMap = new Map(failHelpers)
-    const F_CALL_RE = /\{ok:!1,\[([A-Za-z_$][\w$]*)\]:([^,{}]+)\}/g
     domChunks = domChunks.map((chunk, ci) => {
       if (isSkippedChunk(chunksList[ci])) return chunk
       return transformCodeOutsideStrings(chunk, (c) => c.replace(F_CALL_RE, (m, k, v, offset) => {
@@ -2204,6 +2221,75 @@ function replaceTypeofChecks(src) {
     }
     return mergeConsecutiveDecls(s)
   })
+  // Wave 31 P5+P9: Fold repeated `data-nmp-` (64x) and `next-message-predictor` (27x) prefixes into 2B constants (~-687 B).
+  const dnmpH = nextShort(), nmpNameH = nextShort()
+  domHelpers.push(`${dnmpH}='data-nmp-'`, `${nmpNameH}='next-message-predictor'`)
+  domChunks = domChunks.map((chunk, ci) => {
+    if (isSkippedChunk(chunksList[ci])) return chunk
+    const edits = []
+    scanStringTokens(chunk, (start, end, raw, _q, kind) => {
+      if (raw.startsWith('data-nmp-') && raw.length > 9 && raw !== 'data-nmp-setting') {
+        const rest = raw.slice(9)
+        if (kind === 'val') edits.push([start, end, `${dnmpH}+'${rest}'`])
+        else if (kind === 'qkey') edits.push([start, end, `[${dnmpH}+'${rest}']`])
+      } else if (raw.includes('next-message-predictor') && kind === 'val') {
+        if (raw === 'next-message-predictor') {
+          edits.push([start, end, nmpNameH])
+        } else {
+          const idxN = raw.indexOf('next-message-predictor')
+          const pre = raw.slice(0, idxN)
+          const post = raw.slice(idxN + 22)
+          const parts = []
+          if (pre !== '') parts.push(`'${pre}'`)
+          parts.push(nmpNameH)
+          if (post !== '') parts.push(`'${post}'`)
+          edits.push([start, end, parts.join('+')])
+        }
+      }
+    })
+    if (edits.length === 0) return chunk
+    let out = '', pos = 0
+    for (let ei = 0; ei < edits.length; ei += 1) {
+      const [s, e, rep] = edits[ei]
+      const prevCh = s > 0 ? chunk[s - 1] : ''
+      const nextCh = e < chunk.length ? chunk[e] : ''
+      const needPre = !rep.startsWith('[') && !rep.startsWith("'") && /[A-Za-z0-9_$]/.test(prevCh)
+      const needPost = !rep.startsWith('[') && !rep.endsWith("'") && /[A-Za-z0-9_$]/.test(nextCh)
+      out += chunk.slice(pos, s) + (needPre ? ' ' : '') + rep + (needPost ? ' ' : '')
+      pos = e
+    }
+    return out + chunk.slice(pos)
+  })
+  // Wave 31 P11: Hoist repeated `flexCol(g,x)` and `flexRow(g,x)` style objects after styleHoist.
+  const flexColSym = internMap.get('flexDirection')
+  const dispSym = internMap.get('display')
+  const alignSym = internMap.get('alignItems')
+  const colValSym = internMap.get('column')
+  const flexValSym = internMap.get('flex')
+  const centerValSym = internMap.get('center')
+  if (flexColSym && dispSym && alignSym && colValSym && flexValSym && centerValSym) {
+    const fcRe = new RegExp(`\\{\\[${dispSym}\\]:${flexValSym},\\[${flexColSym}\\]:${colValSym},gap:([^,{}]+),([^}]+)\\}`, 'g')
+    const frRe = new RegExp(`\\{\\[${dispSym}\\]:${flexValSym},\\[${alignSym}\\]:${centerValSym},gap:([^,{}]+),([^}]+)\\}`, 'g')
+    let fcHits = 0, frHits = 0
+    for (let ci = 0; ci < domChunks.length; ci += 1) {
+      if (isSkippedChunk(chunksList[ci])) continue
+      transformCodeOutsideStrings(domChunks[ci], (c) => {
+        fcHits += (c.match(fcRe) ?? []).length
+        frHits += (c.match(frRe) ?? []).length
+        return c
+      })
+    }
+    if (fcHits >= 4) {
+      const fcH = nextShort()
+      domHelpers.push(`${fcH}=(g,x)=>({[${dispSym}]:${flexValSym},[${flexColSym}]:${colValSym},gap:g,...x})`)
+      domChunks = domChunks.map((chunk, ci) => (isSkippedChunk(chunksList[ci]) ? chunk : transformCodeOutsideStrings(chunk, (c) => c.replace(fcRe, (_m, g, rest) => `${fcH}(${g},{${rest}})`))))
+    }
+    if (frHits >= 4) {
+      const frH = nextShort()
+      domHelpers.push(`${frH}=(g,x)=>({[${dispSym}]:${flexValSym},[${alignSym}]:${centerValSym},gap:g,...x})`)
+      domChunks = domChunks.map((chunk, ci) => (isSkippedChunk(chunksList[ci]) ? chunk : transformCodeOutsideStrings(chunk, (c) => c.replace(frRe, (_m, g, rest) => `${frH}(${g},{${rest}})`))))
+    }
+  }
   // Wave 29: Shrink 18 non-contract 3B preamble helpers to collision-free 2B symbols (keeping `_iA`, `_is`, `_if`, `_io`, `_in` verbatim for Wave 22+ contracts!).
   const PREAMBLE_3B_HELPERS = ['_ib','_nf','_ni','_mx','_mn','_mr','_mf','_of','_ok','_pf','_js','_dn','_ae','_re','_pd','_sp','_ps','_ds']
   const preambleRename = new Map()

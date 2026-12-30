@@ -17,7 +17,7 @@ export const PROMPT_VERSION_V4_TAIL = 'nmp-v4-tail'
 
 const LANG_EN_FUNCTION_WORDS_RE = /\b(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b/iu
 // Exclude CLI flags/paths (`-a`, `-it`, `my-feature`, `a/src/app.js`) and quoted args (`-m "fix the bug"`) when detecting bare CLI commands.
-const LANG_CLI_EN_PROSE_RE = /(?<![-/=:])\b(?:the|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how)\b(?![-/=:])/iu
+const LANG_CLI_EN_PROSE_RE = /(?<![-/=:])\b(?:the|an|is|are|was|were|it|to|on|in|of|my|our|we|you|sure|ahead|please|can|could|should|would|this|that|for|with|from|into|have|has|not|but|and|what|why|how|failed|fails|failing|crashed|crashes|hangs|hanging|broken|slow|error|errors|stopped|exits|exited|shows|keeps|needs|missing|wrong|stuck|outdated|refused|timed?out)\b(?![-/=:])/iu
 const LANG_CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u
 const LANG_CJK_GLOBAL_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/gu
 const LANG_LATIN_WORD_RE = /[A-Za-z]{2,}/gu
@@ -29,10 +29,10 @@ const LANG_INLINE_CODE_RE = /`[^`\n]{1,200}`/gu
 const LANG_SHORT_QUOTED_CJK_RE = /['"“‘][\u3400-\u9fff]{1,6}['"”’]/gu
 const LANG_URL_RE = /https?:\/\/[^\s]+/giu
 const LANG_PATH_RE = /(?:^|[\s"'`(])(?:[A-Za-z0-9_.-]+\/){1,8}[A-Za-z0-9_.-]+/gu
-const LANG_TRACE_LINE_RE = /^\s*(?:at\s+\S+.*|File\s+"[^"]+",\s+line\s+\d+.*|Traceback\s+\(most\s+recent\s+call\s+last\):|goroutine\s+\d+.*|thread\s+'[^']+'\s+panicked\s+at.*|error\[E\d+\]:.*|(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|ValueError|KeyError|RuntimeError|Error|FAIL|Expected:|Received:)[^\n]*)$/gmu
+const LANG_TRACE_LINE_RE = /^\s*(?:at\s+(?:async\s+|new\s+)?(?:[A-Za-z_$][\w$.<>]*\s*(?:\(|:\d+)|\S+:\d+).*|File\s+"[^"]+",\s+line\s+\d+.*|Traceback\s+\(most\s+recent\s+call\s+last\):|goroutine\s+\d+.*|thread\s+'[^']+'\s+panicked\s+at.*|error\[E\d+\]:.*|(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|ValueError|KeyError|RuntimeError|Error|FAIL|Expected:|Received:)[^\n]*)$/gmu
 const LANG_CN_COLON_ERR_RE = /(?<=：)\s*(?:[A-Z][a-z]+(?:Error|Exception)|E(?:NOENT|ACCES|TIMEDOUT|CONNREFUSED|BUSY|PERM))[^\n]{0,120}/gu
 const LANG_ERR_COLON_RE = /\b[A-Z][a-z]+(?:Error|Exception)(?:\s*\[[^\]]+\])?\s*:\s*[^\n]{0,120}/gu
-const LANG_INLINE_CLI_RE = /\b(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker|kubectl|gh|tsc|eslint|vitest|jest|curl|deno|psql|redis-cli|aws|ssh|rg|grep|terraform|helm|mvn|gradle|dotnet|swift|flutter|ruff|mypy|playwright)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+(?:=[^\s\u3400-\u9fff]+)?|(?!(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|show|shows|did|does|why|how|what|here|there|when|with|from|into|that|this|but|and|not|fail|failed|fails|work|works|print|prints|return|returns|output|outputs)\b)[A-Za-z0-9_.:/@=-]+)){0,4}|\bgo\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bnode\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bmake\s+(?:-[A-Za-z]|[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)(?=\s|$))/gu
+const LANG_INLINE_CLI_RE = /\b(?:(?:git|npm|pnpm|yarn|bun|npx|pytest|python3?|pip|uv|cargo|docker(?:-compose|\s+compose)?|kubectl|gh|tsc|eslint|vitest|jest|curl|deno|psql|redis-cli|aws|ssh|rg|grep|terraform|helm|mvn|gradle|dotnet|swift|flutter|ruff|mypy|playwright)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+(?:=[^\s\u3400-\u9fff]+)?|(?!(?:the|a|an|is|are|was|were|it|to|on|in|of|my|our|we|you|show|shows|did|does|why|how|what|here|there|when|with|from|into|that|this|but|and|not|fail|failed|fails|work|works|print|prints|return|returns|output|outputs)\b)[A-Za-z0-9_.:/@=-]+)){0,5}|\bgo\s+(?:test|build|run|mod|vet|fmt|get|install|doc|env|version)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bnode\s+(?:--?[A-Za-z-]+|\S+\.[cm]?js)\b(?:[ \t]+(?:--?[A-Za-z0-9_.-]+|[./A-Za-z0-9_:-]+)){0,3}|\bmake\s+(?:-[A-Za-z]|[a-z0-9_.-]+(?:=[A-Za-z0-9_./-]+)?)(?=\s|$))/gu
 
 function stripCodeAndPathsForLang(raw) {
   let s = String(raw ?? '')
@@ -356,17 +356,50 @@ function sanitizePromptSnippet(text) {
   )
 }
 
+const TRANSCRIPT_CONFUSABLES_RE = /[\u0370-\u04FF\uFF00-\uFFEF]/u
+const TRANSCRIPT_CONFUSABLES_MAP = {
+  а: 'a', е: 'e', о: 'o', р: 'p', с: 'c', х: 'x', у: 'y', і: 'i',
+  А: 'A', Е: 'E', О: 'O', Р: 'P', С: 'C', Х: 'X', У: 'Y', І: 'I',
+  Α: 'A', Ε: 'E', Ο: 'O', Ρ: 'P', Τ: 'T', Υ: 'Y', Η: 'H', Ι: 'I', Κ: 'K', Μ: 'M', Ν: 'N', Χ: 'X', Ζ: 'Z',
+}
+const TRANSCRIPT_ROLE_LINE_RE = /^([ \t\u00A0\u3000>#*+-]*(?:\d+[.)、]\s*)?(?:[*_`]+)?)(Turn[\s\u00A0\u3000]+facts|回合事实|(?:System|Assistant|Developer|User|Tool|Human|用户|助手|系统)(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55\uFE13\u02D0\uA789\u2236]|Note(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55\uFE13\u02D0\uA789\u2236]|补充(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55\uFE13\u02D0\uA789\u2236])/giu
+
+function foldTranscriptRoleToken(raw) {
+  const nfkc = raw.normalize('NFKC')
+  let out = ''
+  for (let i = 0; i < nfkc.length; i += 1) {
+    const ch = nfkc[i]
+    out += Object.prototype.hasOwnProperty.call(TRANSCRIPT_CONFUSABLES_MAP, ch) ? TRANSCRIPT_CONFUSABLES_MAP[ch] : ch
+  }
+  return out
+}
+
 function escapeTranscriptBody(raw) {
-  return raw
+  const body = raw
     .replace(INVISIBLE_UNICODE_RE, '')
     .replace(/\r\n?/gu, '\n')
     .replace(/([\v\f\u0085\u2028\u2029]+)/gu, '\n')
-    .replace(/[<＜][|｜][^|｜]*[|｜][>＞]|<<\/?SYS>>|<(?:start|end)_of_turn>|<!\[CDATA\[|<!--/gu, '［delim］')
+    .replace(/[<＜]\s*[|｜][^|｜]*[|｜]\s*[>＞]|<<\/?SYS>>|<(?:start|end)_of_turn>|<!\[CDATA\[|<!--/gu, '［delim］')
     .replace(/\[\/?INST\]/giu, '［inst］')
     .replace(/^([ \t\u00A0\u3000]*#{1,6}[ \t]+)(System|Assistant|Developer|User|Tool|Human|用户|助手|系统)\b/gimu, '$1〔$2〕')
     .replace(/^([ \t\u00A0\u3000>#*+-]*(?:\d+[.)、]\s*)?(?:[*_`]+)?)[[［][\s\u00A0\u3000]*(User|Assistant|System|Developer|Tool|Human|用户|助手|系统)[\s\u00A0\u3000]*[\]］]/gimu, '$1［$2］')
     .replace(/^([ \t\u00A0\u3000>#*+-]*(?:\d+[.)、]\s*)?(?:[*_`]+)?)(Turn[\s\u00A0\u3000]+facts|回合事实|(?:System|Assistant|Developer|User|Tool|Human|用户|助手|系统)(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55\uFE13\u02D0\uA789\u2236]|Note(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55\uFE13\u02D0\uA789\u2236]|补充(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55\uFE13\u02D0\uA789\u2236])/gimu, '$1〔$2〕')
-    .replace(/[<＜]\s*\/?\s*(?:next_user_message_prediction|system|assistant|user|developer|tool_call|tool_result|function_calls|invoke|thinking|reasoning|instructions|prompt|rules)\b[^>＞]*[>＞]/giu, '［nmp-tag］')
+    .replace(/[<＜]\s*\/?\s*(?:next_user_message_prediction|system|assistant|user|developer|tool_call|tool_result|function_calls|invoke|thinking|reasoning|instructions|prompt|rules)\b(?:[^>＞]*[>＞]|(?=\s|$))/giu, '［nmp-tag］')
+  if (!TRANSCRIPT_CONFUSABLES_RE.test(body)) return body
+  return body.split('\n').map((line) => {
+    const folded = foldTranscriptRoleToken(line)
+    const m = TRANSCRIPT_ROLE_LINE_RE.exec(folded)
+    TRANSCRIPT_ROLE_LINE_RE.lastIndex = 0
+    if (m === null) return line
+    // Guard against already-wrapped lines like `〔System:〕`.
+    if (line.includes('〔') && m[1].trim() === '') return line
+    const leadLen = m[1].length
+    const tokLen = m[2].length
+    if (line.length >= leadLen + tokLen) {
+      return `${line.slice(0, leadLen)}〔${line.slice(leadLen, leadLen + tokLen)}〕${line.slice(leadLen + tokLen)}`
+    }
+    return `〔${line}〕`
+  }).join('\n')
 }
 
 export function buildPredictionInput(messages, options) {

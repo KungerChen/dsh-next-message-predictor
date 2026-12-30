@@ -54,6 +54,44 @@ const NMP_IS_MAC = typeof navigator === 'object' && /Mac|iPhone|iPad|iPod/i.test
 const NMP_IS_LINUX = !NMP_IS_MAC && typeof navigator === 'object' && /Linux|X11/i.test(navigator.platform || navigator.userAgent || '')
 const NMP_PARTIAL_SHORTCUT_LABEL = formatPartialShortcut()
 const NMP_DECK_SHORTCUT_LABEL = formatDeckShortcut()
+const DECK_INTENTS = [
+  ['continue', 'ghost.intentContinue'],
+  ['verify', 'ghost.intentVerify'],
+  ['explain', 'ghost.intentExplain'],
+  ['shorter', 'ghost.intentShorter'],
+]
+
+function nmpRunInsertWithUndo({ runtime, painted, card, actions, insertText, onAfterInsert }) {
+  const input = findInput(card)
+  if (typeof actions?.captureInsertion !== 'function' || typeof actions?.insertText !== 'function') return false
+  const readOffer = () => nmpReadAdoption(runtime, painted, card, input)
+  const offer = readOffer()
+  if (offer === null) return false
+  const textToInsert = typeof insertText === 'string'
+    ? insertText
+    : (typeof offer.insertText === 'string' ? offer.insertText : offer.text)
+  let span = actions.captureInsertion()
+  const expectedOffset = typeof offer.matchedPrefix === 'string' ? offer.matchedPrefix.length : 0
+  if (span == null || span.start !== span.end || span.start !== expectedOffset) return false
+  if (span.draftRev !== offer.draftRev) {
+    runtime.markInsertRejected(offer)
+    return false
+  }
+  if (span.start === 0 && !nmpPrepareComposerUndo(input, () => {
+    if (!input.isConnected || findInput(card) !== input || runtime.assistStore.getSnapshot() !== painted ||
+      readOffer() === null) return false
+    const currentSpan = actions.captureInsertion()
+    if (currentSpan?.draftRev !== offer.draftRev || currentSpan.start !== 0 || currentSpan.end !== 0) return false
+    span = currentSpan
+    return true
+  })) return false
+  if (actions.insertText(textToInsert, span) !== true) {
+    runtime.markInsertRejected(offer)
+    return false
+  }
+  onAfterInsert(offer, expectedOffset)
+  return true
+}
 
 /**
  * N20 (R23 / R30 / R46): Verify from actual rendered layout whether the full suggestion
@@ -360,79 +398,49 @@ function nmpReadAdoption(runtime, painted, card, input) {
 
 /** Commit only the painted candidate and only through the native synchronous edit. */
 export function nmpAdoptSuggestion({ runtime, painted, card, actions, send = false }) {
-  const input = findInput(card)
-  if (typeof actions?.captureInsertion !== 'function' || typeof actions?.insertText !== 'function') return false
-  const readOffer = () => nmpReadAdoption(runtime, painted, card, input)
-  const offer = readOffer()
-  if (offer === null) return false
-  const textToInsert = typeof offer.insertText === 'string' ? offer.insertText : offer.text
-  const expectedOffset = typeof offer.matchedPrefix === 'string' ? offer.matchedPrefix.length : 0
-  // Strict zero-send invariant: partial / continuation completion NEVER calls submit().
-  const allowSend = send && expectedOffset === 0
-  let span = actions.captureInsertion()
-  if (span == null || span.start !== span.end || span.start !== expectedOffset) return false
-  if (span.draftRev !== offer.draftRev) {
-    runtime.markInsertRejected(offer)
-    return false
-  }
-  if (span.start === 0 && !nmpPrepareComposerUndo(input, () => {
-    if (!input.isConnected || findInput(card) !== input || runtime.assistStore.getSnapshot() !== painted ||
-      readOffer() === null) return false
-    const currentSpan = actions.captureInsertion()
-    if (currentSpan?.draftRev !== offer.draftRev || currentSpan.start !== 0 || currentSpan.end !== 0) return false
-    span = currentSpan
-    return true
-  })) return false
-  if (actions.insertText(textToInsert, span) !== true) {
-    runtime.markInsertRejected(offer)
-    return false
-  }
-  if (allowSend) {
-    try {
-      actions.submit()
-    } catch {
-      runtime.noteSendFeedback(offer.sessionId, 'send-outcome-unknown')
-    }
-  }
-  runtime.markAccepted(allowSend ? { ...offer, sent: true } : offer)
-  return true
+  return nmpRunInsertWithUndo({
+    runtime,
+    painted,
+    card,
+    actions,
+    onAfterInsert: (offer, expectedOffset) => {
+      // Strict zero-send invariant: partial / continuation completion NEVER calls submit().
+      const allowSend = send && expectedOffset === 0
+      if (allowSend) {
+        try {
+          actions.submit()
+        } catch {
+          runtime.noteSendFeedback(offer.sessionId, 'send-outcome-unknown')
+        }
+      }
+      runtime.markAccepted(allowSend ? { ...offer, sent: true } : offer)
+    },
+  })
 }
 
 /** Commit an arbitrary strict prefix of the remaining suggestion into the draft without ever submitting. */
 export function nmpAdoptPrefixChunk({ runtime, painted, card, actions, prefixText }) {
   const input = findInput(card)
-  if (typeof actions?.captureInsertion !== 'function' || typeof actions?.insertText !== 'function') return false
-  const offer = nmpReadAdoption(runtime, painted, card, input)
-  if (offer === null) return false
-  const remaining = typeof offer.insertText === 'string' ? offer.insertText : offer.text
+  const offerEarly = nmpReadAdoption(runtime, painted, card, input)
+  if (offerEarly === null) return false
+  const remaining = typeof offerEarly.insertText === 'string' ? offerEarly.insertText : offerEarly.text
   if (typeof prefixText !== 'string' || prefixText === '' || !remaining.startsWith(prefixText)) return false
   // Final chunk completes the suggestion -> delegate to full draft-only adoption & markAccepted.
   if (prefixText === remaining) return nmpAdoptSuggestion({ runtime, painted, card, actions, send: false })
-  const expectedOffset = typeof offer.matchedPrefix === 'string' ? offer.matchedPrefix.length : 0
-  let span = actions.captureInsertion()
-  if (span == null || span.start !== span.end || span.start !== expectedOffset) return false
-  if (span.draftRev !== offer.draftRev) {
-    runtime.markInsertRejected(offer)
-    return false
-  }
-  if (span.start === 0 && !nmpPrepareComposerUndo(input, () => {
-    if (!input.isConnected || findInput(card) !== input || runtime.assistStore.getSnapshot() !== painted ||
-      nmpReadAdoption(runtime, painted, card, input) === null) return false
-    const currentSpan = actions.captureInsertion()
-    if (currentSpan?.draftRev !== offer.draftRev || currentSpan.start !== 0 || currentSpan.end !== 0) return false
-    span = currentSpan
-    return true
-  })) return false
-  if (actions.insertText(prefixText, span) !== true) {
-    runtime.markInsertRejected(offer)
-    return false
-  }
-  // Synchronously advance continuation state so rapid Ctrl+→ / chunk click / Tab never races post-paint effects.
-  const postSpan = actions.captureInsertion()
-  if (typeof runtime.notePartialInserted === 'function') {
-    runtime.notePartialInserted(offer, prefixText, postSpan?.draftRev)
-  }
-  return true
+  return nmpRunInsertWithUndo({
+    runtime,
+    painted,
+    card,
+    actions,
+    insertText: prefixText,
+    onAfterInsert: (offer) => {
+      // Synchronously advance continuation state so rapid Ctrl+→ / chunk click / Tab never races post-paint effects.
+      const postSpan = actions.captureInsertion()
+      if (typeof runtime.notePartialInserted === 'function') {
+        runtime.notePartialInserted(offer, prefixText, postSpan?.draftRev)
+      }
+    },
+  })
 }
 
 /** Commit a partial prefix (Ctrl+ArrowRight) into the draft without submitting; keeps remaining suffix alive for multi-step adoption. */
@@ -741,7 +749,7 @@ export function createOverlayComponent(react, runtime, t) {
     useEffect(() => () => runtime.detachView(sessionId), [sessionId])
     useEffect(() => runtime.noteLegacy(chatParsed), [chatParsed])
 
-    const env = useMemo(() => (domEnv === null ? null : {
+    const buildViewEnv = (domPart) => ({
       sessionId: typeof sessionId === 'string' ? sessionId : '',
       turnId: candidate === null ? '' : `t${candidate.turn}a${candidate.assistantSeq}`,
       completedEventSeq: candidate === null ? 0 : candidate.completedEventSeq,
@@ -761,8 +769,10 @@ export function createOverlayComponent(react, runtime, t) {
       phase: typeof phase === 'string' ? phase : 'plain',
       queuedCount: Array.isArray(queue) ? queue.length : 0,
       pendingInteraction: pendingInteraction !== undefined && pendingInteraction !== null,
-      ...domEnv,
-    }), [
+      ...domPart,
+    })
+
+    const env = useMemo(() => (domEnv === null ? null : buildViewEnv(domEnv)), [
       sessionId, candidate, nodeCount, running, sessionBlank, sessionRemoved, awaitingFirstTurn, subagent,
       draft, draftRev, occurrences, attachmentIds, claim, phase, queue, pendingInteraction, domEnv,
     ])
@@ -790,30 +800,8 @@ export function createOverlayComponent(react, runtime, t) {
         focused: editorHasFocus(input) || (deckOpenRef.current && (deckFilterFocused || deckRef.current?.contains?.(document.activeElement) === true)),
         inputMissing: input === null,
       }
-      const nextEnv = {
-        sessionId: typeof sessionId === 'string' ? sessionId : '',
-        turnId: candidate === null ? '' : `t${candidate.turn}a${candidate.assistantSeq}`,
-        completedEventSeq: candidate === null ? 0 : candidate.completedEventSeq,
-        branchEpoch: 'v1',
-        contextRevision: `${nodeCount}:${candidate === null ? 0 : candidate.assistantSeq}`,
-        running,
-        hasFinalText: candidate !== null,
-        sessionBlank,
-        sessionRemoved,
-        awaitingFirstTurn,
-        canManageSession: subagent === null && !sessionRemoved,
-        draft: typeof draft === 'string' ? draft : '',
-        draftRev: typeof draftRev === 'number' ? draftRev : 0,
-        occurrencesCount: Array.isArray(occurrences) ? occurrences.length : 0,
-        attachmentCount: Array.isArray(attachmentIds) ? attachmentIds.length : 0,
-        claimed: claim !== undefined && claim !== null,
-        phase: typeof phase === 'string' ? phase : 'plain',
-        queuedCount: Array.isArray(queue) ? queue.length : 0,
-        pendingInteraction: pendingInteraction !== undefined && pendingInteraction !== null,
-        ...nextDom,
-      }
       setDomEnv((previous) => (sameEnv(previous, nextDom) ? previous : nextDom))
-      runtime.sync(nextEnv)
+      runtime.sync(buildViewEnv(nextDom))
     }, [
       sessionId, candidate, nodeCount, running, sessionBlank, sessionRemoved, awaitingFirstTurn, subagent,
       draft, draftRev, occurrences, attachmentIds, claim, phase, queue,
@@ -840,12 +828,6 @@ export function createOverlayComponent(react, runtime, t) {
 
     // Manual trigger feedback: same grey text position as a suggestion, but it is
     // not a suggestion (no Tab, no ghost marker). Only for this session's empty input.
-    const DECK_INTENTS = [
-      ['continue', 'ghost.intentContinue'],
-      ['verify', 'ghost.intentVerify'],
-      ['explain', 'ghost.intentExplain'],
-      ['shorter', 'ghost.intentShorter'],
-    ]
     const intentLabelOf = (intentId) => {
       const hit = DECK_INTENTS.find(([id]) => id === intentId)
       return hit ? t(hit[1]) : ''
@@ -1597,15 +1579,16 @@ export function createOverlayComponent(react, runtime, t) {
     }, [deckOpen, partialModHeld])
 
     useEffect(() => {
+      if (!canOpenDeck) setDeckOpen(false)
+      setDeckFilter('')
+    }, [canOpenDeck, assist.suggestionId])
+
+    useEffect(() => {
       if (!showGhost || !env?.focused) {
         setPartialModHeld(false)
         setHoverChunkIdx(-1)
       }
-      if (!canOpenDeck) {
-        setDeckOpen(false)
-        setDeckFilter('')
-      }
-    }, [showGhost, env?.focused, canOpenDeck, assist.suggestionId])
+    }, [showGhost, env?.focused])
 
     useEffect(() => {
       setHoverChunkIdx(-1)
@@ -1758,7 +1741,7 @@ export function createOverlayComponent(react, runtime, t) {
     const adoptBtnTitle = assist.restoredAfterUndo === true
       ? adoptHintText
       : `${adoptHintText} · ${NMP_PARTIAL_SHORTCUT_LABEL} ${t('settings.keyPartial')}`
-    const localMarkInline = currentSource !== 'model' ? nmpSourceMark(h, currentSource, localHint) : null
+    const localMarkInline = currentSource !== 'model' && !(anotherAvailable && ringHasLocal) ? nmpSourceMark(h, currentSource, localHint) : null
     const compactChips = geometry !== null && geometry.width < 360
     const adoptBaseLabel = compactChips ? 'Tab' : t(willSend ? 'ghost.send' : 'ghost.adopt')
     const adoptLabel = assist.restoredAfterUndo === true ? `↺ ${adoptBaseLabel}` : adoptBaseLabel
@@ -2600,155 +2583,154 @@ export function createOverlayComponent(react, runtime, t) {
               'div',
               {
                 key: `${idx}:${candText}`,
+                id: `${deckListId}-opt-${idx}`,
+                role: 'option',
+                'aria-selected': active,
+                'data-nmp-deck-item': String(idx),
+                tabIndex: -1,
+                onMouseDown: (event) => {
+                  event.preventDefault()
+                  event.stopPropagation()
+                },
+                onMouseMove: (event) => {
+                  const prev = deckPointerPosRef.current
+                  if (prev.x === event.clientX && prev.y === event.clientY) return
+                  deckPointerPosRef.current = { x: event.clientX, y: event.clientY }
+                  if (idx !== assist.candidateIndex && runtime.selectCandidateIndex?.(idx)) {
+                    setHoverChunkIdx(-1)
+                    syncVisibleRefFromStore()
+                  }
+                },
+                onClick: (event) => {
+                  event.stopPropagation()
+                  const input = findInput(findCard(anchorRef.current))
+                  if (input && !editorHasFocus(input)) input.focus?.()
+                  if (idx !== assist.candidateIndex && !runtime.selectCandidateIndex?.(idx)) {
+                    setDeckOpen(false)
+                    return
+                  }
+                  setDeckOpen(false)
+                  setDeckFilter('')
+                  const latestAssist = syncVisibleRefFromStore()
+                  adopt(undefined, latestAssist, true)
+                },
                 style: {
                   display: 'flex',
                   alignItems: 'flex-start',
-                  gap: '2px',
+                  gap: '8px',
                   width: '100%',
+                  minWidth: 0,
+                  textAlign: 'start',
+                  paddingBlock: '6px',
+                  paddingInline: '8px',
+                  border: 'none',
                   borderRadius: '6px',
                   background: active ? NMP_CSS_HOV : 'transparent',
+                  color: active ? NMP_CSS_FG1 : NMP_CSS_FG2,
+                  fontFamily: geometry?.fontFamily ?? 'inherit',
+                  fontSize: geometry?.fontSize ?? '13px',
+                  lineHeight: geometry?.lineHeight ?? '1.4',
+                  whiteSpace: 'pre-wrap',
+                  overflowWrap: 'anywhere',
+                  cursor: 'pointer',
+                  boxSizing: 'border-box',
                 },
               },
-              h(
-                'div',
-                {
-                  id: `${deckListId}-opt-${idx}`,
-                  role: 'option',
-                  'aria-selected': active,
-                  'data-nmp-deck-item': String(idx),
-                  tabIndex: -1,
-                  onMouseDown: (event) => {
-                    event.preventDefault()
-                    event.stopPropagation()
-                  },
-                  onMouseMove: (event) => {
-                    const prev = deckPointerPosRef.current
-                    if (prev.x === event.clientX && prev.y === event.clientY) return
-                    deckPointerPosRef.current = { x: event.clientX, y: event.clientY }
-                    if (idx !== assist.candidateIndex && runtime.selectCandidateIndex?.(idx)) {
-                      setHoverChunkIdx(-1)
-                      syncVisibleRefFromStore()
-                    }
-                  },
-                  onClick: (event) => {
-                    event.stopPropagation()
-                    const input = findInput(findCard(anchorRef.current))
-                    if (input && !editorHasFocus(input)) input.focus?.()
-                    if (idx !== assist.candidateIndex && !runtime.selectCandidateIndex?.(idx)) {
-                      setDeckOpen(false)
-                      return
-                    }
-                    setDeckOpen(false)
-                    setDeckFilter('')
-                    const latestAssist = syncVisibleRefFromStore()
-                    adopt(undefined, latestAssist, true)
-                  },
-                  style: {
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    gap: '8px',
-                    flex: 1,
-                    minWidth: 0,
-                    textAlign: 'start',
-                    paddingBlock: '6px',
-                    paddingInline: '8px 6px',
-                    border: 'none',
-                    background: 'transparent',
-                    color: active ? NMP_CSS_FG1 : NMP_CSS_FG2,
-                    fontFamily: geometry?.fontFamily ?? 'inherit',
-                    fontSize: geometry?.fontSize ?? '13px',
-                    lineHeight: geometry?.lineHeight ?? '1.4',
-                    whiteSpace: 'pre-wrap',
-                    overflowWrap: 'anywhere',
-                    cursor: 'pointer',
-                    boxSizing: 'border-box',
-                  },
+              h('span', {
+                style: {
+                  flex: 'none',
+                  minWidth: '16px',
+                  fontSize: '11px',
+                  color: NMP_CSS_FG3,
+                  fontFamily: NMP_MONO,
                 },
-                h('span', {
-                  style: {
-                    flex: 'none',
-                    minWidth: '16px',
-                    fontSize: '11px',
-                    color: NMP_CSS_FG3,
-                    fontFamily: NMP_MONO,
-                  },
-                }, `${rowNum + 1}.`),
-                h('span', { style: { flex: 1, minWidth: 0 } },
-                  isContinuation
-                    ? [
-                        h('span', { key: 'pf', style: { opacity: 0.55 } }, candText.slice(0, draft.length)),
-                        rowChunks !== null
-                          ? renderInteractiveChunks(rowChunks, remainingForRow, () => setDeckOpen(false))
-                          : renderFilteredText(remainingForRow),
-                      ]
-                    : rowChunks !== null
-                      ? renderInteractiveChunks(rowChunks, candText, () => setDeckOpen(false))
-                      : renderFilteredText(candText),
-                ),
-                src !== 'model' ? nmpSourceMark(h, src, srcHint) : null,
+              }, `${rowNum + 1}.`),
+              h('span', { style: { flex: 1, minWidth: 0 } },
+                isContinuation
+                  ? [
+                      h('span', { key: 'pf', style: { opacity: 0.55 } }, candText.slice(0, draft.length)),
+                      rowChunks !== null
+                        ? renderInteractiveChunks(rowChunks, remainingForRow, () => setDeckOpen(false))
+                        : renderFilteredText(remainingForRow),
+                    ]
+                  : rowChunks !== null
+                    ? renderInteractiveChunks(rowChunks, candText, () => setDeckOpen(false))
+                    : renderFilteredText(candText),
               ),
-              (src !== 'pinned' && !isLocalPinOffer && pinnedPhraseProblem(candText, []) === '') || assist.candidates.length > 1
-                ? h('div', {
-                    style: { display: 'flex', alignItems: 'center', gap: '2px', flex: 'none', paddingBlockStart: '6px', paddingInlineEnd: '6px' },
-                  },
-                  src !== 'pinned' && !isLocalPinOffer && pinnedPhraseProblem(candText, []) === ''
-                    ? h('button', {
-                        type: 'button',
-                        tabIndex: -1,
-                        'data-nmp-deck-pin': String(idx),
-                        title: t('ghost.pinOne'),
-                        'aria-label': t('ghost.pinOne'),
-                        onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
-                        onClick: (event) => {
-                          event.stopPropagation()
-                          findInput(findCard(anchorRef.current))?.focus?.()
-                          setDeckOpen(false)
-                          setDeckFilter('')
-                          void runtime.pinSuggestion?.(candText)
-                        },
-                        style: {
-                          flex: 'none',
-                          border: 'none',
-                          background: 'transparent',
-                          padding: '0 2px',
-                          fontSize: '11px',
-                          lineHeight: '16px',
-                          borderRadius: '4px',
-                          opacity: active ? 0.85 : 0.45,
-                          cursor: 'pointer',
-                        },
-                      }, '📌')
-                    : null,
-                  assist.candidates.length > 1
-                    ? h('button', {
-                        type: 'button',
-                        tabIndex: -1,
-                        'data-nmp-deck-dismiss': String(idx),
-                        title: t('ghost.dismissOne'),
-                        'aria-label': t('ghost.dismissOne'),
-                        onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
-                        onClick: (event) => {
-                          event.stopPropagation()
-                          if (runtime.dismissCandidate?.(idx)) syncVisibleRefFromStore()
-                        },
-                        style: {
-                          flex: 'none',
-                          border: 'none',
-                          background: 'transparent',
-                          padding: '0 3px',
-                          fontSize: '11px',
-                          lineHeight: '16px',
-                          borderRadius: '4px',
-                          color: NMP_CSS_FG3,
-                          opacity: active ? 0.85 : 0.45,
-                          cursor: 'pointer',
-                        },
-                      }, '×')
-                    : null,
-                )
-                : null,
+              src !== 'model' ? nmpSourceMark(h, src, srcHint) : null,
             )
           })),
+          (() => {
+            const activeText = assist.candidates[effectiveDeckIdx] ?? ''
+            const activeSrc = sources[effectiveDeckIdx] ?? 'model'
+            const canPinActive = activeText !== '' && activeSrc !== 'pinned' && !isLocalPinOffer && pinnedPhraseProblem(activeText, []) === ''
+            const canDismissActive = assist.candidates.length > 1
+            if (!canPinActive && !canDismissActive) return null
+            return h('div', {
+              'data-nmp-deck-actions': '',
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'flex-end',
+                gap: '4px',
+                padding: '2px 8px 0',
+              },
+            },
+            canPinActive
+              ? h('button', {
+                  type: 'button',
+                  tabIndex: -1,
+                  'data-nmp-deck-pin': String(effectiveDeckIdx),
+                  title: t('ghost.pinOne'),
+                  'aria-label': t('ghost.pinOne'),
+                  onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
+                  onClick: (event) => {
+                    event.stopPropagation()
+                    findInput(findCard(anchorRef.current))?.focus?.()
+                    setDeckOpen(false)
+                    setDeckFilter('')
+                    void runtime.pinSuggestion?.(activeText)
+                  },
+                  style: {
+                    flex: 'none',
+                    border: 'none',
+                    background: 'transparent',
+                    padding: '0 4px',
+                    fontSize: '11px',
+                    lineHeight: '18px',
+                    borderRadius: '4px',
+                    color: NMP_CSS_FG2,
+                    cursor: 'pointer',
+                  },
+                }, `📌 ${t('ghost.pinOne')}`)
+              : null,
+            canDismissActive
+              ? h('button', {
+                  type: 'button',
+                  tabIndex: -1,
+                  'data-nmp-deck-dismiss': String(effectiveDeckIdx),
+                  title: t('ghost.dismissOne'),
+                  'aria-label': t('ghost.dismissOne'),
+                  onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
+                  onClick: (event) => {
+                    event.stopPropagation()
+                    if (runtime.dismissCandidate?.(effectiveDeckIdx)) syncVisibleRefFromStore()
+                  },
+                  style: {
+                    flex: 'none',
+                    border: 'none',
+                    background: 'transparent',
+                    padding: '0 4px',
+                    fontSize: '11px',
+                    lineHeight: '18px',
+                    borderRadius: '4px',
+                    color: NMP_CSS_FG3,
+                    cursor: 'pointer',
+                  },
+                }, `× ${t('ghost.dismissOne')}`)
+              : null,
+            )
+          })(),
           h('div', {
             'data-nmp-deck-footer': '',
             style: {
@@ -2787,7 +2769,6 @@ export function createOverlayComponent(react, runtime, t) {
           style: {
             position: 'absolute',
             top: geometry !== null ? `${Math.max(0, geometry.top - (showGhost ? 26 : 0))}px` : '4px',
-            right: undefined,
             insetInlineEnd: '8px',
             zIndex: 3,
             padding: '2px 6px',
@@ -2814,7 +2795,6 @@ export function createOverlayComponent(react, runtime, t) {
           style: {
             position: 'absolute',
             top: geometry !== null ? `${Math.max(0, geometry.top - (showGhost ? 26 : 0))}px` : '4px',
-            right: undefined,
             insetInlineEnd: '8px',
             zIndex: 3,
             padding: '2px 6px',

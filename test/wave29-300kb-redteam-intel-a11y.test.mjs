@@ -200,7 +200,7 @@ test('Wave 29 intel & client bugfixes: instant-candidates, LEAD_VERB_SYNONYMS, d
   const ov = readText('src/client/overlay.js')
   assert.ok(ov.includes('const prevCandidatesLenRef = useRef(0)'))
   assert.ok(ov.includes('if (deckOpen && (curLen === 0 || (droppedFromMulti && fullPreviewRef.current !== false)))'))
-  assert.ok(ov.includes("paddingInline: '8px 6px'"))
+  assert.ok(ov.includes("paddingInline: '8px'"))
 
   // settings.js: nmpComputeShowRate, danger style on sendOnTabEnable, RTL logical props.
   const st = readText('src/client/settings.js')

@@ -519,7 +519,7 @@ export function createClientRuntime(options) {
   const triggerStorageCfgRefresh = (token) => {
     const incomingRev = Number(token.slice(0, token.indexOf(':')))
     const curRev = configStore.getSnapshot().revision
-    if (!Number.isInteger(incomingRev) || incomingRev < 0 || incomingRev > 0xFFFFFFFF || incomingRev === curRev || token === lastKnownCfgToken) return
+    if (!Number.isInteger(incomingRev) || incomingRev < 0 || incomingRev > 0xFFFFFFFF || incomingRev <= curRev || token === lastKnownCfgToken) return
     lastStorageCfgRefreshAt = now()
     const seq = ++storageCfgSeq
     void loadStatus(RPC_TIMEOUT_STATUS_MS, true).then((res) => {
@@ -531,9 +531,27 @@ export function createClientRuntime(options) {
     try {
       if (event.storageArea && globalThis.localStorage && event.storageArea !== globalThis.localStorage) return
     } catch { return }
+    if (event.key === null) {
+      localPhraseRecency.clear()
+      localPhraseDemote.clear()
+      return
+    }
     if (event.key === LOCAL_RECENCY_STORAGE_KEY) {
-      if (event.newValue === null) localPhraseRecency.clear()
-      else if (typeof event.newValue === 'string') mergeRecencyJson(event.newValue)
+      if (event.newValue === null) {
+        localPhraseRecency.clear()
+      } else if (typeof event.newValue === 'string' && event.newValue.length <= 4096) {
+        try {
+          const parsed = JSON.parse(event.newValue)
+          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const entries = Object.entries(parsed)
+            const valid = entries.length === 0 || entries.every(([k, v]) => RECENCY_KEY_RE.test(k) && typeof v === 'number' && Number.isFinite(v) && v > 0)
+            if (valid) {
+              localPhraseRecency.clear()
+              if (entries.length > 0) mergeRecencyJson(event.newValue)
+            }
+          }
+        } catch { /* ignore corrupt storage payload */ }
+      }
     } else if (event.key === LOCAL_DEMOTE_STORAGE_KEY) {
       if (event.newValue === null) {
         localPhraseDemote.clear()
@@ -1977,11 +1995,21 @@ export function createClientRuntime(options) {
     if (disposed || mySequence !== sequence) return
     activeRequest = null
     if (body === null || body === undefined || typeof body !== 'object') {
+      const curBad = assistStore.getSnapshot()
+      if (curBad.status === 'offered' && curBad.provisional === true && curBad.turnKey === tkey) {
+        setAssist({ upgrading: false })
+        return
+      }
       endWithoutOffer({ ...INITIAL_ASSIST, status: 'failed', reason: 'bad-response', sessionId: env.sessionId })
       return
     }
     const validation = validateResponseForClient(body, { requestId: id, anchor })
     if (!validation.ok) {
+      const curInv = assistStore.getSnapshot()
+      if (curInv.status === 'offered' && curInv.provisional === true && curInv.turnKey === tkey) {
+        setAssist({ upgrading: false })
+        return
+      }
       endWithoutOffer({ ...INITIAL_ASSIST, status: 'failed', reason: `invalid-response:${validation.error}`, sessionId: env.sessionId })
       return
     }
@@ -2771,7 +2799,8 @@ export function createClientRuntime(options) {
     // in the current/suspended offer (enables multi-step Ctrl+ArrowRight & type-ahead suffix ghosting).
     const matchPrefixContinuation = (candidateRec) => {
       if (candidateRec === null || candidateRec === undefined || !candidateRec.suggestionId) return null
-      if (typeof env.draft !== 'string' || env.draft.length === 0 || env.draft.includes('\n')) return null
+      if (typeof env.draft !== 'string' || env.draft.length === 0) return null
+      if (env.draft.includes('\n') && candidateRec.matchedPrefix !== env.draft) return null
       if (env.composing || env.canEdit !== true || env.phase !== 'plain') return null
       if ((env.occurrencesCount ?? 0) > 0 || (env.attachmentCount ?? 0) > 0 || (env.queuedCount ?? 0) > 0 || env.claimed === true) return null
       if (candidateRec.turnKey !== tkey || candidateRec.completedEventSeq !== env.completedEventSeq) return null
@@ -2904,6 +2933,9 @@ export function createClientRuntime(options) {
       }
     }
     const state = assistStore.getSnapshot()
+    if (state.status === 'offered' && state.provisional === true && activeRequest === null) {
+      if (restoreCachedOffer(env)) return
+    }
     if (state.status === 'offered' && !(state.provisional === true && activeRequest !== null)) {
       const versionOk = !coordinated.available || currentSessionVersion(state.sessionVersion)
       const sameTurnAndContext =
@@ -3544,6 +3576,7 @@ export function createClientRuntime(options) {
     addBounded(acceptedTurns, offer.turnKey)
     suspendedOffers.delete(offer.turnKey)
     clearTimer()
+    programmaticInsertTurnKey = ''
     setAssist({
       ...INITIAL_ASSIST,
       status: 'accepted',
@@ -3854,6 +3887,7 @@ export function createClientRuntime(options) {
     suspendedOffers.clear()
     provisionalByAnchor.clear()
     provisionalInteractionLocked = false
+    programmaticInsertTurnKey = ''
     runningSessions.clear()
     cachePeekedAnchors.clear()
     backgroundRequestedAnchors.clear()
@@ -3881,6 +3915,7 @@ export function createClientRuntime(options) {
     latestEnv = null
     dismissedLocalPinTurn = ''
     provisionalInteractionLocked = false
+    programmaticInsertTurnKey = ''
     noteComposing(false)
     const lastDisplay = displayStore.getSnapshot()
     if (lastDisplay.reason !== '' || lastDisplay.shown) displayStore.set({ detached: true })

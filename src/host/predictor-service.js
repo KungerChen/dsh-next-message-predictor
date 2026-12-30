@@ -106,11 +106,11 @@ const BARE_ACK_HABIT_RE = /^(?:好的|好吧|可以|行|收到|明白|了解|嗯
 const NEG_POLARITY_RE = /(?:不要|先别|别|暂不|禁止|不得|不准|\b(?:don['’]?t|do\s+not|never|not|skip|avoid)\b)/iu
 const LEAD_VERB_SYNONYMS = {
   跑: 'run', 重跑: 'run', run: 'run',
-  看: 'check', 看看: 'check', check: 'check',
-  修: 'fix', 改: 'fix', 更新: 'fix', 修改: 'fix', fix: 'fix', repair: 'fix', update: 'fix', modify: 'fix', edit: 'fix',
+  看: 'check', 看看: 'check', 审查: 'check', 审阅: 'check', check: 'check', inspect: 'check', review: 'check',
+  修: 'fix', 改: 'fix', 更新: 'fix', 修改: 'fix', 调整: 'fix', 完善: 'fix', 修正: 'fix', fix: 'fix', repair: 'fix', update: 'fix', modify: 'fix', edit: 'fix',
   查: 'debug', 排查: 'debug', 分析: 'debug', debug: 'debug', investigate: 'debug', trace: 'debug',
-  加: 'add', 补: 'add', 补充: 'add', 添加: 'add', add: 'add', write: 'add',
-  删: 'delete', 删除: 'delete', delete: 'delete',
+  加: 'add', 补: 'add', 补写: 'add', 补充: 'add', 添加: 'add', 新增: 'add', 写: 'add', add: 'add', write: 'add',
+  删: 'delete', 删除: 'delete', 去掉: 'delete', 移除: 'delete', 清理: 'delete', delete: 'delete', remove: 'delete', clean: 'delete',
   重构: 'refactor', refactor: 'refactor',
   拆: 'split', 拆分: 'split', 抽离: 'split', split: 'split', extract: 'split',
   优化: 'optimize', optimize: 'optimize', improve: 'optimize',
@@ -120,16 +120,19 @@ const LEAD_VERB_SYNONYMS = {
   重试: 'retry', retry: 'retry',
   显示: 'show', 展示: 'show', show: 'show',
   解释: 'explain', 说明: 'explain', explain: 'explain',
-  总结: 'summarize', summarize: 'summarize',
-  对比: 'compare', compare: 'compare',
+  总结: 'summarize', 简述: 'summarize', 概述: 'summarize', 概括: 'summarize', summarize: 'summarize',
+  对比: 'compare', 比较: 'compare', compare: 'compare',
   验证: 'verify', 回归: 'verify', verify: 'verify', validate: 'verify',
+  测: 'test', 测试: 'test', test: 'test',
+  继续: 'continue', 接着: 'continue', continue: 'continue', proceed: 'continue',
 }
 const ENTITY_STOP = new Set(['for', 'all', 'set', 'get', 'new', 'let', 'var', 'const', 'true', 'false', 'null', 'void', 'yes', 'no', 'and', 'the', 'not', 'use', 'add', 'run'])
 const BARE_GENERIC_RE = /^(?:继续|继续吧|继续做|继续执行|继续推进|往下做|往下走|下一步|按这个来|好的[，,\s]*继续|继续下一步|continue|go on|keep going|next|ok[,\s]+continue|looks?\s+good|sounds?\s+good|go\s+ahead|do\s+it|carry\s+on|yes[,\s]+go\s+ahead|proceed)[。．.!！]*$/iu
+const VERIFY_PHASE_RE = /(?:测试|回归|验证|检查|\b(?:tests?|testing|checks?|lint(?:ing)?|verif(?:y|ication)|typecheck|pytest|vitest|jest|diffs?)\b)/iu
 
 function intentBucketOf(text) {
   if (/(?:为什么|原因|解释|分析|说明|梳理|总结|排查|风险|对比|\b(?:why|explain|how|compare|debug|trace|analyze|summarize|inspect)\b|[？?]$)/iu.test(text)) return 'inspect'
-  if (/(?:测试|回归|验证|检查|\b(?:test|check|lint|verify|diff)\b)/iu.test(text)) return 'verify'
+  if (VERIFY_PHASE_RE.test(text)) return 'verify'
   if (/(?:修复|修改|实现|添加|补充|重构|继续|推进|下一步|处理|\b(?:fix|edit|add|update|refactor|continue|proceed|next)\b)/iu.test(text)) return 'action'
   return 'other'
 }
@@ -141,9 +144,16 @@ function intentScoreDelta(reqIntent, text, isBareGeneric = false) {
   if (reqIntent === 'explain' && bucket === 'inspect') return 4.0
   if (reqIntent === 'continue' && bucket === 'action') return 3.5
   if (reqIntent === 'shorter') {
-    const gLen = Array.from(text).length
-    if (gLen <= 16) return isBareGeneric ? 0 : 3.5
-    if (gLen > 28) return -1.5
+    const hasCjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(text)
+    if (!hasCjk) {
+      const words = text.trim().split(/\s+/u).filter(Boolean).length
+      if (words <= 5) return isBareGeneric ? 0 : 3.5
+      if (words > 9) return -1.5
+    } else {
+      const gLen = Array.from(text).length
+      if (gLen <= 16) return isBareGeneric ? 0 : 3.5
+      if (gLen > 28) return -1.5
+    }
   }
   return 0
 }
@@ -781,6 +791,7 @@ export function createPredictorService(options) {
   }
 
   function cacheOffer(cacheKey, offer, trigger = '') {
+    resultCache.delete(cacheKey)
     resultCache.set(cacheKey, offer)
     const keyParts = cacheKey.split('\u0000')
     const inferredTrigger = trigger !== '' ? trigger : (keyParts[4] === 'auto' ? 'auto' : 'manual')
@@ -807,6 +818,9 @@ export function createPredictorService(options) {
       unindexCacheKey(cacheKey)
       return undefined
     }
+    // Promote on hit for true O(1) LRU eviction.
+    resultCache.delete(cacheKey)
+    resultCache.set(cacheKey, entry)
     return entry
   }
 
@@ -852,7 +866,7 @@ export function createPredictorService(options) {
       if (parts === null) continue
       const attemptPart = parts[5] ?? ''
       const attemptNum = attemptPart.length === 2 && attemptPart[0] === 'r' ? Number(attemptPart[1]) : 0
-      if (Number.isInteger(attemptNum) && attemptNum >= bestManualAttempt) {
+      if (Number.isInteger(attemptNum) && (attemptNum > bestManualAttempt || (attemptNum === bestManualAttempt && found.expiresAt > (bestManual?.expiresAt ?? 0)))) {
         bestManualAttempt = attemptNum
         bestManual = found
       }
@@ -1053,7 +1067,7 @@ export function createPredictorService(options) {
         ? habitList
             .map((text, idx) => {
               let score = BARE_ACK_HABIT_RE.test(String(text).trim()) ? -4 : 0
-              if (needsTest && ctx.turnStats?.docsOnlyEdit !== true && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
+              if (needsTest && ctx.turnStats?.docsOnlyEdit !== true && VERIFY_PHASE_RE.test(text)) score += 3
               if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
               if (errClass === 'type' && /(?:type|类型|tsc|ts\d{4}|mypy|pyright)/iu.test(text)) score += 3
               if (errClass === 'lint' && /(?:lint|eslint|ruff|prettier|biome|flake8|clippy|格式)/iu.test(text)) score += 3
@@ -1093,7 +1107,7 @@ export function createPredictorService(options) {
             const hasCjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(text)
             let score = 0
             if (lang === 'en') score += hasCjk ? -2 : 2
-            if (needsTest && ctx.turnStats?.docsOnlyEdit !== true && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
+            if (needsTest && ctx.turnStats?.docsOnlyEdit !== true && VERIFY_PHASE_RE.test(text)) score += 3
             if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
             if (errClass === 'type' && /(?:type|类型|tsc|ts\d{4}|mypy|pyright)/iu.test(text)) score += 3
             if (errClass === 'lint' && /(?:lint|eslint|ruff|prettier|biome|flake8|clippy|格式)/iu.test(text)) score += 3
@@ -1142,7 +1156,12 @@ export function createPredictorService(options) {
     const reservedCount = hasStrongPhase ? Math.min(2, instantCandidates.length + macroList.length) : (macroList.length > 0 ? 1 : 0)
     const userBudget = Math.max(1, LOCAL_PHRASES_MAX - reservedCount)
     const macroCap = hasStrongPhase && instantCandidates.length > 0 ? Math.min(1, macroList.length) : Math.min(2, macroList.length)
-    for (let mi = 0; mi < macroCap; mi += 1) add(macroList[mi], SOURCE_CONTEXT)
+    let addedMacros = 0
+    for (let mi = 0; mi < macroList.length && addedMacros < macroCap; mi += 1) {
+      const prevLen = out.length
+      add(macroList[mi], SOURCE_CONTEXT)
+      if (out.length > prevLen) addedMacros += 1
+    }
     let userAdded = 0
     for (const text of habitOut) {
       if (userAdded >= userBudget) break
@@ -1157,7 +1176,7 @@ export function createPredictorService(options) {
       if (out.length > prevLen) userAdded += 1
     }
     for (const text of instantCandidates) add(text, SOURCE_CONTEXT)
-    for (let mi = macroCap; mi < macroList.length; mi += 1) add(macroList[mi], SOURCE_CONTEXT)
+    for (const text of macroList) add(text, SOURCE_CONTEXT)
     for (const text of habitOut) add(text, SOURCE_HABIT)
     for (const text of regularPinned) add(text, SOURCE_PINNED)
     return out
@@ -1939,7 +1958,7 @@ export function createPredictorService(options) {
         for (const m of unbackticked.matchAll(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/gu)) targets.add(m[0].toLowerCase())
         for (const m of unbackticked.matchAll(/\b[A-Za-z0-9_.-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|json|mdx?|css|scss|html|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt|rst|txt)\b/giu)) targets.add(m[0].toLowerCase())
         const discTokens = new Set([
-          ...(trimmed.toLowerCase().match(/(?:\d+|\b(?:test|lint|check|build|diff|status|log|commit|push|fix|run|add|remove|revert|rollback|rebase|pull|merge|deploy|release|typecheck|format|refactor|rename|delete|drop|install|upgrade|explain|summarize|compare|review|debug|inspect|retry|restart|split|extract)\b)/giu) ?? []),
+          ...(trimmed.toLowerCase().match(/(?:\d+|\b(?:tests?|lint|checks?|build|diff|status|log|commit|push|fix|repair|run|add|remove|clean|revert|rollback|rebase|pull|merge|deploy|release|typecheck|format|refactor|rename|delete|drop|install|upgrade|explain|summarize|compare|review|debug|inspect|retry|restart|split|extract)\b)/giu) ?? []).map((t) => LEAD_VERB_SYNONYMS[t] ?? t),
           ...(trimmed.match(/(?:权限|超时|端口|限流|类型|构建|测试|冲突|文档|配置)/gu) ?? []),
           ...(trimmed.match(/\b[A-Z]{2,8}\b/gu) ?? []).map((s) => s.toLowerCase()),
           ...(trimmed.match(/(?:(?:option|approach|plan|方案|选项)\s*[A-Da-d]\b|(?<![A-Za-z])[A-D](?![A-Za-z]))/gu) ?? []).map((s) => s.toLowerCase().replace(/\s+/gu, '')),
@@ -2075,7 +2094,7 @@ export function createPredictorService(options) {
           .map((text, idx) => {
             let score = reqIntent !== '' ? Math.max(0, 1.5 - idx * 0.75) : Math.max(0, 3 - idx * 1.5)
             score += groundWeights[idx]
-            if (needsTest && turnStats?.docsOnlyEdit !== true && /(?:测试|回归|验证|检查|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 1.5
+            if (needsTest && turnStats?.docsOnlyEdit !== true && VERIFY_PHASE_RE.test(text)) score += 1.5
             if (hasError && /(?:报错|日志|原因|排查|修复|修一下|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 1.5
             if (errClassR === 'test' && /(?:test|测试|失败|单测|vitest|jest|pytest|mocha)/iu.test(text)) score += 1.2
             if (errClassR === 'type' && /(?:type|类型|tsc|ts\d{4}|mypy|pyright)/iu.test(text)) score += 1.2
@@ -2103,7 +2122,7 @@ export function createPredictorService(options) {
             let bestEff = -Infinity
             for (let ri = 0; ri < rest.length; ri += 1) {
               const cand = rest[ri]
-              const matchesReq = (reqIntent === 'verify' && cand.bucket === 'verify') || (reqIntent === 'explain' && cand.bucket === 'inspect') || (reqIntent === 'continue' && cand.bucket === 'action')
+              const matchesReq = (reqIntent === 'verify' && cand.bucket === 'verify') || (reqIntent === 'explain' && cand.bucket === 'inspect') || (reqIntent === 'continue' && cand.bucket === 'action') || (reqIntent === 'shorter' && intentScoreDelta('shorter', cand.text, false) > 0)
               const divPenalty = !matchesReq && cand.bucket !== 'other' && usedBuckets.has(cand.bucket) ? 1.6 : 0
               const eff = cand.score - divPenalty
               if (eff > bestEff) {
@@ -2861,6 +2880,8 @@ export function createPredictorService(options) {
     }
     const blocker = sendStateBlocker(live)
     if (blocker !== '') return refuse(blocker)
+    if (typeof adapter.sessionManageable === 'function' && adapter.sessionManageable(sessionId) !== true) return refuse('send-unavailable')
+    if (adapter.sendClaimAvailable?.() !== true) return refuse('send-unavailable')
     if (!current() || live.cursor !== initialCursor || live.cursor < offer.anchor.completedEventSeq ||
       !completion.isCurrent() || !sessionState.claimSend(suggestionId, sessionId, sessionVersion, expectedConfigRevision)) {
       return refuse('session-state-changed')
@@ -2995,13 +3016,14 @@ export function createPredictorService(options) {
           // Wave 22C: include validated macro-expanded pinned phrases inside 0ms provisionalOffer (strictly SOURCE_CONTEXT / zero-send).
           const macroInstant = []
           const pinnedRaw = Array.isArray(effective.config.pinnedPhrases) ? effective.config.pinnedPhrases : []
-          const pFilterCtx = { ...pCtx.constraints, finalAssistantText: finalAsst, conversationLanguage: pCtx.conversationLanguage, turnStats: pCtx.turnStats }
+          const pFilterCtx = { ...pCtx.constraints, finalAssistantText: finalAsst, conversationLanguage: pCtx.conversationLanguage, turnStats: pCtx.turnStats, contextEntities: pCtx.contextEntities, openLoopTarget: pCtx.openLoopTarget ?? '' }
           for (const rawP of pinnedRaw) {
             if (typeof rawP !== 'string' || !rawP.includes('{')) continue
             const exp = expandPinnedMacro(rawP, pCtx.contextEntities)
             if (exp === '' || exp === rawP) continue
             const val = validateSuggestionText(exp, { maxGraphemes: effective.config.maxSuggestionGraphemes })
             if (!val.ok) continue
+            if (dismissedHashed.size > 0 && dismissedHashed.has(affinityKey(normalizePhraseKey(val.text)))) continue
             if (classifyDisplayDecision(val.text, finalAsst, pFilterCtx).decision === 'forbid') continue
             macroInstant.push(val.text)
             if (macroInstant.length >= 2) break
