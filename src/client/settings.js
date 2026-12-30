@@ -1344,7 +1344,7 @@ export function createSettingsComponent(react, runtime, t) {
         ),
         confirmSend && !sendOnTab && enabled ? h('div', {
           'data-nmp-setting': 'sendOnTabConfirm',
-          role: 'group',
+          role: 'alertdialog',
           'aria-label': t('settings.sendOnTab'),
           onKeyDown: (event) => {
             if (event.key === 'Escape') {
@@ -2139,7 +2139,15 @@ export function createSettingsComponent(react, runtime, t) {
                     })
                   : h('span', {
                       'data-nmp-pinned-text': String(index),
+                      role: 'button',
+                      tabIndex: busy ? -1 : 0,
                       onClick: () => startEditPinned(index),
+                      onKeyDown: (event) => {
+                        if (!busy && (event.key === 'Enter' || event.key === ' ')) {
+                          event.preventDefault()
+                          startEditPinned(index)
+                        }
+                      },
                       style: { flex: 1, minWidth: 0, fontSize: '13px', lineHeight: '20px', color: NMP_CSS_FG1, overflowWrap: 'anywhere', cursor: busy ? 'default' : 'text', display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' },
                     },
                       text,
@@ -2406,7 +2414,7 @@ export function createSettingsComponent(react, runtime, t) {
       const dayBars = recentDays.length > 0
         ? h(
             'div',
-            { 'data-nmp-day-chart': '', role: 'list', style: { display: 'flex', alignItems: 'flex-end', gap: '4px', height: '40px', padding: '6px 0 2px' } },
+            { 'data-nmp-day-chart': '', role: 'list', 'aria-label': t('settings.resultTitle'), style: { display: 'flex', alignItems: 'flex-end', gap: '4px', height: '40px', padding: '6px 0 2px' } },
             recentDays.map((d) => {
               const reqs = Number(d.requests) || 0
               const pctH = reqs > 0 ? Math.max(12, Math.round((reqs / maxDayReqs) * 100)) : 4
@@ -2414,6 +2422,7 @@ export function createSettingsComponent(react, runtime, t) {
               return h('div', {
                 key: d.day,
                 role: 'listitem',
+                tabIndex: 0,
                 'aria-label': tip,
                 title: tip,
                 style: { flex: 1, height: '100%', display: 'flex', alignItems: 'flex-end' },

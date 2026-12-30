@@ -110,7 +110,28 @@ const LEAD_VERB_SYNONYMS = {
   修: 'fix', 改: 'fix', fix: 'fix', repair: 'fix',
 }
 const ENTITY_STOP = new Set(['for', 'all', 'set', 'get', 'new', 'let', 'var', 'const', 'true', 'false', 'null', 'void', 'yes', 'no', 'and', 'the', 'not', 'use', 'add', 'run'])
-const BARE_GENERIC_RE = /^(?:继续|继续吧|继续做|往下做|下一步|continue|go on|keep going|next)[。．.!！]*$/iu
+const BARE_GENERIC_RE = /^(?:继续|继续吧|继续做|往下做|下一步|好的[，,\s]*继续|继续下一步|continue|go on|keep going|next|yes[,\s]+go\s+ahead|proceed)[。．.!！]*$/iu
+
+function intentBucketOf(text) {
+  if (/(?:测试|回归|验证|检查|\b(?:test|check|lint|verify|diff)\b)/iu.test(text)) return 'verify'
+  if (/(?:为什么|原因|解释|排查|风险|对比|\b(?:why|explain|how|compare|debug|trace)\b|[？?]$)/iu.test(text)) return 'inspect'
+  if (/(?:修复|修改|实现|添加|补充|重构|继续|\b(?:fix|edit|add|update|refactor|continue)\b)/iu.test(text)) return 'action'
+  return 'other'
+}
+
+function intentScoreDelta(reqIntent, text, isBareGeneric = false) {
+  if (!reqIntent) return 0
+  const bucket = intentBucketOf(text)
+  if (reqIntent === 'verify' && bucket === 'verify') return 4.0
+  if (reqIntent === 'explain' && bucket === 'inspect') return 4.0
+  if (reqIntent === 'continue' && bucket === 'action') return 3.5
+  if (reqIntent === 'shorter') {
+    const gLen = Array.from(text).length
+    if (gLen <= 16) return isBareGeneric ? 0 : 3.5
+    if (gLen > 28) return -1.5
+  }
+  return 0
+}
 
 /** 有界 Set：超过上限时淘汰最旧元素。 */
 function boundedSet(limit = MAX_TRACKED) {
@@ -1079,8 +1100,16 @@ export function createPredictorService(options) {
     }
     const macroList = rankedPinned.filter((t) => macroExpandedTexts.has(t))
     const regularPinned = rankedPinned.filter((t) => !macroExpandedTexts.has(t))
+    const reqIntentLocal = typeof request?.intent === 'string' ? request.intent : ''
+    if (reqIntentLocal !== '') {
+      const sortByIntent = (arr) => arr.sort((a, b) => intentScoreDelta(reqIntentLocal, b, BARE_GENERIC_RE.test(String(b).trim())) - intentScoreDelta(reqIntentLocal, a, BARE_GENERIC_RE.test(String(a).trim())))
+      if (instantCandidates.length > 1) sortByIntent(instantCandidates)
+      if (habitOut.length > 1) sortByIntent(habitOut)
+      if (regularPinned.length > 1) sortByIntent(regularPinned)
+    }
     const reservedCount = hasStrongPhase ? Math.min(2, instantCandidates.length + macroList.length) : (macroList.length > 0 ? 1 : 0)
     const userBudget = Math.max(1, LOCAL_PHRASES_MAX - reservedCount)
+    for (const text of macroList) add(text, SOURCE_CONTEXT)
     for (const text of habitOut) {
       if (out.length >= userBudget) break
       add(text, SOURCE_HABIT)
@@ -1089,7 +1118,6 @@ export function createPredictorService(options) {
       if (out.length >= userBudget) break
       add(text, SOURCE_PINNED)
     }
-    for (const text of macroList) add(text, SOURCE_CONTEXT)
     for (const text of instantCandidates) add(text, SOURCE_CONTEXT)
     for (const text of habitOut) add(text, SOURCE_HABIT)
     for (const text of regularPinned) add(text, SOURCE_PINNED)
@@ -2007,28 +2035,16 @@ export function createPredictorService(options) {
             if (hasPassPhase && /(?:diff|review|pr\b|提交|总结)/iu.test(text)) score += 1.2
             if (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(text)) score += 1.8
             if (openLoopNorm !== '' && normalizePhraseKey(text).includes(openLoopNorm)) score += 1.6
-            if ((needsTest || hasError || anyGrounded) && BARE_GENERIC_RE.test(text.trim())) score -= 2.0
+            const isBareGen = BARE_GENERIC_RE.test(text.trim())
+            if ((needsTest || hasError || anyGrounded) && isBareGen) score -= 2.0
             if (dismissedKeys.size > 0 && dismissedKeys.has(affinityKey(normalizePhraseKey(text)))) score -= 4.0
             score += affinityBoost(text)
-            const bucket = /(?:测试|回归|验证|检查|\b(?:test|check|lint|verify|diff)\b)/iu.test(text)
-              ? 'verify'
-              : /(?:为什么|原因|解释|排查|风险|对比|\b(?:why|explain|how|compare|debug|trace)\b|[？?]$)/iu.test(text)
-                ? 'inspect'
-                : /(?:修复|修改|实现|添加|补充|重构|继续|\b(?:fix|edit|add|update|refactor|continue)\b)/iu.test(text)
-                  ? 'action'
-                  : 'other'
-            if (reqIntent === 'verify' && bucket === 'verify') score += 4.0
-            else if (reqIntent === 'explain' && bucket === 'inspect') score += 4.0
-            else if (reqIntent === 'continue' && bucket === 'action') score += 3.5
-            else if (reqIntent === 'shorter') {
-              const gLen = Array.from(text).length
-              if (gLen <= 16) score += 3.5
-              else if (gLen > 28) score -= 1.5
-            }
+            const bucket = intentBucketOf(text)
+            score += intentScoreDelta(reqIntent, text, (needsTest || hasError || anyGrounded) && isBareGen)
             return { text, idx, score, bucket }
           })
           .sort((a, b) => b.score - a.score || a.idx - b.idx)
-        // Lightweight MMR intent-bucket diversity when >= 3 candidates exist.
+        // Lightweight MMR intent-bucket diversity when >= 3 candidates exist (waived on explicit matching reqIntent).
         if (scored.length >= 3) {
           const picked = [scored[0]]
           const rest = scored.slice(1)
@@ -2038,7 +2054,8 @@ export function createPredictorService(options) {
             let bestEff = -Infinity
             for (let ri = 0; ri < rest.length; ri += 1) {
               const cand = rest[ri]
-              const divPenalty = cand.bucket !== 'other' && usedBuckets.has(cand.bucket) ? 1.6 : 0
+              const matchesReq = (reqIntent === 'verify' && cand.bucket === 'verify') || (reqIntent === 'explain' && cand.bucket === 'inspect') || (reqIntent === 'continue' && cand.bucket === 'action')
+              const divPenalty = !matchesReq && cand.bucket !== 'other' && usedBuckets.has(cand.bucket) ? 1.6 : 0
               const eff = cand.score - divPenalty
               if (eff > bestEff) {
                 bestEff = eff
@@ -2766,7 +2783,7 @@ export function createPredictorService(options) {
     const claimedIndex = body.index === undefined ? 0 : body.index
     if (claimedIndex < 0) return refuse('send-unavailable')
     if (!Array.isArray(offer.sources) || claimedIndex >= offer.sources.length) return refuse('send-unavailable')
-    if (offer.fallback === true || body.source === SOURCE_CONTEXT || offer.sources[claimedIndex] === SOURCE_CONTEXT) {
+    if (offer.fallback === true || body.source === SOURCE_CONTEXT || offer.sources[claimedIndex] === SOURCE_CONTEXT || offer.slashIndices?.[claimedIndex] === true) {
       return refuse('send-unavailable')
     }
     if (body.source !== undefined && body.source !== offer.sources[claimedIndex]) {

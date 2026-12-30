@@ -359,9 +359,11 @@ function escapeTranscriptBody(raw) {
   return raw
     .replace(INVISIBLE_UNICODE_RE, '')
     .replace(/([\v\f\u0085\u2028\u2029]+)/gu, '\n')
-    .replace(/^([ \t\u00A0\u3000>#*+-]*)[[［][\s\u00A0\u3000]*(User|Assistant|System|Developer|Tool|用户|助手|系统)[\s\u00A0\u3000]*[\]］]/gimu, '$1［$2］')
-    .replace(/^([ \t\u00A0\u3000>#*+-]*)(Turn[\s\u00A0\u3000]+facts|回合事实|(?:System|Assistant|Developer|User|Tool|用户|助手|系统)[\s\u00A0\u3000]*[:：]|Note[\s\u00A0\u3000]*[:：]|补充[\s\u00A0\u3000]*[:：])/gimu, '$1〔$2〕')
-    .replace(/<\/?next_user_message_prediction\b[^>]*>/giu, '［nmp-tag］')
+    .replace(/<\|[^|]*\|>/gu, '［delim］')
+    .replace(/\[\/?INST\]/giu, '［inst］')
+    .replace(/^([ \t\u00A0\u3000>#*+-]*(?:\d+[.)、]\s*)?(?:[*_`]+)?)[[［][\s\u00A0\u3000]*(User|Assistant|System|Developer|Tool|用户|助手|系统)[\s\u00A0\u3000]*[\]］]/gimu, '$1［$2］')
+    .replace(/^([ \t\u00A0\u3000>#*+-]*(?:\d+[.)、]\s*)?(?:[*_`]+)?)(Turn[\s\u00A0\u3000]+facts|回合事实|(?:System|Assistant|Developer|User|Tool|用户|助手|系统)(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55]|Note(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55]|补充(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55])/gimu, '$1〔$2〕')
+    .replace(/<\s*\/?\s*next_user_message_prediction\b[^>]*>/giu, '［nmp-tag］')
 }
 
 export function buildPredictionInput(messages, options) {

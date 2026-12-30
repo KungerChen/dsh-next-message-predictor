@@ -176,8 +176,14 @@ export function buildInstantCandidates(input) {
   const isDocsOnlyEdit = needsTest && (typeof turnStats?.docsOnlyEdit === 'boolean'
     ? turnStats.docsOnlyEdit
     : (entities.file !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(entities.file) && !hasNonDocCodeMention && (assistantTextEarly.trim() === '' || /(?:更新|修改|编辑|整理|写入|补全|updated|edited|modified|wrote|revised)/iu.test(assistantTextEarly))))
+  const isTestOnlyEdit = needsTest && !isDocsOnlyEdit && turnStats?.testOnlyEdit === true && entities.file !== ''
+  const isConfigOnlyEdit = needsTest && !isDocsOnlyEdit && !isTestOnlyEdit && turnStats?.configOnlyEdit === true
   if (isDocsOnlyEdit) {
     rawProposals.push(lang === 'en' ? 'Check doc links and examples' : '检查一下文档链接和示例是否一致')
+  } else if (isTestOnlyEdit && !entities.cmd) {
+    rawProposals.push(lang === 'en' ? `Run \`${entities.file}\`` : `跑一下 \`${entities.file}\` 验证`)
+  } else if (isConfigOnlyEdit) {
+    rawProposals.push(lang === 'en' ? 'Verify config and run build/typecheck' : '检查配置并跑一下构建或类型检查')
   } else if (needsTest) {
     if (entities.cmd) {
       rawProposals.push(lang === 'en' ? `Run \`${entities.cmd}\`` : `跑一下 \`${entities.cmd}\``)

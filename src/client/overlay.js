@@ -584,6 +584,12 @@ export function createOverlayComponent(react, runtime, t) {
     const assist = useStore(react, runtime.assistStore)
     useEffect(() => {
       if (!deckOpen || assist.candidates.length < 2) {
+        if (deckOpen && deckFilterFocused) {
+          const ae = document.activeElement
+          if (!ae || ae === document.body || !ae.isConnected) {
+            findInput(findCard(anchorRef.current))?.focus?.()
+          }
+        }
         setDeckFilter('')
         setDeckFilterFocused(false)
       }
@@ -1709,8 +1715,8 @@ export function createOverlayComponent(react, runtime, t) {
     const sendOnTab = configState.config.sendOnTab === true
     const sources = Array.isArray(assist.sources) ? assist.sources : []
     const currentSource = sources[assist.candidateIndex] ?? 'model'
-    const isLocalPinOffer = typeof assist.suggestionId === 'string' &&
-      (assist.suggestionId.startsWith('local-pin:') || assist.suggestionId.startsWith('local-undo:') || assist.suggestionId.startsWith('local-provisional:'))
+    const isLocalPinOffer = assist.provisional === true || (typeof assist.suggestionId === 'string' &&
+      (assist.suggestionId.startsWith('local-pin:') || assist.suggestionId.startsWith('local-undo:') || assist.suggestionId.startsWith('local-provisional:')))
     const isContextOnlyOffer = assist.fallback === true || currentSource === 'context'
     const willSend = !isContinuation && !isLocalPinOffer && !isContextOnlyOffer && assist.restoredAfterUndo !== true && sendOnTab && fullPreview && configState.capabilities.sendClaim === true &&
       typeof inputActions?.submit === 'function' && !assist.text.trimStart().startsWith('/')
@@ -1930,6 +1936,8 @@ export function createOverlayComponent(react, runtime, t) {
                       onClick: (event) => {
                         event.stopPropagation()
                         deckPointerPosRef.current = { x: -1, y: -1 }
+                        const inp = findInput(findCard(anchorRef.current))
+                        if (inp && !editorHasFocus(inp)) inp.focus?.()
                         setDeckOpen((open) => !open)
                       },
                       style: nmpContChipStyle(caretPos.singleLine === true ? '4px' : 0, deckOpen ? NMP_CSS_HOV : NMP_CSS_BG1),
@@ -2759,7 +2767,8 @@ export function createOverlayComponent(react, runtime, t) {
           style: {
             position: 'absolute',
             top: geometry !== null ? `${Math.max(0, geometry.top - (showGhost ? 26 : 0))}px` : '4px',
-            right: '8px',
+            right: undefined,
+            insetInlineEnd: '8px',
             zIndex: 3,
             padding: '2px 6px',
             borderRadius: '4px',
@@ -2785,7 +2794,8 @@ export function createOverlayComponent(react, runtime, t) {
           style: {
             position: 'absolute',
             top: geometry !== null ? `${Math.max(0, geometry.top - (showGhost ? 26 : 0))}px` : '4px',
-            right: '8px',
+            right: undefined,
+            insetInlineEnd: '8px',
             zIndex: 3,
             padding: '2px 6px',
             borderRadius: '4px',

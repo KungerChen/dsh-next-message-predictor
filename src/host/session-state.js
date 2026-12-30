@@ -399,6 +399,7 @@ export function createSessionState({ now = Date.now, maxActiveOffers = MAX_ACTIV
       turnRevision: state.turnRevision,
       fallback: offer.fallback === true,
       sources: offerRing(offer).map((e) => e.source),
+      slashIndices: offerRing(offer).map((e) => typeof e.text === 'string' && e.text.trimStart().startsWith('/')),
     })
     return true
   }

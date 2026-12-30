@@ -54,16 +54,18 @@ export function hashId(value) {
 
 /** 归一化文本后按 Unicode code point 计数（历史字段名保留 Graphemes）。 */
 export function matchScore(suggestion, message) {
-  const normalize = (text) => Array.from(String(text ?? '').replace(/\s+/gu, ' ').trim())
-  const a = normalize(suggestion)
-  const b = normalize(message)
+  const sRaw = String(suggestion ?? '')
+  const mRaw = String(message ?? '')
+  const sNorm = sRaw.replace(/\s+/gu, ' ').trim()
+  const mNorm = mRaw.replace(/\s+/gu, ' ').trim()
+  const isBmp = !/[\uD800-\uDFFF]/.test(sNorm) && !/[\uD800-\uDFFF]/.test(mNorm)
+  const a = isBmp ? sNorm : Array.from(sNorm)
+  const b = isBmp ? mNorm : Array.from(mNorm)
   if (a.length === 0 || b.length === 0) return { exact: false, prefixChars: 0, editRatio: 0, scoreExact: true, intentReversed: false, suggestionGraphemes: a.length, userGraphemes: b.length }
   const shortest = Math.min(a.length, b.length)
   let prefixChars = 0
   while (prefixChars < shortest && a[prefixChars] === b[prefixChars]) prefixChars += 1
   const maxLength = Math.max(a.length, b.length)
-  // Trim equal edges before budgeting the dynamic program; long nearly-identical
-  // strings can still receive an exact score. The count uses Unicode code points.
   let endA = a.length
   let endB = b.length
   while (endA > prefixChars && endB > prefixChars && a[endA - 1] === b[endB - 1]) { endA -= 1; endB -= 1 }
@@ -76,21 +78,18 @@ export function matchScore(suggestion, message) {
   } else if (left.length * right.length <= 160000) {
     distance = levenshtein(left, right)
   } else {
-    // With no shared characters all positions must be replaced or deleted.
-    const chars = new Set(left)
-    if (!right.some((char) => chars.has(char))) distance = Math.max(left.length, right.length)
+    const chars = new Set(isBmp ? left : left)
+    let hasShared = false
+    for (let i = 0; i < right.length; i += 1) { if (chars.has(right[i])) { hasShared = true; break } }
+    if (!hasShared) distance = Math.max(left.length, right.length)
     else {
-      // Unknown distance: zero is a conservative similarity lower bound, not
-      // a measured score. Persist its precision so consumers can distinguish it.
       distance = maxLength
       scoreExact = false
     }
   }
   const editRatio = 1 - distance / maxLength
-  // F06 / N18: Detect negation/permission polarity reversal (e.g. "提交并推送" vs "不要提交并推送")
-  // so a 91% character-overlap opposite instruction is never counted as an effective send!
-  const sugNeg = MATCH_NEG_RE.test(String(suggestion ?? ''))
-  const msgNeg = MATCH_NEG_RE.test(String(message ?? ''))
+  const sugNeg = MATCH_NEG_RE.test(sRaw)
+  const msgNeg = MATCH_NEG_RE.test(mRaw)
   const intentReversed = sugNeg !== msgNeg
   return {
     exact: a.length === b.length && prefixChars === a.length,
@@ -103,9 +102,12 @@ export function matchScore(suggestion, message) {
   }
 }
 
+let LEV_PREV = new Uint32Array(513)
+let LEV_CURR = new Uint32Array(513)
+
 function levenshtein(a, b) {
-  let previous = new Uint32Array(b.length + 1)
-  let current = new Uint32Array(b.length + 1)
+  let previous = b.length <= 512 ? LEV_PREV : new Uint32Array(b.length + 1)
+  let current = b.length <= 512 ? LEV_CURR : new Uint32Array(b.length + 1)
   for (let j = 0; j <= b.length; j += 1) previous[j] = j
   for (let i = 1; i <= a.length; i += 1) {
     current[0] = i

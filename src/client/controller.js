@@ -604,10 +604,16 @@ export function createClientRuntime(options) {
   function isClientHighImpactText(text) {
     if (typeof text !== 'string' || text.trim() === '') return false
     const t = text.trim()
-    const stripped = t.replace(/(?:(?:别|不要)忘(?:记|了)?|记得|(?:别|不要)(?:等|管|犹豫)[^，,。；;\n]{0,8}(?:了|直接|去)?)/gu, ' ')
-    if (/(?:推送|发布|发版|上线|部署|提交并推送|提交代码|直接提交|合并|合入|删除|删掉|清空|直接施工|开始施工|按方案施工|付款|支付|转账|对外发送|push|publish|deploy|release|delete|merge|commit|drop|truncate|rm\s+-[a-z]*r|wipe|purge|destroy)/iu.test(stripped) &&
-      !/(?:不要|先别|别|暂不|禁止)/u.test(stripped)) return true
-    return /^(?:好|好的|可以|行|同意|确认|批准|继续|按这个来|直接执行|ok|okay|yes|sure|lgtm|ship\s+it|approve|proceed)[。．.！!]*$/iu.test(t)
+    if (/^(?:好|好的|可以|行|同意|确认|批准|继续|按这个来|直接执行|ok|okay|yes|sure|lgtm|ship\s+it|approve|proceed)[。．.！!]*$/iu.test(t)) return true
+    const stripped = t.replace(/(?:(?:别|不要)忘(?:记|了)?|记得|(?:别|不要)(?:犹豫|等|管)(?:了|着|它|这个)?)/gu, ' ')
+    const hiRe = /(?:推送|发布|发版|上线|部署|提交并推送|提交代码|直接提交|合并|合入|删除|删掉|清空|直接施工|开始施工|按方案施工|付款|支付|转账|对外发送|\b(?:push|publish|deploy|release|delete|merge|commit|drop|truncate|rm\s+-[a-z]*r[a-z]*|wipe|purge|destroy)\b)/iu
+    const negRe = /(?:不要|先别|别|暂不|禁止|\b(?:don['’]?t|do\s+not|never|skip)\b)/iu
+    const clauses = stripped.split(/[，,。；;\n]+/u)
+    for (let i = 0; i < clauses.length; i += 1) {
+      const c = clauses[i]
+      if (hiRe.test(c) && !negRe.test(c)) return true
+    }
+    return false
   }
 
   function clearManualFallback(reportClosed = false) {
@@ -3606,6 +3612,15 @@ export function createClientRuntime(options) {
     if ((removedSrc === SOURCE_PINNED || removedSrc === SOURCE_HABIT) && typeof removedText === 'string') {
       noteLocalDemote(removedText)
     }
+    if ((removedSrc === SOURCE_CONTEXT || state.suggestionId.startsWith('local-provisional:')) && typeof removedText === 'string' && latestEnv) {
+      const pKey = anchorIdentityKey(latestEnv)
+      const prov = provisionalByAnchor.get(pKey)
+      if (prov && Array.isArray(prov.local)) {
+        const filtered = prov.local.filter((e) => e?.text !== removedText)
+        if (filtered.length === 0) provisionalByAnchor.delete(pKey)
+        else provisionalByAnchor.set(pKey, { ...prov, local: filtered })
+      }
+    }
     const baseOrig = Array.isArray(state.originalIndices) && state.originalIndices.length === state.candidates.length
       ? state.originalIndices
       : state.candidates.map((_, i) => i)
@@ -3631,9 +3646,11 @@ export function createClientRuntime(options) {
       candidateIndex: nextIndex,
     }
     setAssist(nextAssist)
-    if (suspendedOffers.has(state.turnKey)) {
+    if (!isLocalOnlyOffer(state) && suspendedOffers.has(state.turnKey)) {
       const prevSusp = suspendedOffers.get(state.turnKey)
-      suspendedOffers.set(state.turnKey, { ...prevSusp, record: offerRecord(nextAssist) })
+      if (prevSusp?.record?.suggestionId === state.suggestionId) {
+        suspendedOffers.set(state.turnKey, { ...prevSusp, record: offerRecord(nextAssist) })
+      }
     }
     return true
   }
@@ -3651,6 +3668,7 @@ export function createClientRuntime(options) {
     }
     if (state.suggestionId.startsWith('local-provisional:')) {
       abortInflight()
+      provisionalByAnchor.delete(anchorIdentityKey(env))
       addBounded(dismissedTurns, state.turnKey)
       clearTimer()
       setAssist({ ...INITIAL_ASSIST, status: 'dismissed', suggestionId: state.suggestionId, turnKey: state.turnKey, turnId: state.turnId, sessionId: state.sessionId })

@@ -477,8 +477,8 @@ function escapeTemplateLiteral(s) {
     .replace(/\r/g, '\\r')
 }
 
-// V5 NUL-free UTF-8-byte-aware LZ77 codec: 122-char safe continuation alphabet (1..127, ZERO \x00!) + optional CJK len=1 SHORT2 + 40 SHORT2 + 20 SHORT3 global-rarest ASCII leads + FULL + LONG4.
-const LZ_SHORT2_CODES = [2,4,5,6,7,8,9,11,12,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,33,38,42,60,62,88,89,91,93,94,95,126,127]
+// V5 NUL-free UTF-8-byte-aware LZ77 codec: 122-char safe continuation alphabet (1..127, ZERO \x00!) + optional CJK len=1 SHORT2 + 55 SHORT2 + 20 SHORT3 global-rarest ASCII leads + FULL + LONG4 + optional parent seed tree.
+const LZ_SHORT2_CODES = [2,4,5,6,7,8,9,11,12,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,33,34,38,42,45,47,49,60,62,66,70,73,75,76,78,79,82,85,87,88,89,90,91,93,94,95,126,127]
 const LZ_SHORT3_CODES = [35,37,39,43,48,50,51,52,53,54,55,56,57,61,63,64,71,74,81,124]
 const LZ_SPECIAL_SET = new Set([1, 3, ...LZ_SHORT2_CODES, ...LZ_SHORT3_CODES])
 const LZ_ALPHA = (() => {
@@ -502,25 +502,28 @@ const LZ_MARK_FULL = '\x01'
 const LZ_MARK_LONG4 = '\x03'
 const LZ_SHORT2_CHARS = LZ_SHORT2_CODES.map((c) => String.fromCharCode(c))
 const LZ_SHORT3_CHARS = LZ_SHORT3_CODES.map((c) => String.fromCharCode(c))
-const LZ_SHORT2_MAX_DIST = Math.floor((LZ_SHORT2_CODES.length * LZ_BASE) / 4) // 1220
+const LZ_SHORT2_MAX_DIST = Math.floor((LZ_SHORT2_CODES.length * LZ_BASE) / 4) // 1677
 const LZ_SHORT2_MAX_LEN = 5
 const LZ_SHORT3_MAX_DIST = Math.floor((LZ_SHORT3_CODES.length * LZ_BASE * LZ_BASE) / 17) // 17510
 const LZ_SHORT3_MAX_LEN = 18
-const LZ_FULL_MAX_DIST = Math.floor((LZ_PRINT.length * LZ_BASE * LZ_BASE) / 17) // 52531
+const LZ_FULL_MAX_DIST = Math.floor((LZ_PRINT.length * LZ_BASE * LZ_BASE) / 17) // 39398
 const LZ_LONG4_MAX_DIST = Math.floor((LZ_BASE * LZ_BASE * LZ_BASE) / 72) // 25219
 const LZ_LONG4_MAX_LEN = 90
 
-/** Deterministic zero-dep UTF-8-byte-gain & surrogate-safe V4 LZ77 compressor for packed locale tables. */
-function compressLocaleLz(input, allowLen1 = false) {
+/** Deterministic zero-dep UTF-8-byte-gain & surrogate-safe V5 LZ77 compressor (with optional parent seed). */
+function compressLocaleLz(input, allowLen1 = false, seed = '') {
+  const seedLen = seed.length
+  const full = seedLen > 0 ? seed + input : input
+  const totalLen = full.length
   const n = input.length
   const s2MinLen = allowLen1 ? 1 : 2
   const s2MaxLen = allowLen1 ? 4 : 5
   const isHigh = (c) => c >= 0xd800 && c <= 0xdbff
   const isLow = (c) => c >= 0xdc00 && c <= 0xdfff
-  const prefBytes = new Int32Array(n + 1)
-  for (let i = 0; i < n; ) {
-    const c = input.charCodeAt(i)
-    if (isHigh(c) && i + 1 < n && isLow(input.charCodeAt(i + 1))) {
+  const prefBytes = new Int32Array(totalLen + 1)
+  for (let i = 0; i < totalLen; ) {
+    const c = full.charCodeAt(i)
+    if (isHigh(c) && i + 1 < totalLen && isLow(full.charCodeAt(i + 1))) {
       prefBytes[i + 1] = prefBytes[i] + 2
       prefBytes[i + 2] = prefBytes[i] + 4
       i += 2
@@ -562,8 +565,8 @@ function compressLocaleLz(input, allowLen1 = false) {
   const head2 = new Map()
   const head4 = new Map()
   const pushKey = (map, k, keyLen, maxChain) => {
-    if (k + keyLen > n || isLow(input.charCodeAt(k))) return
-    const kk = input.slice(k, k + keyLen)
+    if (k + keyLen > totalLen || isLow(full.charCodeAt(k))) return
+    const kk = full.slice(k, k + keyLen)
     let arr = map.get(kk)
     if (arr === undefined) { arr = []; map.set(kk, arr) }
     if (arr.length >= maxChain) arr.shift()
@@ -573,67 +576,29 @@ function compressLocaleLz(input, allowLen1 = false) {
     pushKey(head2, k, 2, 64)
     pushKey(head4, k, 4, 96)
   }
-  const findBestAt = (pos) => {
-    if (pos + 2 > n || isLow(input.charCodeAt(pos))) return { gain: 0, len: 0, dist: 0 }
-    let bestGain = 0
-    let bestLen = 0
-    let bestDist = 0
-    const tryList = (candidates, startLen) => {
-      if (candidates === undefined) return
-      const limit = Math.max(0, pos - LZ_FULL_MAX_DIST)
-      for (let ci = candidates.length - 1; ci >= 0; ci -= 1) {
-        const ref = candidates[ci]
-        if (ref < limit) break
-        const dist = pos - ref
-        if (dist <= 0 || dist > LZ_FULL_MAX_DIST) continue
-        const maxL = Math.min(dist <= LZ_LONG4_MAX_DIST ? LZ_LONG4_MAX_LEN : LZ_SHORT3_MAX_LEN, n - pos)
-        let len = startLen
-        while (len < maxL && input.charCodeAt(ref + len) === input.charCodeAt(pos + len)) len += 1
-        // Never end a match on a high surrogate (prevents splitting emoji / CJK Ext-B!).
-        if (len > 0 && isHigh(input.charCodeAt(pos + len - 1))) len -= 1
-        if (len < 2) continue
-        const rawBytes = prefBytes[pos + len] - prefBytes[pos]
-        // Evaluate best encoding tiers at this length (or capped at SHORT3/SHORT2 for cheaper cost).
-        const tiers = [len]
-        if (len > LZ_SHORT3_MAX_LEN) tiers.push(LZ_SHORT3_MAX_LEN)
-        if (len > LZ_SHORT2_MAX_LEN) tiers.push(LZ_SHORT2_MAX_LEN)
-        for (let ti = 0; ti < tiers.length; ti += 1) {
-          const cl = tiers[ti]
-          if (cl < 2 || isHigh(input.charCodeAt(pos + cl - 1))) continue
-          const cost = tokenCostFor(dist, cl)
-          if (cost >= 999) continue
-          const gain = (cl === len ? rawBytes : prefBytes[pos + cl] - prefBytes[pos]) - cost
-          if (gain > bestGain || (gain === bestGain && cl > bestLen)) {
-            bestGain = gain
-            bestLen = cl
-            bestDist = dist
-          }
-        }
-      }
-    }
-    if (pos + 4 <= n) tryList(head4.get(input.slice(pos, pos + 4)), 4)
-    if (bestLen < LZ_LONG4_MAX_LEN) tryList(head2.get(input.slice(pos, pos + 2)), 2)
-    return { gain: bestGain, len: bestLen, dist: bestDist }
-  }
-  // Optimal backward DP over exact UTF-8 byte cost (V4 LZ77 with optional CJK len=1 SHORT2).
+  // Optimal backward DP over exact UTF-8 byte cost (only emits/scores positions >= seedLen).
   const INF = 0x3fffffff
   const dpCost = new Int32Array(n + 1)
   const dpLen = new Int16Array(n + 1)
   const dpDist = new Uint32Array(n + 1)
   const matchCache = new Array(n)
   const lastChar1 = allowLen1 ? new Map() : null
-  for (let pos = 0; pos < n; pos += 1) {
-    const curCh = input.charCodeAt(pos)
-    const cands = []
+  for (let pos = 0; pos < totalLen; pos += 1) {
+    const curCh = full.charCodeAt(pos)
+    const inTarget = pos >= seedLen
+    const ti0 = pos - seedLen
+    const cands = inTarget ? [] : null
     if (allowLen1 && curCh >= 0x800 && !isHigh(curCh) && !isLow(curCh)) {
-      const prev1 = lastChar1.get(curCh)
-      if (prev1 !== undefined) {
-        const dist1 = pos - prev1
-        if (dist1 > 0 && dist1 <= LZ_SHORT2_MAX_DIST) cands.push(1, dist1, 2)
+      if (inTarget) {
+        const prev1 = lastChar1.get(curCh)
+        if (prev1 !== undefined) {
+          const dist1 = pos - prev1
+          if (dist1 > 0 && dist1 <= LZ_SHORT2_MAX_DIST) cands.push(1, dist1, 2)
+        }
       }
       lastChar1.set(curCh, pos)
     }
-    if (pos + 2 <= n && !isLow(curCh)) {
+    if (inTarget && pos + 2 <= totalLen && !isLow(curCh)) {
       const limit = Math.max(0, pos - LZ_FULL_MAX_DIST)
       const tryListDP = (list, startLen) => {
         if (list === undefined) return
@@ -642,10 +607,10 @@ function compressLocaleLz(input, allowLen1 = false) {
           if (ref < limit) break
           const dist = pos - ref
           if (dist <= 0 || dist > LZ_FULL_MAX_DIST) continue
-          const maxL = Math.min(dist <= LZ_LONG4_MAX_DIST ? LZ_LONG4_MAX_LEN : LZ_SHORT3_MAX_LEN, n - pos)
+          const maxL = Math.min(dist <= LZ_LONG4_MAX_DIST ? LZ_LONG4_MAX_LEN : LZ_SHORT3_MAX_LEN, totalLen - pos)
           let len = startLen
-          while (len < maxL && input.charCodeAt(ref + len) === input.charCodeAt(pos + len)) len += 1
-          if (len > 0 && isHigh(input.charCodeAt(pos + len - 1))) len -= 1
+          while (len < maxL && full.charCodeAt(ref + len) === full.charCodeAt(pos + len)) len += 1
+          if (len > 0 && isHigh(full.charCodeAt(pos + len - 1))) len -= 1
           if (len < 2) continue
           const tiers = [len]
           if (len > 2) tiers.push(len - 1)
@@ -653,7 +618,7 @@ function compressLocaleLz(input, allowLen1 = false) {
           if (len > s2MaxLen) tiers.push(s2MaxLen)
           for (let ti = 0; ti < tiers.length; ti += 1) {
             const cl = tiers[ti]
-            if (cl < 2 || isHigh(input.charCodeAt(pos + cl - 1))) continue
+            if (cl < 2 || isHigh(full.charCodeAt(pos + cl - 1))) continue
             const cost = tokenCostFor(dist, cl)
             if (cost >= 999) continue
             const rawBytes = prefBytes[pos + cl] - prefBytes[pos]
@@ -661,22 +626,23 @@ function compressLocaleLz(input, allowLen1 = false) {
           }
         }
       }
-      if (pos + 4 <= n) tryListDP(head4.get(input.slice(pos, pos + 4)), 4)
-      tryListDP(head2.get(input.slice(pos, pos + 2)), 2)
+      if (pos + 4 <= totalLen) tryListDP(head4.get(full.slice(pos, pos + 4)), 4)
+      tryListDP(head2.get(full.slice(pos, pos + 2)), 2)
     }
-    if (cands.length > 0) matchCache[pos] = cands
+    if (inTarget && cands.length > 0) matchCache[ti0] = cands
     pushIndex(pos)
   }
   dpCost[n] = 0
   for (let i = n - 1; i >= 0; i -= 1) {
-    const chCode = input.charCodeAt(i)
-    if (isLow(chCode) && i > 0 && isHigh(input.charCodeAt(i - 1))) {
+    const pos = seedLen + i
+    const chCode = full.charCodeAt(pos)
+    if (isLow(chCode) && i > 0 && isHigh(full.charCodeAt(pos - 1))) {
       dpCost[i] = INF
       continue
     }
-    const isSur = isHigh(chCode) && i + 1 < n && isLow(input.charCodeAt(i + 1))
+    const isSur = isHigh(chCode) && pos + 1 < totalLen && isLow(full.charCodeAt(pos + 1))
     const step = isSur ? 2 : 1
-    const litBytes = isSur ? 4 : ((prefBytes[i + 1] - prefBytes[i]) + (LZ_SPECIAL_SET.has(chCode) ? 1 : 0))
+    const litBytes = isSur ? 4 : ((prefBytes[pos + 1] - prefBytes[pos]) + (LZ_SPECIAL_SET.has(chCode) ? 1 : 0))
     let bestCost = litBytes + dpCost[i + step]
     let bestL = 0
     let bestD = 0
@@ -722,7 +688,10 @@ function compressLocaleLz(input, allowLen1 = false) {
 }
 
 const LOCALE_FILE_RE = /^src\/client\/locales\/([a-z]+)\.js$/
+const LOCALE_PARENT = { en: null, zh: 'en', ko: 'en', es: 'en', fr: 'en', de: 'en', ru: 'en', ja: 'zh', pt: 'es' }
 let packedLocaleKeys = null
+const loadedLocales = []
+const packedPlainById = new Map()
 
 const chunks = []
 const declared = new Map([
@@ -774,17 +743,32 @@ for (const relative of INPUTS) {
     if (declared.has(constName)) throw new Error(`"${constName}" is declared in both ${declared.get(constName)} and ${relative}`)
     declared.set(constName, relative)
     const packedPlain = packedLocaleKeys.map((k) => escapePackedLine(dict[k])).join('\n')
-    const isCjkLen1 = id === 'zh' || id === 'ja' || id === 'ko'
-    const compressed = compressLocaleLz(packedPlain, isCjkLen1)
-    const plainTpl = escapeTemplateLiteral(packedPlain)
-    const compTpl = escapeTemplateLiteral(compressed)
-    const navVal = JSON.stringify(dict['settings.nav'] ?? '')
-    if (Buffer.byteLength(compTpl, 'utf8') < Buffer.byteLength(plainTpl, 'utf8')) {
-      chunks.push(`const ${constName} = { __nav: ${navVal}, __lz: 2,${isCjkLen1 ? ' __l1: 1,' : ''} __packed: \`${compTpl}\` };`)
-    } else {
-      chunks.push(`const ${constName} = { __nav: ${navVal}, __packed: \`${plainTpl}\` };`)
-    }
+    packedPlainById.set(id, packedPlain)
+    loadedLocales.push({ id, constName, dict, packedPlain })
     continue
+  }
+  if (loadedLocales.length > 0 && relative === 'src/client/i18n.js') {
+    for (const { id, constName, dict, packedPlain } of loadedLocales) {
+      const isCjkLen1 = id === 'zh' || id === 'ja' || id === 'ko'
+      const parentId = LOCALE_PARENT[id] ?? null
+      const seed = parentId ? (packedPlainById.get(parentId) ?? '') : ''
+      const plainTpl = escapeTemplateLiteral(packedPlain)
+      const compNoSeedTpl = escapeTemplateLiteral(compressLocaleLz(packedPlain, isCjkLen1))
+      const compSeedTpl = seed ? escapeTemplateLiteral(compressLocaleLz(packedPlain, isCjkLen1, seed)) : ''
+      const navVal = JSON.stringify(dict['settings.nav'] ?? '')
+      const plainBytes = Buffer.byteLength(plainTpl, 'utf8')
+      const noSeedBytes = Buffer.byteLength(compNoSeedTpl, 'utf8')
+      const seedExtraBytes = parentId ? Buffer.byteLength(` __p: '${parentId}',`, 'utf8') : 0
+      const seedBytes = seed ? Buffer.byteLength(compSeedTpl, 'utf8') + seedExtraBytes : Infinity
+      if (seedBytes < noSeedBytes && seedBytes < plainBytes) {
+        chunks.push(`const ${constName} = { __nav: ${navVal}, __lz: 2, __p: '${parentId}',${isCjkLen1 ? ' __l1: 1,' : ''} __packed: \`${compSeedTpl}\` };`)
+      } else if (noSeedBytes < plainBytes) {
+        chunks.push(`const ${constName} = { __nav: ${navVal}, __lz: 2,${isCjkLen1 ? ' __l1: 1,' : ''} __packed: \`${compNoSeedTpl}\` };`)
+      } else {
+        chunks.push(`const ${constName} = { __nav: ${navVal}, __packed: \`${plainTpl}\` };`)
+      }
+    }
+    loadedLocales.length = 0
   }
   const raw = (relative === 'src/shared/build-id.js' ? buildIdSource : readFileSync(absolute, 'utf8')).replace(/\r\n/g, '\n')
   const startMatches = raw.match(/\/\* @nmp-host-only-start \*\//g) ?? []
@@ -1103,14 +1087,15 @@ function replaceTypeofChecks(src) {
     const ch = src[i]
     const next = i + 1 < n ? src[i + 1] : ''
     if (mode === 'code') {
-      if (ch === 't' && src.startsWith('typeof ', i) && lastCh !== '.' && !'!~+-'.includes(lastCh) && !(lastCh === '=' && (prevCh === '=' || prevCh === '!')) && lastWord !== 'typeof' && (lastWord === '' || REGEX_PRECEDING_KEYWORDS.has(lastWord))) {
+      if (ch === 't' && src.startsWith('typeof ', i) && lastCh !== '.' && !'!~+-*/%^'.includes(lastCh) && !(lastCh === '=' && (prevCh === '=' || prevCh === '!')) && lastWord !== 'typeof' && lastWord !== 'delete' && lastWord !== 'new' && lastWord !== 'in' && lastWord !== 'instanceof' && (lastWord === '' || REGEX_PRECEDING_KEYWORDS.has(lastWord))) {
         const m = TYPEOF_RE.exec(src.slice(i, i + 96))
         if (m !== null) {
           const expr = m[1]
           const op = m[2]
           const typ = m[3]
           const afterCh = src[i + m[0].length] ?? ''
-          if (!TYPE_HELPER_GLOBALS.has(expr.split(/[.?]/)[0]) && SAFE_AFTER_CH.has(afterCh)) {
+          const afterCh2 = src[i + m[0].length + 1] ?? ''
+          if (!TYPE_HELPER_GLOBALS.has(expr.split(/[.?]/)[0]) && SAFE_AFTER_CH.has(afterCh) && !(afterCh === '?' && afterCh2 === '.')) {
             out += `${op === '!==' ? '!' : ''}${TYPE_FN[typ]}(${expr})`
             prevCh = lastCh; lastCh = ')'
             lastWord = ''
@@ -1216,16 +1201,23 @@ function replaceTypeofChecks(src) {
     const replaced = chunk.includes("'data-nmp-setting':") ? chunk.replace(/'data-nmp-setting':/g, '[_ds]:') : chunk
     return replaceTypeofChecks(transformCodeOutsideStrings(replaced, applyTypeAndRename))
   })
-  // Lexer-safe repeated string literal interning (runs after typeof rewrite so 'string'/'function' counts are accurate).
-  // Skips strings containing escapes/newlines, 'use strict', and 'data-nmp-*' attributes.
+  // Lexer-safe repeated string literal + unquoted object-key (`[xx]:`) interning (runs after typeof rewrite).
+  // Skips strings containing escapes/newlines, 'use strict', 'data-nmp-*', and protected contract keys.
+  const VERBATIM_OBJ_KEYS = new Set(['completedEventSeq', 'draftRev', 'pendingInteraction', 'summary', 'pinned', 'phase', 'createElement', '__proto__', 'constructor', 'prototype', 'toString', 'valueOf'])
   const scanStringTokens = (src, onLiteral) => {
     let i = 0
     const n = src.length
     let mode = 'code'
     const tplBraces = []
+    const braceStack = []
     let regexInClass = false
     let lastCh = ''
+    let prevCh = ''
     let lastWord = ''
+    let inCaseHead = false
+    let caseTernaryDepth = 0
+    const OBJ_PRE = new Set(['=','(',',','[','?','!','&','|','+','-','*','%','<','>','~','^'])
+    const OBJ_KW = new Set(['return','throw','yield','await','in','of','typeof','void','delete','new','const','let','var'])
     while (i < n) {
       const ch = src[i]
       const next = i + 1 < n ? src[i + 1] : ''
@@ -1249,18 +1241,19 @@ function replaceTypeofChecks(src) {
               let k = j + 1
               while (k < n && (src[k] === ' ' || src[k] === '\t')) k += 1
               const nextCh = src[k] ?? ''
-              const isObjKey = (lastCh === '{' || lastCh === ',') && nextCh === ':'
+              const nextCh2 = src[k + 1] ?? ''
+              const isObjKey = (lastCh === '{' || lastCh === ',') && nextCh === ':' && nextCh2 !== '='
               const isCaseOrTernary = (lastWord === 'case' || lastCh === '?') && nextCh === ':'
               const isMethodKey = ((lastCh === '{' || lastCh === ',') && nextCh === '(') || nextCh === '=' || lastCh === '*' || lastWord === 'get' || lastWord === 'set' || lastWord === 'async' || lastWord === 'static'
               const isBadPrev = lastCh === '.' || lastWord === 'import' || lastWord === 'export' || lastWord === 'from'
               if (!isBadPrev && !isMethodKey && (nextCh !== ':' || isCaseOrTernary)) {
-                onLiteral(i, j + 1, raw, q, false)
+                onLiteral(i, j + 1, raw, q, 'val')
               } else if (!isBadPrev && isObjKey) {
-                onLiteral(i, j + 1, raw, q, true)
+                onLiteral(i, j + 1, raw, q, 'qkey')
               }
             }
           }
-          lastCh = q
+          prevCh = lastCh; lastCh = q
           lastWord = ''
           i = j + 1
           continue
@@ -1269,31 +1262,60 @@ function replaceTypeofChecks(src) {
         if (ch === '/' && (lastCh === '' || '(,=:[!&|?;{}~^+-*%<>'.includes(lastCh) || REGEX_PRECEDING_KEYWORDS.has(lastWord))) {
           mode = 'regex'; regexInClass = false; i += 1; continue
         }
-        if (tplBraces.length > 0) {
-          if (ch === '{') tplBraces[tplBraces.length - 1] += 1
-          else if (ch === '}') {
+        if (ch === '{') {
+          if (tplBraces.length > 0) tplBraces[tplBraces.length - 1] += 1
+          const isArrowBody = lastCh === '>' && prevCh === '='
+          const isColonObj = lastCh === ':' && !inCaseHead
+          const isObj = !isArrowBody && (isColonObj || OBJ_PRE.has(lastCh) || OBJ_KW.has(lastWord))
+          braceStack.push(isObj ? 'obj' : 'block')
+          inCaseHead = false; caseTernaryDepth = 0
+          prevCh = lastCh; lastCh = '{'; lastWord = ''; i += 1; continue
+        }
+        if (ch === '[') { braceStack.push('arr'); prevCh = lastCh; lastCh = '['; lastWord = ''; i += 1; continue }
+        if (ch === ']') { if (braceStack[braceStack.length - 1] === 'arr') braceStack.pop(); prevCh = lastCh; lastCh = ']'; lastWord = ''; i += 1; continue }
+        if (ch === '(') { braceStack.push('paren'); prevCh = lastCh; lastCh = '('; lastWord = ''; i += 1; continue }
+        if (ch === ')') { if (braceStack[braceStack.length - 1] === 'paren') braceStack.pop(); prevCh = lastCh; lastCh = ')'; lastWord = ''; i += 1; continue }
+        if (ch === '}') {
+          if (tplBraces.length > 0) {
             tplBraces[tplBraces.length - 1] -= 1
             if (tplBraces[tplBraces.length - 1] === 0) {
-              tplBraces.pop(); mode = 'tpl'; i += 1; continue
+              tplBraces.pop(); braceStack.pop(); mode = 'tpl'; i += 1; continue
             }
           }
+          braceStack.pop(); prevCh = lastCh; lastCh = '}'; lastWord = ''; i += 1; continue
+        }
+        if (ch === ';' ) { inCaseHead = false; caseTernaryDepth = 0 }
+        if (ch === '?' && inCaseHead) caseTernaryDepth += 1
+        if (ch === ':' && inCaseHead) {
+          if (caseTernaryDepth > 0) caseTernaryDepth -= 1
+          else inCaseHead = false
         }
         if (/[\p{ID_Start}$_]/u.test(ch)) {
           let j = i + 1
           while (j < n && /[\p{ID_Continue}$_]/u.test(src[j])) j += 1
-          lastWord = src.slice(i, j)
-          lastCh = lastWord[lastWord.length - 1]
+          const word = src.slice(i, j)
+          const top = braceStack[braceStack.length - 1]
+          if ((word === 'case' || word === 'default') && top !== 'obj' && top !== 'paren') { inCaseHead = true; caseTernaryDepth = 0 }
+          let k = j
+          while (k < n && (src[k] === ' ' || src[k] === '\t')) k += 1
+          const nextCh = src[k] ?? ''
+          const nextCh2 = src[k + 1] ?? ''
+          if (top === 'obj' && (lastCh === '{' || lastCh === ',') && nextCh === ':' && nextCh2 !== '=' && word.length >= 6 && word.length <= 45 && !VERBATIM_OBJ_KEYS.has(word) && !word.startsWith('data-nmp-') && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(word)) {
+            onLiteral(i, j, word, "'", 'ukey')
+          }
+          lastWord = word
+          prevCh = lastCh; lastCh = word[word.length - 1]
           i = j
           continue
         }
-        if (ch !== ' ' && ch !== '\t' && ch !== '\n') { lastCh = ch; lastWord = '' }
+        if (ch !== ' ' && ch !== '\t' && ch !== '\n') { prevCh = lastCh; lastCh = ch; lastWord = '' }
         i += 1
         continue
       }
       if (mode === 'tpl') {
         if (ch === '\\' && i + 1 < n) { i += 2; continue }
-        if (ch === '$' && next === '{') { tplBraces.push(1); mode = 'code'; lastCh = '('; lastWord = ''; i += 2; continue }
-        if (ch === '`') { mode = 'code'; lastCh = '`'; lastWord = '' }
+        if (ch === '$' && next === '{') { tplBraces.push(1); braceStack.push('tpl'); mode = 'code'; prevCh = lastCh; lastCh = '('; lastWord = ''; i += 2; continue }
+        if (ch === '`') { mode = 'code'; prevCh = lastCh; lastCh = '`'; lastWord = '' }
         i += 1
         continue
       }
@@ -1301,7 +1323,7 @@ function replaceTypeofChecks(src) {
         if (ch === '\\' && i + 1 < n && next !== '\n') { i += 2; continue }
         if (ch === '[') regexInClass = true
         else if (ch === ']') regexInClass = false
-        else if ((ch === '/' && !regexInClass) || ch === '\n') { mode = 'code'; lastCh = '/'; lastWord = ''; regexInClass = false }
+        else if ((ch === '/' && !regexInClass) || ch === '\n') { mode = 'code'; prevCh = lastCh; lastCh = '/'; lastWord = ''; regexInClass = false }
         i += 1
         continue
       }
@@ -1310,16 +1332,17 @@ function replaceTypeofChecks(src) {
   const strStats = new Map()
   for (let ci = 0; ci < optChunksList.length; ci += 1) {
     if (isSkippedChunk(chunksList[ci])) continue
-    scanStringTokens(optChunksList[ci], (_s, _e, raw, q, isKey) => {
+    scanStringTokens(optChunksList[ci], (_s, _e, raw, q, kind) => {
       let st = strStats.get(raw)
-      if (st === undefined) { st = { v: 0, k: 0, q }; strStats.set(raw, st) }
-      if (isKey) st.k += 1
+      if (st === undefined) { st = { v: 0, k: 0, u: 0, q }; strStats.set(raw, st) }
+      if (kind === 'qkey') st.k += 1
+      else if (kind === 'ukey') st.u += 1
       else st.v += 1
     })
   }
   const internEntries = []
   for (const [raw, st] of strStats) {
-    const save = st.v * raw.length + st.k * Math.max(0, raw.length - 2) - (raw.length + 6)
+    const save = st.v * raw.length + st.k * Math.max(0, raw.length - 2) + st.u * Math.max(0, raw.length - 4) - (raw.length + 6)
     if (save >= 4) internEntries.push([save, raw, st.q])
   }
   internEntries.sort((a, b) => b[0] - a[0])
@@ -1333,9 +1356,11 @@ function replaceTypeofChecks(src) {
   const finalChunks = internMap.size === 0 ? optChunksList : optChunksList.map((chunk, ci) => {
     if (isSkippedChunk(chunksList[ci])) return chunk
     const edits = []
-    scanStringTokens(chunk, (start, end, raw, _q, isKey) => {
+    scanStringTokens(chunk, (start, end, raw, _q, kind) => {
       const sym = internMap.get(raw)
-      if (sym !== undefined) edits.push([start, end, isKey ? `[${sym}]` : sym])
+      if (sym === undefined) return
+      if (kind === 'ukey' && raw.length < 5) return
+      edits.push([start, end, kind === 'val' ? sym : `[${sym}]`])
     })
     if (edits.length === 0) return chunk
     let out = ''
@@ -1379,6 +1404,8 @@ function replaceTypeofChecks(src) {
     let lastWord = ''
     let prevWord = ''
     let inCaseHead = false
+    let caseTernaryDepth = 0
+    let pendingClass = false
     const OBJ_PRE = new Set(['=','(',',','[','?','!','&','|','+','-','*','%','<','>','~','^'])
     const OBJ_KW = new Set(['return','throw','yield','await','in','of','typeof','void','delete','new','const','let','var'])
     while (i < n) {
@@ -1397,9 +1424,10 @@ function replaceTypeofChecks(src) {
           if (tplBraces.length > 0) tplBraces[tplBraces.length - 1] += 1
           const isArrowBody = lastCh === '>' && prevCh === '='
           const isColonObj = lastCh === ':' && !inCaseHead
-          const isObj = !isArrowBody && (isColonObj || OBJ_PRE.has(lastCh) || OBJ_KW.has(lastWord))
-          braceStack.push(isObj ? 'obj' : 'block')
-          inCaseHead = false
+          const isObj = !isArrowBody && !pendingClass && (isColonObj || OBJ_PRE.has(lastCh) || OBJ_KW.has(lastWord))
+          braceStack.push(pendingClass ? 'class' : isObj ? 'obj' : 'block')
+          pendingClass = false
+          inCaseHead = false; caseTernaryDepth = 0
           prevCh = lastCh; lastCh = '{'; prevWord = lastWord; lastWord = ''; i += 1; continue
         }
         if (ch === '[') {
@@ -1428,7 +1456,12 @@ function replaceTypeofChecks(src) {
           braceStack.pop()
           prevCh = lastCh; lastCh = '}'; prevWord = lastWord; lastWord = ''; i += 1; continue
         }
-        if (ch === ';') inCaseHead = false
+        if (ch === ';') { inCaseHead = false; caseTernaryDepth = 0; pendingClass = false }
+        if (ch === '?' && inCaseHead) caseTernaryDepth += 1
+        if (ch === ':' && inCaseHead) {
+          if (caseTernaryDepth > 0) caseTernaryDepth -= 1
+          else inCaseHead = false
+        }
         if (/[\p{ID_Start}$_]/u.test(ch)) {
           let j = i + 1
           while (j < n && /[\p{ID_Continue}$_]/u.test(src[j])) j += 1
@@ -1437,20 +1470,21 @@ function replaceTypeofChecks(src) {
           while (k < n && (src[k] === ' ' || src[k] === '\t' || src[k] === '\n')) k += 1
           const nxt = src[k] ?? ''
           const top = braceStack[braceStack.length - 1]
-          if ((word === 'case' || word === 'default') && top !== 'obj' && top !== 'paren') inCaseHead = true
+          if (word === 'class' && lastCh !== '.') pendingClass = true
+          if ((word === 'case' || word === 'default') && top !== 'obj' && top !== 'paren') { inCaseHead = true; caseTernaryDepth = 0 }
           const isPropAccess = lastCh === '.' && prevCh !== '.'
           const isObjKey = top === 'obj' && (lastCh === '{' || lastCh === ',') && nxt === ':'
           const isObjShorthand = top === 'obj' && (lastCh === '{' || lastCh === ',') && (nxt === ',' || nxt === '}' || nxt === '=')
-          const isMethodKey = (top === 'obj' && (lastCh === '{' || lastCh === ',') && nxt === '(') || (nxt === '(' && (lastWord === 'async' || lastWord === 'static' || lastWord === 'get' || lastWord === 'set' || lastCh === '*')) || (top === 'block' && nxt === '(' && prevWord === 'class')
+          const isMethodKey = (top === 'obj' && (lastCh === '{' || lastCh === ',') && nxt === '(') || (nxt === '(' && (lastWord === 'async' || lastWord === 'static' || lastWord === 'get' || lastWord === 'set' || lastCh === '*')) || (top === 'class' && nxt === '(')
           const isAccessor = lastWord === 'get' || lastWord === 'set' || lastWord === 'async' || lastWord === 'static'
           const isLabel = lastWord === 'break' || lastWord === 'continue' || (top !== 'obj' && top !== 'paren' && (lastCh === '' || lastCh === ';' || lastCh === '{' || lastCh === '}') && nxt === ':')
           const inTopArrDecl = top === 'arr' && arrDeclStack[arrDeclStack.length - 1] === true && (lastCh === '[' || lastCh === ',') && (nxt === ',' || nxt === ']' || nxt === '=')
           const isSimpleArrowParam = nxt === '=' && src[k + 1] === '>' && (lastCh === '' || '(,=:[!&|?;{} '.includes(lastCh) || lastWord === 'return' || lastWord === 'async')
-          const isDecl = !isPropAccess && !isObjKey && !isMethodKey && !isAccessor && (lastWord === 'const' || lastWord === 'let' || lastWord === 'var' || lastWord === 'function' || (lastWord === '*' && prevWord === 'function') || inTopArrDecl || (lastCh === '(' && prevWord === 'catch') || isSimpleArrowParam)
+          const isDecl = !isPropAccess && !isObjKey && !isMethodKey && !isAccessor && (lastWord === 'const' || lastWord === 'let' || lastWord === 'var' || lastWord === 'function' || (lastCh === '*' && prevWord === 'function') || inTopArrDecl || (lastCh === '(' && prevWord === 'catch') || isSimpleArrowParam)
           onIdent(i, j, word, { isPropAccess, isObjKey, isObjShorthand, isMethodKey, isAccessor, isLabel, isDecl })
           prevWord = lastWord; lastWord = word; prevCh = lastCh; lastCh = word[word.length - 1]; i = j; continue
         }
-        if (ch !== ' ' && ch !== '\t' && ch !== '\n') { prevCh = lastCh; lastCh = ch; prevWord = lastWord; lastWord = '' }
+        if (ch !== ' ' && ch !== '\t' && ch !== '\n') { prevCh = lastCh; lastCh = ch; if (ch !== '*') prevWord = lastWord; else prevWord = lastWord; lastWord = '' }
         i += 1; continue
       }
       if (mode === 'sq' || mode === 'dq') {
@@ -1493,8 +1527,9 @@ function replaceTypeofChecks(src) {
   for (let ci = 0; ci < finalChunks.length; ci += 1) {
     if (isSkippedChunk(chunksList[ci])) continue
     const ch = finalChunks[ci]
-    for (const m of ch.matchAll(/(?:\bfunction\s*[\w$]*|\)\s*=>|\b[A-Za-z_$][\w$]*)\s*\(([^()]{1,200})\)\s*(?:\{|=>)/g)) {
-      const list = m[1].split(',')
+    for (const m of ch.matchAll(/(?:\bfunction\s*[\w$]*|\)\s*=>|\b([A-Za-z_$][\w$]*))\s*\(([^()]{1,200})\)\s*(?:\{|=>)/g)) {
+      if (m[1] && CTRL_KW.has(m[1])) continue
+      const list = m[2].split(',')
       for (const rawP of list) {
         const pm = /^\s*([a-z][a-zA-Z0-9_]{3,})(?:\s*=.*)?\s*$/.exec(rawP)
         if (pm === null) continue
@@ -1548,7 +1583,7 @@ function replaceTypeofChecks(src) {
     const tplStack = []
     const scanLine = (ln) => {
       let p = 0, b = 0, k = 0
-      let mode = tplStack.length > 0 ? 'tpl' : 'code'
+      let mode = tplStack.length > 0 && tplStack[tplStack.length - 1] === 0 ? 'tpl' : 'code'
       let regexInClass = false
       let lastCh = ''
       let lastWord = ''
@@ -1653,7 +1688,7 @@ function replaceTypeofChecks(src) {
         if (idx <= 0) { safe = false; break }
         const val = pm.slice(idx + 1).trim()
         if (!/^(?:'[^'\\]*'|"[^"\\]*"|-?\d+(?:\.\d+)?|NMP_[A-Z0-9_]+|[A-Za-z_$][A-Za-z0-9_$]{1,2})$/.test(val)) { safe = false; break }
-        if (val.length <= 2 && !val.startsWith("'") && !val.startsWith('"') && !/^\d+$/.test(val) && !internSymSet.has(val) && val !== '_N' && val !== '_u') { safe = false; break }
+        if (!val.startsWith("'") && !val.startsWith('"') && !/^-?\d/.test(val) && !val.startsWith('NMP_') && !internSymSet.has(val) && val !== '_N' && val !== '_u') { safe = false; break }
       }
       if (!safe) continue
       styleCounts.set(body, (styleCounts.get(body) ?? 0) + 1)
@@ -1670,10 +1705,10 @@ function replaceTypeofChecks(src) {
     }
   }
   const styleChunks = styleHoistMap.size === 0 ? finalOptChunks : finalOptChunks.map((chunk, ci) => (
-    isSkippedChunk(chunksList[ci]) ? chunk : chunk.replace(STYLE_RE, (m, body) => {
+    isSkippedChunk(chunksList[ci]) ? chunk : transformCodeOutsideStrings(chunk, (c) => c.replace(STYLE_RE, (m, body) => {
       const sym = styleHoistMap.get(body)
       return sym !== undefined ? `style:${sym}` : m
-    })
+    }))
   ))
   // 1-byte DOM element helpers (`D`/`E`/`G` from unused 1-byte pool) + safe browser global aliases (`document`/`window`/`rAF`/`cAF`).
   const codeIdsOnly = new Set()
@@ -1761,15 +1796,68 @@ function replaceTypeofChecks(src) {
       `${rafH}=typeof requestAnimationFrame<'u'?f=>requestAnimationFrame(f):_N`,
       `${cafH}=typeof cancelAnimationFrame<'u'?i=>cancelAnimationFrame(i):_N`,
     )
-    const docRe = /(?<![.\w$])(?<!\btypeof\s+)document\b(?!\s*[:=])/g
-    const winRe = /(?<![.\w$])(?<!\btypeof\s+)window\b(?!\s*[:=])/g
-    const rafRe = /(?<![.\w$])(?<!\btypeof\s+)requestAnimationFrame\b(?!\s*[:=])/g
-    const cafRe = /(?<![.\w$])(?<!\btypeof\s+)cancelAnimationFrame\b(?!\s*[:=])/g
+    const aliasMap = new Map([['document', docH], ['window', winH], ['requestAnimationFrame', rafH], ['cancelAnimationFrame', cafH]])
+    const replaceGlobalsSafe = (src) => {
+      const stack = []
+      let out = '', i = 0, n = src.length, lastCh = '', lastWord = '', prevCh = ''
+      const OBJ_PRE = new Set(['=','(',',','[','?','!','&','|','+','-','*','%','<','>','~','^',':'])
+      const OBJ_KW = new Set(['return','throw','yield','await','in','of','typeof','void','delete','new','const','let','var'])
+      while (i < n) {
+        const ch = src[i]
+        if (ch === '{') { stack.push(!(lastCh === '>' && prevCh === '=') && (OBJ_PRE.has(lastCh) || OBJ_KW.has(lastWord)) ? 'obj' : 'block'); out += ch; prevCh = lastCh; lastCh = ch; lastWord = ''; i += 1; continue }
+        if (ch === '}') { stack.pop(); out += ch; prevCh = lastCh; lastCh = ch; lastWord = ''; i += 1; continue }
+        if (ch === '(') { stack.push('paren'); out += ch; prevCh = lastCh; lastCh = ch; lastWord = ''; i += 1; continue }
+        if (ch === ')') { if (stack[stack.length - 1] === 'paren') stack.pop(); out += ch; prevCh = lastCh; lastCh = ch; lastWord = ''; i += 1; continue }
+        if (ch === '[') { stack.push('arr'); out += ch; prevCh = lastCh; lastCh = ch; lastWord = ''; i += 1; continue }
+        if (ch === ']') { if (stack[stack.length - 1] === 'arr') stack.pop(); out += ch; prevCh = lastCh; lastCh = ch; lastWord = ''; i += 1; continue }
+        if (/[A-Za-z_$]/.test(ch)) {
+          let j = i + 1
+          while (j < n && /[A-Za-z0-9_$]/.test(src[j])) j += 1
+          const w = src.slice(i, j)
+          const sym = aliasMap.get(w)
+          if (sym !== undefined && lastCh !== '.' && lastWord !== 'typeof') {
+            let k = j
+            while (k < n && (src[k] === ' ' || src[k] === '\t')) k += 1
+            const nx = src[k] ?? ''
+            const top = stack[stack.length - 1]
+            const isShorthand = top === 'obj' && (lastCh === '{' || lastCh === ',') && (nx === ',' || nx === '}')
+            if (nx !== ':' && nx !== '=' && !isShorthand) { out += sym; prevCh = lastCh; lastCh = w[w.length - 1]; lastWord = w; i = j; continue }
+          }
+          out += w; prevCh = lastCh; lastCh = w[w.length - 1]; lastWord = w; i = j; continue
+        }
+        out += ch
+        if (ch !== ' ' && ch !== '\t' && ch !== '\n') { prevCh = lastCh; lastCh = ch; lastWord = '' }
+        i += 1
+      }
+      return out
+    }
     domChunks = domChunks.map((chunk, ci) => {
       if (isSkippedChunk(chunksList[ci])) return chunk
-      return transformCodeOutsideStrings(chunk, (c) => c.replace(docRe, docH).replace(winRe, winH).replace(rafRe, rafH).replace(cafRe, cafH))
+      return transformCodeOutsideStrings(chunk, replaceGlobalsSafe)
     })
   }
+  // Safe WebIDL-wrapped timer/layout/static aliases (`clearTimeout`, `setTimeout`, `.getBoundingClientRect()`, `Object.entries`, `Object.create`, `JSON.parse`, `Array.from`).
+  const ctH = nextShort(), stH = nextShort(), brH = nextShort(), oeH = nextShort(), ocH = nextShort(), jpH = nextShort(), afH = nextShort()
+  domHelpers.push(
+    `${ctH}=t=>clearTimeout(t)`,
+    `${stH}=(...a)=>setTimeout(...a)`,
+    `${brH}=e=>e.getBoundingClientRect()`,
+    `${oeH}=Object.entries`,
+    `${ocH}=Object.create`,
+    `${jpH}=JSON.parse`,
+    `${afH}=Array.from`,
+  )
+  domChunks = domChunks.map((chunk, ci) => {
+    if (isSkippedChunk(chunksList[ci])) return chunk
+    return transformCodeOutsideStrings(chunk, (c) => c
+      .replace(/(?<![.\w$])clearTimeout\(/g, `${ctH}(`)
+      .replace(/(?<![.\w$])setTimeout\(/g, `${stH}(`)
+      .replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.getBoundingClientRect\(\)/g, `${brH}($1)`)
+      .replace(/(?<![.\w$])Object\.entries\(/g, `${oeH}(`)
+      .replace(/(?<![.\w$])Object\.create\(/g, `${ocH}(`)
+      .replace(/(?<![.\w$])JSON\.parse\(/g, `${jpH}(`)
+      .replace(/(?<![.\w$])Array\.from\(/g, `${afH}(`))
+  })
   // Safe React hook destructure aliasing (`useState`/`useEffect`/`useRef`/`useLayoutEffect`/`useMemo` -> 2B syms).
   const hookAliases = new Map([
     ['useState', nextShort()],
