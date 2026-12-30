@@ -26,9 +26,10 @@ export function countGraphemes(text) {
   return Array.from(text).length
 }
 
-const CONTROL_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u2800\u3164\uFEFF\uFFA0\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/u
-const ZERO_WIDTH_BLANK_RE = /[\u200B\u200C\u2060\u2800\u3164\s]+/gu
-const PROTOCOL_MARKER_RE = /<\|[^>]*\|>|<\/?(?:next_user_message_prediction|system|assistant|user|developer|tool_call|tool_result|function_calls|invoke|thinking|reasoning)\b[^>]*>|<!--[\s\S]*?-->/iu
+const CONTROL_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180E\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u2800\u3164\uFE00-\uFE0E\uFEFF\uFFA0\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/u
+const STRAY_VS16_RE = /(?<!\p{Emoji_Presentation}|\p{Extended_Pictographic}|[\u2600-\u27BF#*0-9])\uFE0F/u
+const ZERO_WIDTH_BLANK_RE = /[\u200B\u200C\u200D\u2060\u2800\u3164\uFE00-\uFE0F\s]+/gu
+const PROTOCOL_MARKER_RE = /<\|[^>]*\|>|<\s*\/?\s*(?:next_user_message_prediction|system|assistant|user|developer|tool_call|tool_result|function_calls|invoke|thinking|reasoning|instructions|prompt|rules)\b[^>]*>|<!--[\s\S]*?-->/iu
 // Match actual HTML/XML markup tags (including HTML5 `<svg/onload=...>` slash attribute separators)
 // without rejecting TypeScript generics (`Promise<string>`), boolean comparisons (`len() <i && j > 0`),
 // or CLI placeholders (`--input <input>`).
@@ -192,7 +193,7 @@ export function validateSuggestionText(raw, options) {
   if (text === '' || text.replace(ZERO_WIDTH_BLANK_RE, '') === '') return { ok: false, reason: 'empty' }
   // U+2028 / U+2029 / U+0085 也是换行：只查 \r\n 会放过“看起来一行、实际多行”的输出。
   if (/[\r\n\u0085\u2028\u2029]/u.test(text)) return { ok: false, reason: 'multiline' }
-  if (CONTROL_RE.test(text) || hasLoneSurrogate(text)) return { ok: false, reason: 'control-character' }
+  if (CONTROL_RE.test(text) || STRAY_VS16_RE.test(text) || hasLoneSurrogate(text)) return { ok: false, reason: 'control-character' }
   if (PROTOCOL_MARKER_RE.test(text)) return { ok: false, reason: 'protocol-marker' }
   if (text.includes('<') && HTML_TAG_RE.test(text)) return { ok: false, reason: 'html-tag' }
   // A long payload is rejected, never truncated: truncation can cut a negation,

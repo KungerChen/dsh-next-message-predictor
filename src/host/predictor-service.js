@@ -1005,12 +1005,12 @@ export function createPredictorService(options) {
         ? habitList
             .map((text, idx) => {
               let score = BARE_ACK_HABIT_RE.test(String(text).trim()) ? -4 : 0
-              if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
+              if (needsTest && ctx.turnStats?.docsOnlyEdit !== true && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
               if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
-              if (errClass === 'type' && /(?:type|类型|tsc|ts\d{4})/iu.test(text)) score += 3
-              if (errClass === 'lint' && /(?:lint|eslint|ruff|格式)/iu.test(text)) score += 3
-              if (errClass === 'build' && /(?:build|构建|打包|vite)/iu.test(text)) score += 3
-              if (errClass === 'test' && /(?:test|测试|失败|单测)/iu.test(text)) score += 3
+              if (errClass === 'type' && /(?:type|类型|tsc|ts\d{4}|mypy|pyright)/iu.test(text)) score += 3
+              if (errClass === 'lint' && /(?:lint|eslint|ruff|prettier|biome|flake8|clippy|格式)/iu.test(text)) score += 3
+              if (errClass === 'build' && /(?:build|构建|打包|vite|next|turbo|webpack|esbuild)/iu.test(text)) score += 3
+              if (errClass === 'test' && /(?:test|测试|失败|单测|vitest|jest|pytest|mocha)/iu.test(text)) score += 3
               if (hasPassPhase && /(?:diff|review|pr\b|提交|总结|排查)/iu.test(text)) score += 2
               if (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(text)) score += 3
               if (openLoopNormLocal !== '' && normalizePhraseKey(text).includes(openLoopNormLocal)) score += 2
@@ -1045,12 +1045,12 @@ export function createPredictorService(options) {
             const hasCjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(text)
             let score = 0
             if (lang === 'en') score += hasCjk ? -2 : 2
-            if (needsTest && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
+            if (needsTest && ctx.turnStats?.docsOnlyEdit !== true && /(?:测试|回归|验证|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 3
             if (hasError && /(?:报错|日志|原因|排查|修复|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 3
-            if (errClass === 'type' && /(?:type|类型|tsc|ts\d{4})/iu.test(text)) score += 3
-            if (errClass === 'lint' && /(?:lint|eslint|ruff|格式)/iu.test(text)) score += 3
-            if (errClass === 'build' && /(?:build|构建|打包|vite)/iu.test(text)) score += 3
-            if (errClass === 'test' && /(?:test|测试|失败|单测)/iu.test(text)) score += 3
+            if (errClass === 'type' && /(?:type|类型|tsc|ts\d{4}|mypy|pyright)/iu.test(text)) score += 3
+            if (errClass === 'lint' && /(?:lint|eslint|ruff|prettier|biome|flake8|clippy|格式)/iu.test(text)) score += 3
+            if (errClass === 'build' && /(?:build|构建|打包|vite|next|turbo|webpack|esbuild)/iu.test(text)) score += 3
+            if (errClass === 'test' && /(?:test|测试|失败|单测|vitest|jest|pytest|mocha)/iu.test(text)) score += 3
             if (hasPassPhase && /(?:diff|review|pr\b|提交|总结)/iu.test(text)) score += 2
             if (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(text)) score += 3
             if (openLoopNormLocal !== '' && normalizePhraseKey(text).includes(openLoopNormLocal)) score += 2
@@ -1993,16 +1993,17 @@ export function createPredictorService(options) {
           return 0
         })
         const anyGrounded = groundWeights.some((w) => w > 0)
+        const reqIntent = typeof request?.intent === 'string' ? request.intent : ''
         const scored = distinct
           .map((text, idx) => {
-            let score = Math.max(0, 3 - idx * 1.5)
+            let score = reqIntent !== '' ? Math.max(0, 1.5 - idx * 0.75) : Math.max(0, 3 - idx * 1.5)
             score += groundWeights[idx]
             if (needsTest && turnStats?.docsOnlyEdit !== true && /(?:测试|回归|验证|检查|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 1.5
             if (hasError && /(?:报错|日志|原因|排查|修复|修一下|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 1.5
-            if (errClassR === 'test' && /(?:test|测试|失败|单测)/iu.test(text)) score += 1.2
-            if (errClassR === 'type' && /(?:type|类型|tsc|ts\d{4})/iu.test(text)) score += 1.2
-            if (errClassR === 'lint' && /(?:lint|eslint|ruff|格式)/iu.test(text)) score += 1.2
-            if (errClassR === 'build' && /(?:build|构建|打包|vite)/iu.test(text)) score += 1.2
+            if (errClassR === 'test' && /(?:test|测试|失败|单测|vitest|jest|pytest|mocha)/iu.test(text)) score += 1.2
+            if (errClassR === 'type' && /(?:type|类型|tsc|ts\d{4}|mypy|pyright)/iu.test(text)) score += 1.2
+            if (errClassR === 'lint' && /(?:lint|eslint|ruff|prettier|biome|flake8|clippy|格式)/iu.test(text)) score += 1.2
+            if (errClassR === 'build' && /(?:build|构建|打包|vite|next|turbo|webpack|esbuild)/iu.test(text)) score += 1.2
             if (hasPassPhase && /(?:diff|review|pr\b|提交|总结)/iu.test(text)) score += 1.2
             if (hasConflictPhase && /(?:status|conflict|冲突)/iu.test(text)) score += 1.8
             if (openLoopNorm !== '' && normalizePhraseKey(text).includes(openLoopNorm)) score += 1.6
@@ -2016,14 +2017,13 @@ export function createPredictorService(options) {
                 : /(?:修复|修改|实现|添加|补充|重构|继续|\b(?:fix|edit|add|update|refactor|continue)\b)/iu.test(text)
                   ? 'action'
                   : 'other'
-            const reqIntent = typeof request?.intent === 'string' ? request.intent : ''
-            if (reqIntent === 'verify' && bucket === 'verify') score += 2.2
-            else if (reqIntent === 'explain' && bucket === 'inspect') score += 2.2
-            else if (reqIntent === 'continue' && bucket === 'action') score += 1.8
+            if (reqIntent === 'verify' && bucket === 'verify') score += 4.0
+            else if (reqIntent === 'explain' && bucket === 'inspect') score += 4.0
+            else if (reqIntent === 'continue' && bucket === 'action') score += 3.5
             else if (reqIntent === 'shorter') {
               const gLen = Array.from(text).length
-              if (gLen <= 16) score += 2.0
-              else if (gLen > 28) score -= 1.0
+              if (gLen <= 16) score += 3.5
+              else if (gLen > 28) score -= 1.5
             }
             return { text, idx, score, bucket }
           })

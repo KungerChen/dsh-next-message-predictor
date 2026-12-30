@@ -1089,6 +1089,7 @@ function applyMicroOptimizations(chunksList, rawDecls) {
 function replaceTypeofChecks(src) {
   const TYPE_FN = { string: '_is', function: '_if', object: '_io', number: '_in', boolean: '_ib' }
   const TYPEOF_RE = /^typeof ([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*)(===|!==)'(string|function|object|number|boolean)'/
+  const SAFE_AFTER_CH = new Set(['', ';', ',', ')', ']', '}', '&', '|', '?', ':', '\n', ' ', '\t'])
   let out = ''
   let i = 0
   const n = src.length
@@ -1102,14 +1103,14 @@ function replaceTypeofChecks(src) {
     const ch = src[i]
     const next = i + 1 < n ? src[i + 1] : ''
     if (mode === 'code') {
-      if (ch === 't' && src.startsWith('typeof ', i) && lastCh !== '.' && !(lastCh === '=' && (prevCh === '=' || prevCh === '!')) && lastWord !== 'typeof' && !(lastWord !== '' && /[\p{ID_Continue}$_]/u.test(lastCh))) {
+      if (ch === 't' && src.startsWith('typeof ', i) && lastCh !== '.' && !'!~+-'.includes(lastCh) && !(lastCh === '=' && (prevCh === '=' || prevCh === '!')) && lastWord !== 'typeof' && (lastWord === '' || REGEX_PRECEDING_KEYWORDS.has(lastWord))) {
         const m = TYPEOF_RE.exec(src.slice(i, i + 96))
         if (m !== null) {
           const expr = m[1]
           const op = m[2]
           const typ = m[3]
           const afterCh = src[i + m[0].length] ?? ''
-          if (!TYPE_HELPER_GLOBALS.has(expr.split(/[.?]/)[0]) && afterCh !== '*') {
+          if (!TYPE_HELPER_GLOBALS.has(expr.split(/[.?]/)[0]) && SAFE_AFTER_CH.has(afterCh)) {
             out += `${op === '!==' ? '!' : ''}${TYPE_FN[typ]}(${expr})`
             prevCh = lastCh; lastCh = ')'
             lastWord = ''
@@ -1158,15 +1159,15 @@ function replaceTypeofChecks(src) {
       const q = mode === 'sq' ? "'" : '"'
       out += ch
       if (ch === '\\' && i + 1 < n) { out += next; i += 2; continue }
-      if (ch === q || ch === '\n') { mode = 'code'; lastCh = q; lastWord = '' }
+      if (ch === q || ch === '\n') { mode = 'code'; prevCh = lastCh; lastCh = q; lastWord = '' }
       i += 1
       continue
     }
     if (mode === 'tpl') {
       if (ch === '\\' && i + 1 < n) { out += ch + next; i += 2; continue }
-      if (ch === '$' && next === '{') { out += '${'; tplBraces.push(1); mode = 'code'; lastCh = '('; lastWord = ''; i += 2; continue }
+      if (ch === '$' && next === '{') { out += '${'; tplBraces.push(1); mode = 'code'; prevCh = lastCh; lastCh = '('; lastWord = ''; i += 2; continue }
       out += ch
-      if (ch === '`') { mode = 'code'; lastCh = '`'; lastWord = '' }
+      if (ch === '`') { mode = 'code'; prevCh = lastCh; lastCh = '`'; lastWord = '' }
       i += 1
       continue
     }
@@ -1175,7 +1176,7 @@ function replaceTypeofChecks(src) {
       if (ch === '\\' && i + 1 < n && next !== '\n') { out += next; i += 2; continue }
       if (ch === '[') regexInClass = true
       else if (ch === ']') regexInClass = false
-      else if ((ch === '/' && !regexInClass) || ch === '\n') { mode = 'code'; lastCh = '/'; lastWord = ''; regexInClass = false }
+      else if ((ch === '/' && !regexInClass) || ch === '\n') { mode = 'code'; prevCh = lastCh; lastCh = '/'; lastWord = ''; regexInClass = false }
       i += 1
       continue
     }
@@ -1350,97 +1351,36 @@ function replaceTypeofChecks(src) {
     }
     return out + chunk.slice(pos)
   })
-  // Safe consecutive single-line `const`/`let` merging (rejects top-level `;` and tracks multi-line template literals).
-  const mergeConsecutiveDecls = (src) => {
-    const lines = src.split('\n')
-    const out = []
-    let prevKind = ''
-    let prevBalanced = false
-    let inTemplate = false
-    const updateTemplateState = (ln, startInTpl) => {
-      let mode = startInTpl ? '`' : ''
-      for (let i = 0; i < ln.length; i += 1) {
-        const c = ln[i]
-        if (mode !== '') {
-          if (c === '\\') { i += 1; continue }
-          if (c === mode) mode = ''
-          continue
-        }
-        if (c === "'" || c === '"' || c === '`') mode = c
-      }
-      return mode === '`'
-    }
-    const isBalancedDecl = (ln) => {
-      let p = 0, b = 0, k = 0
-      let mode = ''
-      for (let i = 0; i < ln.length; i += 1) {
-        const c = ln[i]
-        if (mode !== '') {
-          if (c === '\\') { i += 1; continue }
-          if (c === mode) mode = ''
-          continue
-        }
-        if (c === "'" || c === '"' || c === '`') { mode = c; continue }
-        if (c === ';' && p === 0 && b === 0 && k === 0) return false
-        if (c === '(') p += 1
-        else if (c === ')') p -= 1
-        else if (c === '{') b += 1
-        else if (c === '}') b -= 1
-        else if (c === '[') k += 1
-        else if (c === ']') k -= 1
-        if (p < 0 || b < 0 || k < 0) return false
-      }
-      if (mode !== '' || p !== 0 || b !== 0 || k !== 0) return false
-      const last = ln[ln.length - 1]
-      return last !== undefined && !',;:{([?=+-*/&|!<>~^'.includes(last) && ln.includes('=')
-    }
-    for (let i = 0; i < lines.length; i += 1) {
-      const ln = lines[i]
-      if (inTemplate) {
-        out.push(ln)
-        inTemplate = updateTemplateState(ln, true)
-        prevKind = ''
-        prevBalanced = false
-        continue
-      }
-      const kind = ln.startsWith('const ') ? 'const' : ln.startsWith('let ') ? 'let' : ''
-      if (kind !== '' && prevKind === kind && prevBalanced && !ln.startsWith(`${kind} [`)) {
-        out[out.length - 1] += ',' + ln.slice(kind.length + 1)
-        prevBalanced = isBalancedDecl(ln)
-      } else {
-        out.push(ln)
-        prevKind = kind
-        prevBalanced = kind !== '' && isBalancedDecl(ln)
-      }
-      inTemplate = updateTemplateState(ln, false)
-    }
-    return out.join('\n')
-  }
-  const mergedChunks = finalChunks.map((chunk, ci) => (isSkippedChunk(chunksList[ci]) ? chunk : mergeConsecutiveDecls(chunk)))
-  // Token-level alpha-renamer for multi-decl locals & params (Wave 25B B1): zero IC impact, shorthand-expanding, collision-free 2-byte symbols.
+  // Run token-level alpha-renamer BEFORE mergeConsecutiveDecls so every 2nd+ `const`/`let` declarator stays visible.
+  const BROWSER_GLOBALS = [
+    'document','window','navigator','performance','location','history','screen','localStorage','sessionStorage','crypto','fetch','console','alert','confirm','prompt','getComputedStyle','getSelection','matchMedia','requestAnimationFrame','cancelAnimationFrame','MutationObserver','ResizeObserver','IntersectionObserver','AbortController','AbortSignal','URL','URLSearchParams','Event','KeyboardEvent','MouseEvent','PointerEvent','FocusEvent','InputEvent','CustomEvent','Node','Element','HTMLElement','SVGElement','Document','Window','Range','Selection','Text','DocumentFragment','CSS','CSSStyleSheet','DOMRect','DOMParser','FormData','Headers','Request','Response','Blob','File','Intl','JSON','Math','Date','Array','Object','String','Number','Boolean','RegExp','Error','TypeError','RangeError','SyntaxError','Map','Set','WeakMap','WeakSet','Promise','Symbol','Proxy','Reflect','setTimeout','clearTimeout','setInterval','clearInterval','queueMicrotask','react','props','state','style','event','children','className','key','ref','current','value','label','title','type','name','status','origin','self','top','parent','length','frames','closed','opener','target',
+  ]
   const NEVER_ALPHA = new Set([
     ...SAFE_SKIP_NAMES,
     ...TYPE_HELPER_GLOBALS,
     ...Object.getOwnPropertyNames(globalThis),
-    'break','case','catch','class','const','continue','debugger','default','delete','do','else','enum','export','extends','false','finally','for','function','if','import','in','instanceof','let','new','null','return','super','switch','this','throw','true','try','typeof','var','void','while','with','yield','await','async','static','from','of','get','set','target','undefined','arguments','eval','name','status','history','location','self','top','parent','origin','length','frames','screen','closed','opener','event','Infinity','NaN','parseInt','parseFloat','isFinite','isNaN','encodeURI','decodeURI','encodeURIComponent','decodeURIComponent','setTimeout','clearTimeout','setInterval','clearInterval','queueMicrotask','getComputedStyle','getSelection','matchMedia','requestAnimationFrame','cancelAnimationFrame','createClient','PLUGIN_VERSION','PLUGIN_BUILD_ID','NMP_DICTIONARIES','__NMP_I18N_KEYS','NMP_LOCALE_ZH','NMP_LOCALE_EN','NMP_LOCALE_JA','NMP_LOCALE_KO','NMP_LOCALE_ES','NMP_LOCALE_FR','NMP_LOCALE_DE','NMP_LOCALE_RU','NMP_LOCALE_PT',
+    ...BROWSER_GLOBALS,
+    'break','case','catch','class','const','continue','debugger','default','delete','do','else','enum','export','extends','false','finally','for','function','if','import','in','instanceof','let','new','null','return','super','switch','this','throw','true','try','typeof','var','void','while','with','yield','await','async','static','from','of','get','set','undefined','arguments','eval','Infinity','NaN','parseInt','parseFloat','isFinite','isNaN','encodeURI','decodeURI','encodeURIComponent','decodeURIComponent','createClient','PLUGIN_VERSION','PLUGIN_BUILD_ID','NMP_DICTIONARIES','__NMP_I18N_KEYS','NMP_LOCALE_ZH','NMP_LOCALE_EN','NMP_LOCALE_JA','NMP_LOCALE_KO','NMP_LOCALE_ES','NMP_LOCALE_FR','NMP_LOCALE_DE','NMP_LOCALE_RU','NMP_LOCALE_PT',
   ])
   const alphaStats = new Map()
   const alphaLabels = new Set()
   const alphaDecls = new Set()
+  const alphaBlocked = new Set()
   const scanAlphaTokens = (src, onIdent) => {
     let i = 0
     const n = src.length
     let mode = 'code'
     const braceStack = []
+    const arrDeclStack = []
     const tplBraces = []
     let regexInClass = false
     let lastCh = ''
     let prevCh = ''
-    let prev2Ch = ''
     let lastWord = ''
     let prevWord = ''
-    const OBJ_PRE = new Set(['=','(',',','[',':','?','!','&','|','+','-','*','%','<','>','~','^'])
-    const OBJ_KW = new Set(['return','throw','case','yield','await','in','of','typeof','void','delete','new','default','const','let','var'])
+    let inCaseHead = false
+    const OBJ_PRE = new Set(['=','(',',','[','?','!','&','|','+','-','*','%','<','>','~','^'])
+    const OBJ_KW = new Set(['return','throw','yield','await','in','of','typeof','void','delete','new','const','let','var'])
     while (i < n) {
       const ch = src[i]
       const next = i + 1 < n ? src[i + 1] : ''
@@ -1456,25 +1396,29 @@ function replaceTypeofChecks(src) {
         if (ch === '{') {
           if (tplBraces.length > 0) tplBraces[tplBraces.length - 1] += 1
           const isArrowBody = lastCh === '>' && prevCh === '='
-          const isObj = !isArrowBody && (OBJ_PRE.has(lastCh) || OBJ_KW.has(lastWord))
+          const isColonObj = lastCh === ':' && !inCaseHead
+          const isObj = !isArrowBody && (isColonObj || OBJ_PRE.has(lastCh) || OBJ_KW.has(lastWord))
           braceStack.push(isObj ? 'obj' : 'block')
-          prev2Ch = prevCh; prevCh = lastCh; lastCh = '{'; prevWord = lastWord; lastWord = ''; i += 1; continue
+          inCaseHead = false
+          prevCh = lastCh; lastCh = '{'; prevWord = lastWord; lastWord = ''; i += 1; continue
         }
         if (ch === '[') {
+          const isArrDecl = lastWord === 'const' || lastWord === 'let' || lastWord === 'var'
           braceStack.push('arr')
-          prev2Ch = prevCh; prevCh = lastCh; lastCh = '['; prevWord = lastWord; lastWord = ''; i += 1; continue
+          arrDeclStack.push(isArrDecl)
+          prevCh = lastCh; lastCh = '['; prevWord = lastWord; lastWord = ''; i += 1; continue
         }
         if (ch === ']') {
-          if (braceStack[braceStack.length - 1] === 'arr') braceStack.pop()
-          prev2Ch = prevCh; prevCh = lastCh; lastCh = ']'; prevWord = lastWord; lastWord = ''; i += 1; continue
+          if (braceStack[braceStack.length - 1] === 'arr') { braceStack.pop(); arrDeclStack.pop() }
+          prevCh = lastCh; lastCh = ']'; prevWord = lastWord; lastWord = ''; i += 1; continue
         }
         if (ch === '(') {
           braceStack.push('paren')
-          prev2Ch = prevCh; prevCh = lastCh; lastCh = '('; prevWord = lastWord; lastWord = ''; i += 1; continue
+          prevCh = lastCh; lastCh = '('; prevWord = lastWord; lastWord = ''; i += 1; continue
         }
         if (ch === ')') {
           if (braceStack[braceStack.length - 1] === 'paren') braceStack.pop()
-          prev2Ch = prevCh; prevCh = lastCh; lastCh = ')'; prevWord = lastWord; lastWord = ''; i += 1; continue
+          prevCh = lastCh; lastCh = ')'; prevWord = lastWord; lastWord = ''; i += 1; continue
         }
         if (ch === '}') {
           if (tplBraces.length > 0) {
@@ -1482,8 +1426,9 @@ function replaceTypeofChecks(src) {
             if (tplBraces[tplBraces.length - 1] === 0) { tplBraces.pop(); braceStack.pop(); mode = 'tpl'; i += 1; continue }
           }
           braceStack.pop()
-          prev2Ch = prevCh; prevCh = lastCh; lastCh = '}'; prevWord = lastWord; lastWord = ''; i += 1; continue
+          prevCh = lastCh; lastCh = '}'; prevWord = lastWord; lastWord = ''; i += 1; continue
         }
+        if (ch === ';') inCaseHead = false
         if (/[\p{ID_Start}$_]/u.test(ch)) {
           let j = i + 1
           while (j < n && /[\p{ID_Continue}$_]/u.test(src[j])) j += 1
@@ -1492,44 +1437,46 @@ function replaceTypeofChecks(src) {
           while (k < n && (src[k] === ' ' || src[k] === '\t' || src[k] === '\n')) k += 1
           const nxt = src[k] ?? ''
           const top = braceStack[braceStack.length - 1]
+          if ((word === 'case' || word === 'default') && top !== 'obj' && top !== 'paren') inCaseHead = true
           const isPropAccess = lastCh === '.' && prevCh !== '.'
           const isObjKey = top === 'obj' && (lastCh === '{' || lastCh === ',') && nxt === ':'
           const isObjShorthand = top === 'obj' && (lastCh === '{' || lastCh === ',') && (nxt === ',' || nxt === '}' || nxt === '=')
-          const isMethodKey = top === 'obj' && (lastCh === '{' || lastCh === ',') && nxt === '('
-          const isAccessor = lastWord === 'get' || lastWord === 'set'
-          const isLabel = lastWord === 'break' || lastWord === 'continue' || (top !== 'obj' && (lastCh === '' || lastCh === ';' || lastCh === '{' || lastCh === '}') && nxt === ':')
-          const isDecl = !isPropAccess && !isObjKey && !isMethodKey && (lastWord === 'const' || lastWord === 'let' || lastWord === 'var' || lastWord === 'function' || (lastWord === '*' && prevWord === 'function') || isObjShorthand || (lastCh === '(' && prevWord === 'catch'))
+          const isMethodKey = (top === 'obj' && (lastCh === '{' || lastCh === ',') && nxt === '(') || (nxt === '(' && (lastWord === 'async' || lastWord === 'static' || lastWord === 'get' || lastWord === 'set' || lastCh === '*')) || (top === 'block' && nxt === '(' && prevWord === 'class')
+          const isAccessor = lastWord === 'get' || lastWord === 'set' || lastWord === 'async' || lastWord === 'static'
+          const isLabel = lastWord === 'break' || lastWord === 'continue' || (top !== 'obj' && top !== 'paren' && (lastCh === '' || lastCh === ';' || lastCh === '{' || lastCh === '}') && nxt === ':')
+          const inTopArrDecl = top === 'arr' && arrDeclStack[arrDeclStack.length - 1] === true && (lastCh === '[' || lastCh === ',') && (nxt === ',' || nxt === ']' || nxt === '=')
+          const isSimpleArrowParam = nxt === '=' && src[k + 1] === '>' && (lastCh === '' || '(,=:[!&|?;{} '.includes(lastCh) || lastWord === 'return' || lastWord === 'async')
+          const isDecl = !isPropAccess && !isObjKey && !isMethodKey && !isAccessor && (lastWord === 'const' || lastWord === 'let' || lastWord === 'var' || lastWord === 'function' || (lastWord === '*' && prevWord === 'function') || inTopArrDecl || (lastCh === '(' && prevWord === 'catch') || isSimpleArrowParam)
           onIdent(i, j, word, { isPropAccess, isObjKey, isObjShorthand, isMethodKey, isAccessor, isLabel, isDecl })
-          prevWord = lastWord; lastWord = word; prev2Ch = prevCh; prevCh = lastCh; lastCh = word[word.length - 1]; i = j; continue
+          prevWord = lastWord; lastWord = word; prevCh = lastCh; lastCh = word[word.length - 1]; i = j; continue
         }
-        if (ch !== ' ' && ch !== '\t' && ch !== '\n') { prev2Ch = prevCh; prevCh = lastCh; lastCh = ch; prevWord = lastWord; lastWord = '' }
+        if (ch !== ' ' && ch !== '\t' && ch !== '\n') { prevCh = lastCh; lastCh = ch; prevWord = lastWord; lastWord = '' }
         i += 1; continue
       }
       if (mode === 'sq' || mode === 'dq') {
         const q = mode === 'sq' ? "'" : '"'
         if (ch === '\\' && i + 1 < n) { i += 2; continue }
-        if (ch === q || ch === '\n') { mode = 'code'; prev2Ch = prevCh; prevCh = lastCh; lastCh = q; lastWord = '' }
+        if (ch === q || ch === '\n') { mode = 'code'; prevCh = lastCh; lastCh = q; lastWord = '' }
         i += 1; continue
       }
       if (mode === 'tpl') {
         if (ch === '\\' && i + 1 < n) { i += 2; continue }
-        if (ch === '$' && next === '{') { tplBraces.push(1); braceStack.push('tpl'); mode = 'code'; prev2Ch = prevCh; prevCh = lastCh; lastCh = '('; lastWord = ''; i += 2; continue }
-        if (ch === '`') { mode = 'code'; prev2Ch = prevCh; prevCh = lastCh; lastCh = '`'; lastWord = '' }
+        if (ch === '$' && next === '{') { tplBraces.push(1); braceStack.push('tpl'); mode = 'code'; prevCh = lastCh; lastCh = '('; lastWord = ''; i += 2; continue }
+        if (ch === '`') { mode = 'code'; prevCh = lastCh; lastCh = '`'; lastWord = '' }
         i += 1; continue
       }
       if (mode === 'regex') {
         if (ch === '\\' && i + 1 < n && next !== '\n') { i += 2; continue }
         if (ch === '[') regexInClass = true
         else if (ch === ']') regexInClass = false
-        else if ((ch === '/' && !regexInClass) || ch === '\n') { mode = 'code'; prev2Ch = prevCh; prevCh = lastCh; lastCh = '/'; lastWord = ''; regexInClass = false }
+        else if ((ch === '/' && !regexInClass) || ch === '\n') { mode = 'code'; prevCh = lastCh; lastCh = '/'; lastWord = ''; regexInClass = false }
         i += 1; continue
       }
     }
   }
-  const alphaBlocked = new Set()
-  for (let ci = 0; ci < mergedChunks.length; ci += 1) {
+  for (let ci = 0; ci < finalChunks.length; ci += 1) {
     if (isSkippedChunk(chunksList[ci])) continue
-    scanAlphaTokens(mergedChunks[ci], (_s, _e, word, flags) => {
+    scanAlphaTokens(finalChunks[ci], (_s, _e, word, flags) => {
       if (word.length < 4 || NEVER_ALPHA.has(word)) return
       if (flags.isLabel) { alphaLabels.add(word); return }
       if (flags.isMethodKey || flags.isAccessor) { alphaBlocked.add(word); return }
@@ -1541,18 +1488,40 @@ function replaceTypeofChecks(src) {
       else st.norm += 1
     })
   }
-  // Never rename any identifier whose name also appears as a bare top-level global ref inside a non-skipped chunk if it wasn't declared via `const/let/var/function/shorthand`
+  // Also mark unique non-prop/non-key function/arrow params (`(a, b) =>` / `function f(a, b)`) as alphaDecls safely.
+  const PARAM_SKIP = new Set(['react','event','state','props','style','children','key','ref','index','value','error','reason','result','config','options','signal','source','target','window','document','globalThis','arguments','undefined','null','true','false','async','await','this','super'])
+  for (let ci = 0; ci < finalChunks.length; ci += 1) {
+    if (isSkippedChunk(chunksList[ci])) continue
+    const ch = finalChunks[ci]
+    for (const m of ch.matchAll(/(?:\bfunction\s*[\w$]*|\)\s*=>|\b[A-Za-z_$][\w$]*)\s*\(([^()]{1,200})\)\s*(?:\{|=>)/g)) {
+      const list = m[1].split(',')
+      for (const rawP of list) {
+        const pm = /^\s*([a-z][a-zA-Z0-9_]{3,})(?:\s*=.*)?\s*$/.exec(rawP)
+        if (pm === null) continue
+        const p = pm[1]
+        if (!PARAM_SKIP.has(p) && !NEVER_ALPHA.has(p)) alphaDecls.add(p)
+      }
+    }
+  }
+  // Defense-in-depth: never alpha-rename any identifier that appears as an object key (`{ foo:` or `, foo:`) anywhere in code chunks.
+  for (let ci = 0; ci < finalChunks.length; ci += 1) {
+    if (isSkippedChunk(chunksList[ci])) continue
+    for (const m of finalChunks[ci].matchAll(/[{,]\s*([A-Za-z_$][A-Za-z0-9_$]{3,})\s*:(?!=)/g)) {
+      alphaBlocked.add(m[1])
+    }
+  }
   const alphaMap = new Map()
   const alphaCandidates = []
   for (const [word, st] of alphaStats) {
     if (!alphaDecls.has(word) || alphaLabels.has(word) || alphaBlocked.has(word) || NEVER_ALPHA.has(word)) continue
     if (rawDecls.has(word) && !SAFE_SHORTEN_RE.test(word)) continue
+    if (new RegExp(`\\b${word}\\b`).test(allSkippedCode)) continue
     const netSave = st.norm * (word.length - 2) - st.sh * 3
     if (netSave >= 4) alphaCandidates.push([netSave, word])
   }
   alphaCandidates.sort((a, b) => b[0] - a[0])
   for (const [, word] of alphaCandidates) alphaMap.set(word, nextShort())
-  const finalAlphaChunks = alphaMap.size === 0 ? mergedChunks : mergedChunks.map((chunk, ci) => {
+  const alphaRenamedChunks = alphaMap.size === 0 ? finalChunks : finalChunks.map((chunk, ci) => {
     if (isSkippedChunk(chunksList[ci])) return chunk
     const edits = []
     scanAlphaTokens(chunk, (s, e, word, flags) => {
@@ -1570,7 +1539,263 @@ function replaceTypeofChecks(src) {
     }
     return out + chunk.slice(pos)
   })
-  return { chunks: finalAlphaChunks, internDecl: internDecls.length > 0 ? `const ${internDecls.join(',')};` : '' }
+  // Regex- and comment-aware consecutive single-line `const`/`let` merging.
+  const mergeConsecutiveDecls = (src) => {
+    const lines = src.split('\n')
+    const out = []
+    let prevKind = ''
+    let prevBalanced = false
+    const tplStack = []
+    const scanLine = (ln) => {
+      let p = 0, b = 0, k = 0
+      let mode = tplStack.length > 0 ? 'tpl' : 'code'
+      let regexInClass = false
+      let lastCh = ''
+      let lastWord = ''
+      let hasTopSemi = false
+      let hasLineComment = false
+      let i = 0
+      const n = ln.length
+      while (i < n) {
+        const c = ln[i]
+        const nx = i + 1 < n ? ln[i + 1] : ''
+        if (mode === 'code') {
+          if (c === '/' && nx === '/') { hasLineComment = true; break }
+          if (c === "'" || c === '"') { mode = c; i += 1; continue }
+          if (c === '`') { mode = 'tpl'; tplStack.push(0); i += 1; continue }
+          if (c === '/' && (lastCh === '' || '(,=:[!&|?;{}~^+-*%<>'.includes(lastCh) || REGEX_PRECEDING_KEYWORDS.has(lastWord))) {
+            mode = 'regex'; regexInClass = false; i += 1; continue
+          }
+          if (c === ';' && p === 0 && b === 0 && k === 0 && tplStack.length === 0) hasTopSemi = true
+          if (c === '(') p += 1
+          else if (c === ')') p -= 1
+          else if (c === '{') { b += 1; if (tplStack.length > 0) tplStack[tplStack.length - 1] += 1 }
+          else if (c === '}') {
+            if (tplStack.length > 0) {
+              tplStack[tplStack.length - 1] -= 1
+              if (tplStack[tplStack.length - 1] === 0) { mode = 'tpl'; i += 1; continue }
+            }
+            b -= 1
+          }
+          else if (c === '[') k += 1
+          else if (c === ']') k -= 1
+          if (p < 0 || b < 0 || k < 0) return { balanced: false, inTpl: tplStack.length > 0 }
+          if (/[\p{ID_Start}$_]/u.test(c)) {
+            let j = i + 1
+            while (j < n && /[\p{ID_Continue}$_]/u.test(ln[j])) j += 1
+            lastWord = ln.slice(i, j); lastCh = lastWord[lastWord.length - 1]; i = j; continue
+          }
+          if (c !== ' ' && c !== '\t') { lastCh = c; lastWord = '' }
+          i += 1; continue
+        }
+        if (mode === "'" || mode === '"') {
+          if (c === '\\') { i += 2; continue }
+          if (c === mode) { mode = 'code'; lastCh = c; lastWord = '' }
+          i += 1; continue
+        }
+        if (mode === 'tpl') {
+          if (c === '\\') { i += 2; continue }
+          if (c === '$' && nx === '{') { tplStack[tplStack.length - 1] = 1; mode = 'code'; lastCh = '('; lastWord = ''; i += 2; continue }
+          if (c === '`') { tplStack.pop(); mode = 'code'; lastCh = '`'; lastWord = '' }
+          i += 1; continue
+        }
+        if (mode === 'regex') {
+          if (c === '\\') { i += 2; continue }
+          if (c === '[') regexInClass = true
+          else if (c === ']') regexInClass = false
+          else if (c === '/' && !regexInClass) { mode = 'code'; lastCh = '/'; lastWord = '' }
+          i += 1; continue
+        }
+      }
+      const last = ln[ln.length - 1]
+      const balanced = !hasLineComment && !hasTopSemi && mode === 'code' && tplStack.length === 0 && p === 0 && b === 0 && k === 0 && last !== undefined && !',;:{([?=+-*/&|!<>~^'.includes(last) && ln.includes('=')
+      return { balanced, inTpl: tplStack.length > 0 }
+    }
+    for (let i = 0; i < lines.length; i += 1) {
+      const ln = lines[i]
+      const wasInTpl = tplStack.length > 0
+      const info = scanLine(ln)
+      if (wasInTpl) {
+        out.push(ln)
+        prevKind = ''
+        prevBalanced = false
+        continue
+      }
+      const kind = ln.startsWith('const ') ? 'const' : ln.startsWith('let ') ? 'let' : ''
+      if (kind !== '' && prevKind === kind && prevBalanced && !ln.startsWith(`${kind} [`)) {
+        out[out.length - 1] += ',' + ln.slice(kind.length + 1)
+        prevBalanced = info.balanced
+      } else {
+        out.push(ln)
+        prevKind = kind
+        prevBalanced = kind !== '' && info.balanced
+      }
+    }
+    return out.join('\n')
+  }
+  const mergedChunks = alphaRenamedChunks.map((chunk, ci) => (isSkippedChunk(chunksList[ci]) ? chunk : mergeConsecutiveDecls(chunk)))
+  // Wave 26C: `return _u` -> `return` (safe before `;`, `\n`, `}`, `)`) + exact duplicate pure-literal style hoisting + 1-byte DOM element helpers.
+  const finalOptChunks = mergedChunks.map((chunk, ci) => (
+    isSkippedChunk(chunksList[ci]) ? chunk : transformCodeOutsideStrings(chunk, (c) => c.replace(/\breturn _u(?=[;\n})])/g, 'return'))
+  ))
+  const styleCounts = new Map()
+  const STYLE_RE = /\bstyle:(\{[^{}()[\]?=;`]+\})/g
+  const internSymSet = new Set(internDecls.map((d) => d.slice(0, d.indexOf('='))))
+  for (let ci = 0; ci < finalOptChunks.length; ci += 1) {
+    if (isSkippedChunk(chunksList[ci])) continue
+    for (const m of finalOptChunks[ci].matchAll(STYLE_RE)) {
+      const body = m[1]
+      if (body.length < 18 || body.includes('...')) continue
+      // Verify every bare value token after `:` is an interned symbol, literal string/number, or top-level NMP_ constant.
+      let safe = true
+      for (const pm of body.slice(1, -1).split(',')) {
+        const idx = pm.indexOf(':')
+        if (idx <= 0) { safe = false; break }
+        const val = pm.slice(idx + 1).trim()
+        if (!/^(?:'[^'\\]*'|"[^"\\]*"|-?\d+(?:\.\d+)?|NMP_[A-Z0-9_]+|[A-Za-z_$][A-Za-z0-9_$]{1,2})$/.test(val)) { safe = false; break }
+        if (val.length <= 2 && !val.startsWith("'") && !val.startsWith('"') && !/^\d+$/.test(val) && !internSymSet.has(val) && val !== '_N' && val !== '_u') { safe = false; break }
+      }
+      if (!safe) continue
+      styleCounts.set(body, (styleCounts.get(body) ?? 0) + 1)
+    }
+  }
+  const styleHoistMap = new Map()
+  const styleHoistDecls = []
+  for (const [body, cnt] of styleCounts) {
+    const save = cnt * (body.length - 2) - (body.length + 4)
+    if (save >= 8) {
+      const sym = nextShort()
+      styleHoistMap.set(body, sym)
+      styleHoistDecls.push(`${sym}=${body}`)
+    }
+  }
+  const styleChunks = styleHoistMap.size === 0 ? finalOptChunks : finalOptChunks.map((chunk, ci) => (
+    isSkippedChunk(chunksList[ci]) ? chunk : chunk.replace(STYLE_RE, (m, body) => {
+      const sym = styleHoistMap.get(body)
+      return sym !== undefined ? `style:${sym}` : m
+    })
+  ))
+  // 1-byte DOM element helpers (`D`/`E`/`G` from unused 1-byte pool) + safe browser global aliases (`document`/`window`/`rAF`/`cAF`).
+  const codeIdsOnly = new Set()
+  const scanBareSingleIds = (src) => {
+    let i = 0, n = src.length, mode = 'code', regexInClass = false, lastCh = '', lastWord = ''
+    const tplBraces = []
+    while (i < n) {
+      const ch = src[i], nx = i + 1 < n ? src[i + 1] : ''
+      if (mode === 'code') {
+        if (ch === '/' && nx === '/') { while (i < n && src[i] !== '\n') i += 1; continue }
+        if (ch === "'") { mode = 'sq'; i += 1; continue }
+        if (ch === '"') { mode = 'dq'; i += 1; continue }
+        if (ch === '`') { mode = 'tpl'; i += 1; continue }
+        if (ch === '/' && (lastCh === '' || '(,=:[!&|?;{}~^+-*%<>'.includes(lastCh) || REGEX_PRECEDING_KEYWORDS.has(lastWord))) { mode = 'regex'; regexInClass = false; i += 1; continue }
+        if (tplBraces.length > 0) {
+          if (ch === '{') tplBraces[tplBraces.length - 1] += 1
+          else if (ch === '}') { tplBraces[tplBraces.length - 1] -= 1; if (tplBraces[tplBraces.length - 1] === 0) { tplBraces.pop(); mode = 'tpl'; i += 1; continue } }
+        }
+        if (/[\p{ID_Start}$_]/u.test(ch)) {
+          let j = i + 1
+          while (j < n && /[\p{ID_Continue}$_]/u.test(src[j])) j += 1
+          const w = src.slice(i, j)
+          if (w.length === 1 && lastCh !== '.') codeIdsOnly.add(w)
+          lastWord = w; lastCh = w[w.length - 1]; i = j; continue
+        }
+        if (ch !== ' ' && ch !== '\t' && ch !== '\n') { lastCh = ch; lastWord = '' }
+        i += 1; continue
+      }
+      if (mode === 'sq' || mode === 'dq') {
+        const q = mode === 'sq' ? "'" : '"'
+        if (ch === '\\' && i + 1 < n) { i += 2; continue }
+        if (ch === q || ch === '\n') { mode = 'code'; lastCh = q; lastWord = '' }
+        i += 1; continue
+      }
+      if (mode === 'tpl') {
+        if (ch === '\\' && i + 1 < n) { i += 2; continue }
+        if (ch === '$' && nx === '{') { tplBraces.push(1); mode = 'code'; lastCh = '('; lastWord = ''; i += 2; continue }
+        if (ch === '`') { mode = 'code'; lastCh = '`'; lastWord = '' }
+        i += 1; continue
+      }
+      if (mode === 'regex') {
+        if (ch === '\\' && i + 1 < n && nx !== '\n') { i += 2; continue }
+        if (ch === '[') regexInClass = true
+        else if (ch === ']') regexInClass = false
+        else if ((ch === '/' && !regexInClass) || ch === '\n') { mode = 'code'; lastCh = '/'; lastWord = ''; regexInClass = false }
+        i += 1; continue
+      }
+    }
+  }
+  for (let ci = 0; ci < styleChunks.length; ci += 1) {
+    if (!isSkippedChunk(chunksList[ci])) scanBareSingleIds(styleChunks[ci])
+  }
+  for (const ch of chunksList) {
+    if (isSkippedChunk(ch) && !ch.includes('const NMP_LOCALE_') && !ch.includes('const __NMP_I18N_KEYS')) scanBareSingleIds(ch)
+  }
+  for (const d of internDecls) codeIdsOnly.add(d.slice(0, d.indexOf('=')))
+  for (const d of styleHoistDecls) codeIdsOnly.add(d.slice(0, d.indexOf('=')))
+  const free1B = []
+  for (const c1 of 'DEFGJKNOQRVWXY') {
+    if (!codeIdsOnly.has(c1) && !internSymSet.has(c1)) free1B.push(c1)
+    if (free1B.length >= 7) break
+  }
+  const divSym = internMap.get('div')
+  const spanSym = internMap.get('span')
+  const btnSym = internMap.get('button')
+  const domHelpers = []
+  let domChunks = styleChunks
+  if (free1B.length >= 3 && divSym && spanSym && btnSym) {
+    const dH = free1B.shift(), sH = free1B.shift(), bH = free1B.shift()
+    domHelpers.push(`${dH}=(p,...c)=>react.createElement(${divSym},p,...c)`, `${sH}=(p,...c)=>react.createElement(${spanSym},p,...c)`, `${bH}=(p,...c)=>react.createElement(${btnSym},{type:${btnSym},...p},...c)`)
+    const divRe = new RegExp(`(?<![.\\w$])h\\(${divSym},`, 'g')
+    const spanRe = new RegExp(`(?<![.\\w$])h\\(${spanSym},`, 'g')
+    const btnRe = new RegExp(`(?<![.\\w$])h\\(${btnSym},\\{type:${btnSym},`, 'g')
+    domChunks = domChunks.map((chunk, ci) => {
+      if (isSkippedChunk(chunksList[ci])) return chunk
+      return transformCodeOutsideStrings(chunk, (c) => c.replace(divRe, `${dH}(`).replace(spanRe, `${sH}(`).replace(btnRe, `${bH}({`))
+    })
+  }
+  // Safe SSR-guarded browser global aliases (`document`, `window`, `requestAnimationFrame`, `cancelAnimationFrame`).
+  if (free1B.length >= 4) {
+    const docH = free1B.shift(), winH = free1B.shift(), rafH = free1B.shift(), cafH = free1B.shift()
+    domHelpers.push(
+      `${docH}=typeof document<'u'?document:_N`,
+      `${winH}=typeof window<'u'?window:_N`,
+      `${rafH}=typeof requestAnimationFrame<'u'?f=>requestAnimationFrame(f):_N`,
+      `${cafH}=typeof cancelAnimationFrame<'u'?i=>cancelAnimationFrame(i):_N`,
+    )
+    const docRe = /(?<![.\w$])(?<!\btypeof\s+)document\b(?!\s*[:=])/g
+    const winRe = /(?<![.\w$])(?<!\btypeof\s+)window\b(?!\s*[:=])/g
+    const rafRe = /(?<![.\w$])(?<!\btypeof\s+)requestAnimationFrame\b(?!\s*[:=])/g
+    const cafRe = /(?<![.\w$])(?<!\btypeof\s+)cancelAnimationFrame\b(?!\s*[:=])/g
+    domChunks = domChunks.map((chunk, ci) => {
+      if (isSkippedChunk(chunksList[ci])) return chunk
+      return transformCodeOutsideStrings(chunk, (c) => c.replace(docRe, docH).replace(winRe, winH).replace(rafRe, rafH).replace(cafRe, cafH))
+    })
+  }
+  // Safe React hook destructure aliasing (`useState`/`useEffect`/`useRef`/`useLayoutEffect`/`useMemo` -> 2B syms).
+  const hookAliases = new Map([
+    ['useState', nextShort()],
+    ['useEffect', nextShort()],
+    ['useRef', nextShort()],
+    ['useLayoutEffect', nextShort()],
+    ['useMemo', nextShort()],
+  ])
+  domChunks = domChunks.map((chunk, ci) => {
+    if (isSkippedChunk(chunksList[ci]) || !chunk.includes('=react')) return chunk
+    return transformCodeOutsideStrings(chunk, (c) => {
+      let s = c.replace(/(\{createElement:h[^}]*\})=react/g, (_m, head) => {
+        let out = head
+        for (const [hk, sym] of hookAliases) {
+          out = out.replace(new RegExp(`(?<=\\{|,)${hk}(?=,|\\})`, 'g'), `${hk}:${sym}`)
+        }
+        return `${out}=react`
+      })
+      for (const [hk, sym] of hookAliases) {
+        s = s.replace(new RegExp(`(?<![.\\w$:])${hk}(?=\\()`, 'g'), sym)
+      }
+      return s
+    })
+  })
+  const extraDecls = [...internDecls, ...styleHoistDecls, ...domHelpers]
+  return { chunks: domChunks, internDecl: extraDecls.length > 0 ? `const ${extraDecls.join(',')};` : '' }
 }
 
 const { chunks: optChunks, internDecl } = applyMicroOptimizations(chunks, declared)

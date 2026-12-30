@@ -604,9 +604,10 @@ export function createClientRuntime(options) {
   function isClientHighImpactText(text) {
     if (typeof text !== 'string' || text.trim() === '') return false
     const t = text.trim()
-    if (/(?:推送|发布|发版|上线|部署|提交并推送|提交代码|直接提交|合并|合入|删除|删掉|清空|直接施工|开始施工|按方案施工|付款|支付|转账|对外发送|push|publish|deploy|release|delete|merge)/iu.test(t) &&
-      !/(?:不要|先别|别|暂不|禁止)/u.test(t)) return true
-    return /^(?:好|好的|可以|行|同意|确认|批准|继续|按这个来|直接执行|ok|yes|proceed)[。．.！!]*$/iu.test(t)
+    const stripped = t.replace(/(?:(?:别|不要)忘(?:记|了)?|记得|(?:别|不要)(?:等|管|犹豫)[^，,。；;\n]{0,8}(?:了|直接|去)?)/gu, ' ')
+    if (/(?:推送|发布|发版|上线|部署|提交并推送|提交代码|直接提交|合并|合入|删除|删掉|清空|直接施工|开始施工|按方案施工|付款|支付|转账|对外发送|push|publish|deploy|release|delete|merge|commit|drop|truncate|rm\s+-[a-z]*r|wipe|purge|destroy)/iu.test(stripped) &&
+      !/(?:不要|先别|别|暂不|禁止)/u.test(stripped)) return true
+    return /^(?:好|好的|可以|行|同意|确认|批准|继续|按这个来|直接执行|ok|okay|yes|sure|lgtm|ship\s+it|approve|proceed)[。．.！!]*$/iu.test(t)
   }
 
   function clearManualFallback(reportClosed = false) {
@@ -1228,8 +1229,10 @@ export function createClientRuntime(options) {
         shallowEq(prev.capabilities, nextState.capabilities) &&
         shallowEq(prev.mainPrefixStatus, nextState.mainPrefixStatus) &&
         shallowEq(prev.diagnostics?.counters, nextState.diagnostics?.counters) &&
-        (prev.diagnostics?.recent?.length ?? 0) === (nextState.diagnostics?.recent?.length ?? 0) &&
-        prev.diagnostics?.recent?.at?.(-1)?.at === nextState.diagnostics?.recent?.at?.(-1)?.at &&
+        (prev.diagnostics?.events?.length ?? 0) === (nextState.diagnostics?.events?.length ?? 0) &&
+        prev.diagnostics?.events?.at?.(-1)?.at === nextState.diagnostics?.events?.at?.(-1)?.at &&
+        prev.diagnostics?.events?.at?.(-1)?.kind === nextState.diagnostics?.events?.at?.(-1)?.kind &&
+        prev.diagnostics?.events?.at?.(-1)?.reason === nextState.diagnostics?.events?.at?.(-1)?.reason &&
         Array.isArray(prev.configErrors) && Array.isArray(nextState.configErrors) &&
         prev.configErrors.length === nextState.configErrors.length &&
         prev.configErrors.every((e, i) => e === nextState.configErrors[i])
@@ -1835,16 +1838,18 @@ export function createClientRuntime(options) {
     const anchor = anchorFor(env)
     const provKey = trigger === 'auto' ? anchorIdentityKey(env) : ''
     const provHit = provKey !== '' && !invalidatedAnchors.has(provKey) && configStore.getSnapshot().config.manualOnly !== true ? provisionalByAnchor.get(provKey) : undefined
+    const provSvOk = !coordinating() || (provHit?.sessionVersion && sessionVersion && sameSessionVersion(provHit.sessionVersion, sessionVersion))
     if (
       provHit !== undefined &&
       provHit.expiresAt > now() &&
       provHit.configRevision === requestedRevision &&
-      (!provHit.sessionVersion || !sessionVersion || sameSessionVersion(provHit.sessionVersion, sessionVersion)) &&
+      provSvOk &&
       Array.isArray(provHit.local) &&
       provHit.local.length > 0
     ) {
-      const provCandidates = provHit.local.map((e) => e.text).filter((t) => typeof t === 'string' && t !== '')
-      const provSources = provHit.local.map(() => SOURCE_CONTEXT)
+      const provEntries = provHit.local.filter((e) => e && typeof e.text === 'string' && e.text !== '')
+      const provCandidates = provEntries.map((e) => e.text)
+      const provSources = provEntries.map(() => SOURCE_CONTEXT)
       if (provCandidates.length > 0) {
         setAssist({
           ...INITIAL_ASSIST,
@@ -2521,7 +2526,7 @@ export function createClientRuntime(options) {
         }
       }
       addPool(configState.config.pinnedPhrases, SOURCE_PINNED)
-      if (!allowBlankTurn) {
+      if (!allowBlankTurn && !suppressedTurns.has(tkey) && !dismissedTurns.has(tkey) && !acceptedTurns.has(tkey)) {
         const pKey = anchorIdentityKey(env)
         const prov = provisionalByAnchor.get(pKey)
         const curSess = coordinating() ? sessionStore.getSnapshot() : undefined
@@ -3353,7 +3358,7 @@ export function createClientRuntime(options) {
   async function claimSend(painted, signal) {
     const { revision, config, capabilities } = configStore.getSnapshot()
     const sessionVersion = painted.sessionVersion
-    if (isLocalOnlyOffer(painted) || painted.fallback === true || painted.sources?.[painted.candidateIndex] === SOURCE_CONTEXT || (typeof painted.matchedPrefix === 'string' && painted.matchedPrefix !== '') || painted.restoredAfterUndo === true) return 'send-unavailable'
+    if (isLocalOnlyOffer(painted) || painted.provisional === true || painted.fallback === true || painted.sources?.[painted.candidateIndex] === SOURCE_CONTEXT || (typeof painted.matchedPrefix === 'string' && painted.matchedPrefix !== '') || painted.restoredAfterUndo === true || (typeof painted.text === 'string' && painted.text.trimStart().startsWith('/'))) return 'send-unavailable'
     if (!canRunBuild() || config.sendOnTab !== true || !validSessionVersion(sessionVersion) ||
       !currentSessionVersion(sessionVersion)) return 'session-state-changed'
     if (capabilities.sendClaim !== true) return 'send-unavailable'
@@ -3598,7 +3603,7 @@ export function createClientRuntime(options) {
     }
     const removedText = state.candidates[index]
     const removedSrc = Array.isArray(state.sources) ? state.sources[index] : ''
-    if ((removedSrc === SOURCE_PINNED || removedSrc === SOURCE_HABIT || removedSrc === SOURCE_CONTEXT) && typeof removedText === 'string') {
+    if ((removedSrc === SOURCE_PINNED || removedSrc === SOURCE_HABIT) && typeof removedText === 'string') {
       noteLocalDemote(removedText)
     }
     const baseOrig = Array.isArray(state.originalIndices) && state.originalIndices.length === state.candidates.length

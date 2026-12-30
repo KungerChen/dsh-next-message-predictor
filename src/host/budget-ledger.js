@@ -82,10 +82,7 @@ export function dayKey(nowMs, timeZone) {
     DAY_KEY_MINUTE_CACHE.set(cacheKey, result)
     return result
   } catch {
-    const result = date.toISOString().slice(0, 10)
-    if (DAY_KEY_MINUTE_CACHE.size >= 512) DAY_KEY_MINUTE_CACHE.delete(DAY_KEY_MINUTE_CACHE.keys().next().value)
-    DAY_KEY_MINUTE_CACHE.set(cacheKey, result)
-    return result
+    return date.toISOString().slice(0, 10)
   }
 }
 
@@ -593,6 +590,7 @@ export function createPersistentLedger(options) {
     const day = dayKey(ts, tz)
     if (
       !force &&
+      ts >= lastPruneAt &&
       ts - lastPruneAt < 60_000 &&
       day === lastPruneDay &&
       Object.keys(state.dispatches).length <= MAX_DISPATCHES &&

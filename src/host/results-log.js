@@ -156,6 +156,19 @@ function dayFormatter(timeZone) {
 const MATCH_NEG_RE = /(?:不要|先别|暂不|不用(?!谢)|无需|跳过|取消|禁止|不得|不准|(?<![特区分别类识告])别(?![人的处])|don['’]?t|do not|\b(?:never|skip|cancel|without)\b|\bno\b(?!-op\b))/iu
 const DAY_KEY_MINUTE_CACHE = new Map()
 
+function countCodePoints(text) {
+  let n = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i)
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xDC00 && next <= 0xDFFF) i += 1
+    }
+    n += 1
+  }
+  return n
+}
+
 function dayKey(nowMs, timeZone) {
   const zone = typeof timeZone === 'string' && timeZone !== '' ? timeZone : 'UTC'
   const bucket = Math.floor(nowMs / 60_000)
@@ -164,7 +177,8 @@ function dayKey(nowMs, timeZone) {
   if (cached !== undefined) return cached
   const date = new Date(nowMs)
   const formatter = dayFormatter(zone)
-  const result = formatter === null ? date.toISOString().slice(0, 10) : formatter.format(date)
+  if (formatter === null) return date.toISOString().slice(0, 10)
+  const result = formatter.format(date)
   if (DAY_KEY_MINUTE_CACHE.size >= 512) DAY_KEY_MINUTE_CACHE.delete(DAY_KEY_MINUTE_CACHE.keys().next().value)
   DAY_KEY_MINUTE_CACHE.set(cacheKey, result)
   return result
@@ -886,7 +900,7 @@ export function createResultsLog(options) {
       if (!choiceProvided) line.choiceUnknown = true
       const accEntry = entry?.ring?.[index]
       const accLen = typeof accEntry?.text === 'string' && accEntry.text.length > 0
-        ? Array.from(accEntry.text).length
+        ? countCodePoints(accEntry.text)
         : (Number.isFinite(accEntry?.len) && accEntry.len > 0 ? accEntry.len : 0)
       if (accLen > 0) line.accLen = accLen
       if (entry !== undefined) entry.accepted = { index, source, choiceUnknown: !choiceProvided }
@@ -986,7 +1000,7 @@ export function createResultsLog(options) {
     const line = { kind: 'match', g: entry.hash }
     if (score === null) {
       line.nomodel = true
-      line.ulen = Array.from(text.replace(/\s+/gu, ' ').trim()).length
+      line.ulen = countCodePoints(text.replace(/\s+/gu, ' ').trim())
     } else {
       line.exact = score.exact
       line.prefix = score.prefixChars

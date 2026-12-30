@@ -963,8 +963,7 @@ export function createOverlayComponent(react, runtime, t) {
       const input = findInput(card)
       let rafId = 0
       const updateCaret = () => {
-        const curCard = findCard(anchorRef.current)
-        const curInput = findInput(curCard)
+        const curInput = input?.isConnected ? input : findInput(findCard(anchorRef.current))
         const next = nmpMeasureCaretPosition(anchorRef.current, curInput, draft, geometry.lineHeightPx, geometry)
         setCaretPos((prev) => (
           prev && next &&
@@ -989,8 +988,7 @@ export function createOverlayComponent(react, runtime, t) {
         }
       }
       const onSelChange = () => {
-        if (input?.isConnected && document.activeElement !== input) return
-        const curInput = findInput(findCard(anchorRef.current))
+        const curInput = input?.isConnected ? input : findInput(findCard(anchorRef.current))
         if (curInput !== null && document.activeElement !== curInput) return
         scheduleCaret()
       }
@@ -1109,8 +1107,8 @@ export function createOverlayComponent(react, runtime, t) {
       // N20 (R23 / R46): Never upgrade a draft-only preview, unmeasured candidate, or continuation to direct send in the same operation;
       // check measuredFullPreviewKeyRef + painted.matchedPrefix so rapid Alt+2 -> Tab or Ctrl+→ -> Tab never direct-sends an unmeasured text!
       const paintedContinuation = isContinuation || (typeof painted.matchedPrefix === 'string' && painted.matchedPrefix !== '')
-      const paintedLocalPin = typeof painted.suggestionId === 'string' &&
-        (painted.suggestionId.startsWith('local-pin:') || painted.suggestionId.startsWith('local-undo:') || painted.suggestionId.startsWith('local-provisional:'))
+      const paintedLocalPin = painted.provisional === true || (typeof painted.suggestionId === 'string' &&
+        (painted.suggestionId.startsWith('local-pin:') || painted.suggestionId.startsWith('local-undo:') || painted.suggestionId.startsWith('local-provisional:')))
       const paintedContextOnly = painted.fallback === true || painted.sources?.[painted.candidateIndex] === 'context'
       const paintedRestoredAfterUndo = painted.restoredAfterUndo === true
       const measuredForPainted = measuredFullPreviewKeyRef.current === `${painted.suggestionId}:${painted.candidateIndex}` &&
@@ -1415,7 +1413,7 @@ export function createOverlayComponent(react, runtime, t) {
               return
             }
           }
-          if (event.key === 'Delete' || event.key === 'Backspace') {
+          if (event.key === 'Delete') {
             const cur = visibleRef.current
             if (cur && (typeof cur.matchedPrefix !== 'string' || cur.matchedPrefix === '') && nmpReadPlainInputText(input) === '' && rows.includes(cur.candidateIndex)) {
               event.preventDefault()
@@ -1427,7 +1425,10 @@ export function createOverlayComponent(react, runtime, t) {
           if (event.key === 'Enter' || event.key === 'Tab') {
             event.preventDefault()
             event.stopPropagation()
-            if (rows.length === 0) return
+            if (rows.length === 0) {
+              setDeckOpen(false)
+              return
+            }
             const cur = visibleRef.current
             if (!rows.includes(cur.candidateIndex)) runtime.selectCandidateIndex?.(rows[0])
             setDeckOpen(false)
@@ -2216,7 +2217,7 @@ export function createOverlayComponent(react, runtime, t) {
         )
       : null
 
-    if (showGhost && announce) {
+    if (showGhost && announce && !(deckOpen && deckFilterFocused)) {
       const annKey = `${assist.suggestionId}:${assist.candidateIndex}:${isContinuation ? 'c' : ''}${willSend ? 'w' : ''}`
       const suffix = assist.candidates.length > 1 ? ` (${assist.candidateIndex + 1}/${assist.candidates.length})` : ''
       const body = isContinuation ? continuationSuffix : assist.text
@@ -2225,7 +2226,7 @@ export function createOverlayComponent(react, runtime, t) {
       if (lastAnnouncedRef.current.key !== annKey || lastAnnouncedRef.current.text !== nextText) {
         lastAnnouncedRef.current = { key: annKey, text: nextText }
       }
-    } else if (lastAnnouncedRef.current.text !== '') {
+    } else if (!(deckOpen && deckFilterFocused) && lastAnnouncedRef.current.text !== '') {
       lastAnnouncedRef.current = { key: '', text: '' }
     }
     const srLiveRegion = announce
@@ -2337,6 +2338,7 @@ export function createOverlayComponent(react, runtime, t) {
           {
             ref: deckRef,
             'data-nmp-deck': '',
+            role: 'region',
             'aria-label': t('ghost.adopt'),
             onMouseDown: (event) => {
               const el = deckRef.current
@@ -2753,6 +2755,7 @@ export function createOverlayComponent(react, runtime, t) {
         ? h('div', {
           'data-nmp-pin-feedback': '',
           role: 'status',
+          'aria-atomic': 'true',
           style: {
             position: 'absolute',
             top: geometry !== null ? `${Math.max(0, geometry.top - (showGhost ? 26 : 0))}px` : '4px',

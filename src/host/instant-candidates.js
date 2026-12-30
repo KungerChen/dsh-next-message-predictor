@@ -74,10 +74,16 @@ export function expandPinnedMacro(template, rawEntities) {
 const CONFLICT_PRESENT_RE = /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu
 const CONFLICT_NEGATED_RE = /(?:\bno\s+(?:(?:merge\s+)?conflicts?\b|<<<<<<<)|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu
 
-/** Shared merge-conflict phase detector (single source of truth across instant-candidates & predictor-service). */
+/** Shared merge-conflict phase detector (single source of truth across instant-candidates, context-builder & predictor-service; evaluates negation per clause). */
 export function detectConflictPhase(text) {
   if (typeof text !== 'string' || text === '') return false
-  return CONFLICT_PRESENT_RE.test(text) && !CONFLICT_NEGATED_RE.test(text)
+  if (!CONFLICT_PRESENT_RE.test(text)) return false
+  const clauses = text.split(/[。！？.!?\r\n]+/u)
+  for (let i = 0; i < clauses.length; i += 1) {
+    const c = clauses[i]
+    if (CONFLICT_PRESENT_RE.test(c) && !CONFLICT_NEGATED_RE.test(c)) return true
+  }
+  return false
 }
 
 /**
@@ -133,10 +139,12 @@ export function buildInstantCandidates(input) {
   }
   if (hasError) {
     const struct = turnStats?.structured
-    const deniedOnly = (struct?.denied ?? 0) > 0 && (struct?.exitNonZero ?? 0) === 0 && (struct?.toolErrors ?? 0) === 0 && (struct?.timedOut ?? 0) === 0
+    const lastOutcome = typeof turnStats?.lastErrorOutcome === 'string' ? turnStats.lastErrorOutcome : ''
+    const deniedOnly = (lastOutcome === 'denied') || (lastOutcome === '' && (struct?.denied ?? 0) > 0 && (struct?.exitNonZero ?? 0) === 0 && (struct?.toolErrors ?? 0) === 0 && (struct?.timedOut ?? 0) === 0 && (struct?.signaled ?? 0) === 0)
+    const isTimedOut = lastOutcome !== '' ? lastOutcome === 'timed-out' : (struct?.timedOut ?? 0) > 0
     if (deniedOnly) {
       rawProposals.push(lang === 'en' ? 'Try an alternative without that permission' : '换个不需要该权限的方案')
-    } else if ((struct?.timedOut ?? 0) > 0 && !entities.error) {
+    } else if (isTimedOut && !entities.error) {
       rawProposals.push(lang === 'en' ? 'Check why the command timed out' : '排查命令超时的原因')
     } else if (entities.error) {
       if (codeRestricted) {
@@ -163,9 +171,11 @@ export function buildInstantCandidates(input) {
     }
   }
 
-  // 2) Files edited without verification test run (docs-only edits, including multiple .md files, use doc-check suggestion).
-  const hasNonDocCodeMention = /(?:^|[\s`"'(])(?:src|lib|app|packages|cmd|internal|pkg|server|api|client|host|web|ui|test|tests|e2e|scripts|tools)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|vue|svelte|c|cpp|h|rb|php|swift|kt)\b/iu.test(assistantTextEarly)
-  const isDocsOnlyEdit = needsTest && entities.file !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(entities.file) && !hasNonDocCodeMention && (assistantTextEarly.trim() === '' || /(?:更新|修改|编辑|整理|写入|补全|updated|edited|modified|wrote|revised)/iu.test(assistantTextEarly))
+  // 2) Files edited without verification test run (docs-only edits reuse turnStats.docsOnlyEdit when available).
+  const hasNonDocCodeMention = /(?:^|[\s`"'(])(?:(?:src|lib|app|packages|cmd|internal|pkg|server|api|client|host|web|ui|test|tests|e2e|scripts|tools)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|vue|svelte|c|cpp|h|rb|php|swift|kt)|(?:package\.json|tsconfig(?:\.\w+)?\.json|Makefile|Dockerfile|pyproject\.toml|Cargo\.toml|go\.mod|[\w.-]+\.config\.[cm]?[jt]s|\.eslintrc[\w.]*))(?=$|[\s`"'),:;])/iu.test(assistantTextEarly)
+  const isDocsOnlyEdit = needsTest && (typeof turnStats?.docsOnlyEdit === 'boolean'
+    ? turnStats.docsOnlyEdit
+    : (entities.file !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(entities.file) && !hasNonDocCodeMention && (assistantTextEarly.trim() === '' || /(?:更新|修改|编辑|整理|写入|补全|updated|edited|modified|wrote|revised)/iu.test(assistantTextEarly))))
   if (isDocsOnlyEdit) {
     rawProposals.push(lang === 'en' ? 'Check doc links and examples' : '检查一下文档链接和示例是否一致')
   } else if (needsTest) {

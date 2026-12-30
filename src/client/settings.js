@@ -2401,12 +2401,13 @@ export function createSettingsComponent(react, runtime, t) {
         h('div', { style: { fontSize: '16px', fontWeight: 600, color: NMP_CSS_FG1, lineHeight: '22px' } }, value),
         sub ? h('div', { style: { fontSize: '10px', color: NMP_CSS_FG2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, sub) : null,
       )
-      const maxDayReqs = Math.max(1, ...days.map((d) => Number(d.requests) || 0))
-      const dayBars = days.length > 0
+      const recentDays = days.slice(-7)
+      const maxDayReqs = Math.max(1, ...recentDays.map((d) => Number(d.requests) || 0))
+      const dayBars = recentDays.length > 0
         ? h(
             'div',
             { 'data-nmp-day-chart': '', role: 'list', style: { display: 'flex', alignItems: 'flex-end', gap: '4px', height: '40px', padding: '6px 0 2px' } },
-            days.slice(-7).map((d) => {
+            recentDays.map((d) => {
               const reqs = Number(d.requests) || 0
               const pctH = reqs > 0 ? Math.max(12, Math.round((reqs / maxDayReqs) * 100)) : 4
               const tip = `${d.day}: ${nmpNumber(reqs)} · ${t('settings.tokensIn')}${nmpNumber(Number(d.input) || 0)} / ${t('settings.tokensOut')}${nmpNumber(Number(d.output) || 0)}`
@@ -2428,12 +2429,12 @@ export function createSettingsComponent(react, runtime, t) {
             }),
           )
         : null
-      const totalAcc = Math.max(0, Number(summary.accepted) || 0)
       const modelAcc = Math.max(0, Number(summary.acceptedBySource?.model) || 0)
       const localAcc = Math.max(0, (Number(summary.acceptedBySource?.context) || 0) + (Number(summary.acceptedBySource?.habit) || 0) + (Number(summary.acceptedBySource?.pinned) || 0))
-      const modelPct = totalAcc > 0 ? Math.round((modelAcc / totalAcc) * 100) : 0
-      const localPct = totalAcc > 0 ? Math.max(0, 100 - modelPct) : 0
-      const sourceBreakdownBar = totalAcc > 0
+      const sourceDenom = modelAcc + localAcc
+      const modelPct = sourceDenom > 0 ? Math.round((modelAcc / sourceDenom) * 100) : 0
+      const localPct = sourceDenom > 0 ? Math.max(0, 100 - modelPct) : 0
+      const sourceBreakdownBar = sourceDenom > 0
         ? h('div', { 'data-nmp-source-breakdown': '', style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '2px' } },
             h('div', { style: nmpRowStyle('8px', { fontSize: '11px', color: NMP_CSS_FG3, justifyContent: 'space-between' }) },
               h('span', null, t('settings.sourceBreakdown')),
