@@ -146,7 +146,10 @@ function compactJsChunk(source) {
           (nextChar === '.' && lastTokenKind !== 'number')
         )
       const closeAfterBrace =
-        prev === '}' && (nextChar === '}' || nextChar === ')' || nextChar === ']' || nextChar === ',' || nextChar === ';')
+        prev === '}' && (
+          nextChar === '}' || nextChar === ')' || nextChar === ']' || nextChar === ',' || nextChar === ';' ||
+          (lastTokenKind === 'closeBlock' && (nextKind === 'ident' || nextKind === 'keyword'))
+        )
       if (safeAfter || safeBefore || closeAfterBrace) {
         // Safe to drop newline; still emit single space if token-paste hazard exists.
         if (
@@ -1253,7 +1256,7 @@ function replaceTypeofChecks(src) {
                 onLiteral(i, j + 1, raw, q, 'val')
               } else if (!isBadPrev && !isMethodKey && nextCh !== ':' && raw.startsWith('data-nmp-')) {
                 onLiteral(i, j + 1, raw, q, 'val')
-              } else if (!isBadPrev && isObjKey && !raw.startsWith('data-nmp-')) {
+              } else if (!isBadPrev && isObjKey) {
                 onLiteral(i, j + 1, raw, q, 'qkey')
               }
             }
@@ -1355,7 +1358,7 @@ function replaceTypeofChecks(src) {
   }
   const internEntries = []
   for (const [raw, st] of strStats) {
-    const save = st.v * raw.length + st.k * Math.max(0, raw.length - 2) + st.u * Math.max(0, raw.length - 4) - (raw.length + 6)
+    const save = st.v * raw.length + st.k * Math.max(0, raw.length - 2) + st.u * Math.max(0, raw.length - 4) - (raw.length + 3)
     if (save >= 4) internEntries.push([save, raw, st.q])
   }
   internEntries.sort((a, b) => b[0] - a[0])
@@ -1689,14 +1692,19 @@ function replaceTypeofChecks(src) {
     return out.join('\n')
   }
   const mergedChunks = alphaRenamedChunks.map((chunk, ci) => (isSkippedChunk(chunksList[ci]) ? chunk : mergeConsecutiveDecls(chunk)))
-  // Wave 26C: `return _u` -> `return` (safe before `;`, `\n`, `}`, `)`) + exact duplicate pure-literal style hoisting + 1-byte DOM element helpers.
+  // Wave 26C: `return _u` -> `return` (safe before `;`, `\n`, `}`, `)`) + Wave 29 safe `==_N`/`!=_N` null/undefined folds + duplicate pure-literal style hoisting.
+  const NULL_OR_UNDEF_EQ = /(^|[ (,?!:;={}\n|])([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*)===(_N|_u)\|\|\2===(?!\3)(_N|_u)(?=$|[ ),?;:{}\n|])/g
+  const NULL_OR_UNDEF_NE = /(^|[ (,?!:;={}\n&|])([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*)!==(_N|_u)&&\2!==(?!\3)(_N|_u)(?=$|[ ),?;:{}\n&|])/g
   const finalOptChunks = mergedChunks.map((chunk, ci) => (
-    isSkippedChunk(chunksList[ci]) ? chunk : transformCodeOutsideStrings(chunk, (c) => c.replace(/\breturn _u(?=[;\n})])/g, 'return'))
+    isSkippedChunk(chunksList[ci]) ? chunk : transformCodeOutsideStrings(chunk, (c) => c
+      .replace(/\breturn _u(?=[;\n})])/g, 'return')
+      .replace(NULL_OR_UNDEF_EQ, '$1$2==_N')
+      .replace(NULL_OR_UNDEF_NE, '$1$2!=_N'))
   ))
   const styleCounts = new Map()
   const styleSym = internMap.get('style')
   const styleKeyPat = styleSym ? `(?:style|\\[${styleSym}\\])` : 'style'
-  const STYLE_RE = new RegExp(`\\b${styleKeyPat}:(\\{[^{}()?=;\`]+\\})`, 'g')
+  const STYLE_RE = new RegExp(`(?<![.\\w$])${styleKeyPat}:(\\{[^{}()?=;\`]+\\})`, 'g')
   const internSymSet = new Set(internDecls.map((d) => d.slice(0, d.indexOf('='))))
   for (let ci = 0; ci < finalOptChunks.length; ci += 1) {
     if (isSkippedChunk(chunksList[ci])) continue
@@ -2064,28 +2072,49 @@ function replaceTypeofChecks(src) {
       return out + chunk.slice(pos)
     })
   }
-  // Wave 28D P1-1: Reassign any remaining free 1-byte identifiers to the top-frequency 2-byte interned string symbols.
+  // Wave 29: Shrink 18 non-contract 3B preamble helpers to collision-free 2B symbols (keeping `_iA`, `_is`, `_if`, `_io`, `_in` verbatim for Wave 22+ contracts!).
+  const PREAMBLE_3B_HELPERS = ['_ib','_nf','_ni','_mx','_mn','_mr','_mf','_of','_ok','_pf','_js','_dn','_ae','_re','_pd','_sp','_ps','_ds']
+  const preambleRename = new Map()
+  for (const h3 of PREAMBLE_3B_HELPERS) preambleRename.set(h3, nextShort())
+  const preamble3bRe = new RegExp(`(?:(?<=\\.\\.\\.)|(?<![.\\w$]))(${PREAMBLE_3B_HELPERS.join('|')})(?![\\w$])`, 'g')
+  const shrinkPreambleHelpers = (src) => transformCodeOutsideStrings(src, (c) => c.replace(preamble3bRe, (m) => preambleRename.get(m) ?? m))
+  domChunks = domChunks.map((chunk, ci) => (isSkippedChunk(chunksList[ci]) ? chunk : shrinkPreambleHelpers(chunk)))
+  styleHoistDecls.forEach((d, idx) => { styleHoistDecls[idx] = shrinkPreambleHelpers(d) })
+  domHelpers.forEach((d, idx) => { domHelpers[idx] = shrinkPreambleHelpers(d) })
+  let preambleStr = `const _iA=Array.isArray,_is=v=>typeof v==='string',_if=v=>typeof v==='function',_io=v=>typeof v==='object',_in=v=>typeof v==='number',_ib=v=>typeof v==='boolean',_nf=Number.isFinite,_ni=Number.isInteger,_mx=Math.max,_mn=Math.min,_mr=Math.round,_mf=Math.floor,_of=Object.freeze,_ok=Object.keys,_pf=parseFloat,_js=JSON.stringify,_dn=Date.now,_g=globalThis,_N=null,_u=void 0,_S=String,_M=Number,_ae=(t,e,f,o)=>t.addEventListener(e,f,o),_re=(t,e,f,o)=>t.removeEventListener(e,f,o),_pd=e=>e?.preventDefault?.(),_sp=e=>e?.stopPropagation?.(),_ps=e=>{e?.preventDefault?.();e?.stopPropagation?.()},_ds='data-nmp-setting';`
+  preambleStr = shrinkPreambleHelpers(preambleStr)
+
+  // Wave 29: Global 1-byte frequency promotion over ALL safe 2B symbols (preamble `_N`/`_u`/`_M`/`_S`/shrunk helpers, intern, alpha, rename, styleHoist, hookAliases, domHelpers).
   const usedSingleIds = new Set(codeIdsOnly)
+  for (const ch of ['v','t','e','f','o']) usedSingleIds.add(ch)
   for (const hd of domHelpers) usedSingleIds.add(hd.slice(0, hd.indexOf('=')))
   const left1B = []
-  for (const c1 of 'DEFGJKNOQRVWXY') {
+  for (const c1 of 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$') {
     if (!usedSingleIds.has(c1)) left1B.push(c1)
   }
-  const internOnlySyms = new Set(internDecls.map((d) => d.slice(0, d.indexOf('='))).filter((s) => s.length === 2))
+  const promotableSyms = new Set(['_N','_u','_M','_S'])
+  for (const s2 of preambleRename.values()) promotableSyms.add(s2)
+  for (const d of internDecls) { const k = d.slice(0, d.indexOf('=')); if (k.length === 2) promotableSyms.add(k) }
+  for (const d of styleHoistDecls) { const k = d.slice(0, d.indexOf('=')); if (k.length === 2) promotableSyms.add(k) }
+  for (const s2 of alphaMap.values()) if (s2.length === 2) promotableSyms.add(s2)
+  for (const s2 of renameMap.values()) if (s2.length === 2) promotableSyms.add(s2)
+  for (const s2 of hookAliases.values()) if (s2.length === 2) promotableSyms.add(s2)
+  for (const s2 of [ctH, stH, brH, oeH, ocH, jpH, afH]) if (s2.length === 2) promotableSyms.add(s2)
   let finalInternDecls = internDecls
   let finalStyleDecls = styleHoistDecls
   let finalDomHelpers = domHelpers
-  if (left1B.length > 0 && internOnlySyms.size > 0) {
+  if (left1B.length > 0 && promotableSyms.size > 0) {
     const symFreq = new Map()
     const symRe = /(?<![.\w$])([A-Za-z_$][A-Za-z0-9_$])(?![\w$])/g
     const countIn = (src) => {
       transformCodeOutsideStrings(src, (c) => {
         for (const m of c.matchAll(symRe)) {
-          if (internOnlySyms.has(m[1])) symFreq.set(m[1], (symFreq.get(m[1]) ?? 0) + 1)
+          if (promotableSyms.has(m[1])) symFreq.set(m[1], (symFreq.get(m[1]) ?? 0) + 1)
         }
         return c
       })
     }
+    countIn(preambleStr)
     for (let ci = 0; ci < domChunks.length; ci += 1) if (!isSkippedChunk(chunksList[ci])) countIn(domChunks[ci])
     for (const d of styleHoistDecls) countIn(d)
     for (const d of domHelpers) countIn(d)
@@ -2093,8 +2122,9 @@ function replaceTypeofChecks(src) {
     if (topSyms.length > 0) {
       const promoMap = new Map()
       for (let ti = 0; ti < topSyms.length; ti += 1) promoMap.set(topSyms[ti][0], left1B[ti])
-      const promoRe = new RegExp(`(?<![.\\w$])(${[...promoMap.keys()].join('|')})(?![\\w$])`, 'g')
+      const promoRe = new RegExp(`(?:(?<=\\.\\.\\.)|(?<![.\\w$]))(${[...promoMap.keys()].join('|')})(?![\\w$])`, 'g')
       const applyPromo = (src) => transformCodeOutsideStrings(src, (c) => c.replace(promoRe, (m) => promoMap.get(m) ?? m))
+      preambleStr = applyPromo(preambleStr)
       domChunks = domChunks.map((chunk, ci) => (isSkippedChunk(chunksList[ci]) ? chunk : applyPromo(chunk)))
       finalInternDecls = internDecls.map((d) => {
         const eq = d.indexOf('=')
@@ -2105,11 +2135,38 @@ function replaceTypeofChecks(src) {
       finalDomHelpers = domHelpers.map(applyPromo)
     }
   }
-  const extraDecls = [...finalInternDecls, ...finalStyleDecls, ...finalDomHelpers]
-  return { chunks: domChunks, internDecl: extraDecls.length > 0 ? `const ${extraDecls.join(',')};` : '' }
+  // Wave 29 post-pass: strip trailing commas before `}`/`]` left by earlier transforms.
+  domChunks = domChunks.map((chunk, ci) => (
+    isSkippedChunk(chunksList[ci]) ? chunk : transformCodeOutsideStrings(chunk, (c) => c.replace(/([^,\[;\s]),(?=[}\]])/g, '$1'))
+  ))
+  // Wave 29: Pack the interned string table via hoisted V5 LZ77 (`nmpUnpackLzAll`) whenever smaller.
+  const otherDecls = [...finalStyleDecls, ...finalDomHelpers]
+  let internPrefix = ''
+  if (finalInternDecls.length > 0) {
+    const parsedIntern = finalInternDecls.map((d) => {
+      const eq = d.indexOf('=')
+      return { sym: d.slice(0, eq), raw: d.slice(eq + 2, -1) }
+    })
+    const plainDecl = `const ${finalInternDecls.join(',')};`
+    const sepCandidates = ['\n', '|', '~', '^', '\x1f', '\x0b', '\x0c']
+    const sep = sepCandidates.find((s) => parsedIntern.every((e) => !e.raw.includes(s)))
+    if (sep !== undefined) {
+      const sortedIntern = [...parsedIntern].sort((a, b) => (a.raw < b.raw ? -1 : a.raw > b.raw ? 1 : 0))
+      const payload = sortedIntern.map((e) => e.raw).join(sep)
+      const compTpl = escapeTemplateLiteral(compressLocaleLz(payload))
+      const sepLit = sep === '\n' ? "'\\n'" : `'${sep}'`
+      const packedDecl = `const [${sortedIntern.map((e) => e.sym).join(',')}]=nmpUnpackLzAll(\`${compTpl}\`).split(${sepLit});`
+      internPrefix = Buffer.byteLength(packedDecl, 'utf8') < Buffer.byteLength(plainDecl, 'utf8') ? packedDecl : plainDecl
+    } else {
+      internPrefix = plainDecl
+    }
+  }
+  const otherDeclStr = otherDecls.length > 0 ? `const ${otherDecls.join(',')};` : ''
+  const combinedDecl = `${internPrefix}${otherDeclStr}`
+  return { chunks: domChunks, internDecl: combinedDecl, preamble: preambleStr }
 }
 
-const { chunks: optChunks, internDecl } = applyMicroOptimizations(chunks, declared)
+const { chunks: optChunks, internDecl, preamble } = applyMicroOptimizations(chunks, declared)
 
 const bundle = `// GENERATED by scripts/build-client.mjs — edit src/client/*.js or src/shared/*.js instead.
 // dsh-next-message-predictor ${packageVersion} (browser half).
@@ -2119,7 +2176,7 @@ window.__ModuleLoader__.load({
     var module = { exports: {} };
     var exports = module.exports;
     var react = require("react");
-    const _iA=Array.isArray,_is=v=>typeof v==='string',_if=v=>typeof v==='function',_io=v=>typeof v==='object',_in=v=>typeof v==='number',_ib=v=>typeof v==='boolean',_nf=Number.isFinite,_ni=Number.isInteger,_mx=Math.max,_mn=Math.min,_mr=Math.round,_mf=Math.floor,_of=Object.freeze,_ok=Object.keys,_pf=parseFloat,_js=JSON.stringify,_dn=Date.now,_g=globalThis,_N=null,_u=void 0,_S=String,_M=Number,_ae=(t,e,f,o)=>t.addEventListener(e,f,o),_re=(t,e,f,o)=>t.removeEventListener(e,f,o),_pd=e=>e?.preventDefault?.(),_sp=e=>e?.stopPropagation?.(),_ps=e=>{e?.preventDefault?.();e?.stopPropagation?.()},_ds='data-nmp-setting';
+    ${preamble}
 ${internDecl ? `    ${internDecl}\n` : ''}
 ${optChunks.join('\n')}
 

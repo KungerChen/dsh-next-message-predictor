@@ -216,7 +216,7 @@ test('Wave 28 intel & bug fixes: phaseCue test-failure target, RECALL_ERR_RE pat
   assert.ok(ctl.includes("don['’]?t\\s+(?:forget\\s+to"))
   assert.ok(ctl.includes("branchEpoch === query.anchor?.branchEpoch"))
   const ov = readText('src/client/overlay.js')
-  assert.ok(ov.includes('if (deckOpen && assist.candidates.length < 2) setDeckOpen(false)'))
+  assert.ok(ov.includes('if (deckOpen && (curLen === 0 || (droppedFromMulti && fullPreviewRef.current !== false)))'))
   assert.ok(ov.includes('const isMacPlatform = NMP_IS_MAC'))
   const st = readText('src/client/settings.js')
   assert.ok(st.includes("id: 'nmp-pinned-error'"))

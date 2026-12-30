@@ -515,9 +515,8 @@ export function createSettingsComponent(react, runtime, t) {
         (ts ? ` trig=auto:${ratioPart(ts.auto)},manual:${ratioPart(ts.manual)}` : '')
       const sReq = Number(s.requests) || 0
       const sShown = Number(s.shown) || 0
-      const sShowRate = typeof s.showRate === 'number' && Number.isFinite(s.showRate)
-        ? s.showRate
-        : (sReq > 0 && sShown <= sReq ? Math.round((sShown / sReq) * 1000) / 10 : 'n/a')
+      const authSR = nmpComputeShowRate(s)
+      const sShowRate = authSR !== null ? authSR : 'n/a'
       diagLines.push(
         `summary7d: requests=${sReq} shown=${sShown} showRate=${sShowRate} accepted=${Number(s.accepted) || 0} acceptRate=${s.acceptRate ?? 'n/a'} reversed=${typeof s.acceptedReversedCount === 'number' ? s.acceptedReversedCount : (Number(s.intentReversedCount) || 0)} fb=${Number(s.localFallbacks) || 0} kv=${s.kvCacheHitRate ?? 'n/a'} unaltered=${s.acceptedUnalteredRate ?? 'n/a'} p50=${s.latencyP50 ?? 'n/a'} p95=${s.latencyP95 ?? 'n/a'}${extraStats}${Number.isFinite(configState.routeP50) ? ` routeP50=${configState.routeP50}ms` : ''}`,
       )
@@ -1361,7 +1360,7 @@ export function createSettingsComponent(react, runtime, t) {
             h('button', { type: 'button', 'data-nmp-setting': 'sendOnTabEnable', disabled: busy, onClick: () => {
               setConfirmSend(false)
               toggle('sendOnTab', true, 'settings.saved')
-            }, style: buttonStyle(busy) }, t('settings.sendOnTabEnable')),
+            }, style: { ...buttonStyle(busy), border: `1px solid ${NMP_DANGER}`, color: NMP_DANGER } }, t('settings.sendOnTabEnable')),
           ),
         ) : null,
         row(
@@ -1648,7 +1647,7 @@ export function createSettingsComponent(react, runtime, t) {
                   background: NMP_CSS_BG1,
                   color: NMP_CSS_FG1,
                   fontFamily: 'inherit',
-                  textAlign: 'left',
+                  textAlign: 'start',
                   cursor: busy ? 'default' : active ? 'default' : 'pointer',
                   opacity: busy ? 0.6 : 1,
                 },
@@ -2338,9 +2337,9 @@ export function createSettingsComponent(react, runtime, t) {
           'div',
           { style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap' } },
           routeIncomplete
-            ? h('span', { style: { ...NMP_HINT_STYLE, color: NMP_DANGER, marginRight: 'auto' } }, t('settings.routeIncomplete'))
+            ? h('span', { style: { ...NMP_HINT_STYLE, color: NMP_DANGER, marginInlineEnd: 'auto' } }, t('settings.routeIncomplete'))
             : routeDirty
-              ? h('span', { 'data-nmp-setting': 'routeDirty', style: { ...NMP_HINT_STYLE, marginRight: 'auto' } }, t('settings.unsaved'))
+              ? h('span', { 'data-nmp-setting': 'routeDirty', style: { ...NMP_HINT_STYLE, marginInlineEnd: 'auto' } }, t('settings.unsaved'))
               : null,
           configState.capabilities?.routeTest === true && typeof runtime.testRoute === 'function'
             ? h(
@@ -2541,10 +2540,7 @@ export function createSettingsComponent(react, runtime, t) {
       )
       resultRows.push([t('settings.resultRequests'), `${nmpNumber(summary.requests)}${t('settings.unitTimes')}`])
       const shownNum = Number(summary.shown) || 0
-      const reqNum = Number(summary.requests) || 0
-      const authShowRate = typeof summary.showRate === 'number' && Number.isFinite(summary.showRate)
-        ? summary.showRate
-        : (reqNum > 0 && shownNum <= reqNum ? Math.round((shownNum / reqNum) * 1000) / 10 : null)
+      const authShowRate = nmpComputeShowRate(summary)
       const showRateTxt = authShowRate !== null ? ` (${authShowRate}%)` : ''
       resultRows.push([t('settings.resultShown'), `${nmpNumber(shownNum)}${t('settings.unitItems')}${showRateTxt}`])
       if (summary.triggerStats && typeof summary.triggerStats === 'object') {
@@ -3041,16 +3037,25 @@ function nmpSwitch(h, options) {
       style: {
         position: 'absolute',
         top: '3px',
-        left: checked ? '21px' : '3px',
+        insetInlineStart: checked ? '21px' : '3px',
         width: '16px',
         height: '16px',
         borderRadius: '50%',
         background: '#ffffff',
         boxShadow: '0 1px 2px rgba(0, 0, 0, 0.2)',
-        transition: 'left 120ms ease',
+        transition: 'inset-inline-start 120ms ease',
       },
     }),
   )
+}
+
+/** Authoritative show-rate percentage (0-100, 1 decimal) or null when indeterminate. */
+function nmpComputeShowRate(summary) {
+  if (!summary || typeof summary !== 'object') return null
+  if (typeof summary.showRate === 'number' && Number.isFinite(summary.showRate)) return summary.showRate
+  const req = Number(summary.requests) || 0
+  const shown = Number(summary.shown) || 0
+  return req > 0 && shown <= req ? Math.round((shown / req) * 1000) / 10 : null
 }
 
 /** The Host's error text for a failed save, or a readable stand-in. */

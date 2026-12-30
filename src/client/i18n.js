@@ -121,11 +121,13 @@ function nmpPlainOf(id, seen) {
   if (raw && typeof raw.__packed === 'string') {
     let seed = ''
     if (raw.__p) {
-      const nextSeen = seen ? { ...seen, [id]: 1 } : { [id]: 1 }
+      const nextSeen = Object.create(null)
+      if (seen) Object.assign(nextSeen, seen)
+      nextSeen[id] = 1
       seed = nmpPlainOf(raw.__p, nextSeen)
     }
     const plain = raw.__lz ? nmpUnpackLzAll(raw.__packed, raw.__l1 === 1, seed) : raw.__packed
-    if (NMP_PARENT_LOCALES[id]) NMP_PLAIN_CACHE[id] = plain
+    if (Object.hasOwn(NMP_PARENT_LOCALES, id)) NMP_PLAIN_CACHE[id] = plain
     return plain
   }
   return undefined

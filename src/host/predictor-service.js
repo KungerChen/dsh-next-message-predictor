@@ -105,11 +105,14 @@ export const FIXED_TEST_PROVIDER = 'fixed-test'
 const BARE_ACK_HABIT_RE = /^(?:好的|好吧|可以|行|收到|明白|了解|嗯|嗯嗯|ok|okay|yes|yeah|yep|sure|got it|roger)[。．.！!～~]*$/iu
 const NEG_POLARITY_RE = /(?:不要|先别|别|暂不|禁止|不得|不准|\b(?:don['’]?t|do\s+not|never|not|skip|avoid)\b)/iu
 const LEAD_VERB_SYNONYMS = {
-  跑: 'run', run: 'run',
-  看: 'check', check: 'check',
+  跑: 'run', 重跑: 'run', run: 'run',
+  看: 'check', 看看: 'check', check: 'check',
   修: 'fix', 改: 'fix', fix: 'fix', repair: 'fix',
   查: 'debug', 排查: 'debug', 分析: 'debug', debug: 'debug', investigate: 'debug', inspect: 'debug', trace: 'debug',
   加: 'add', 补: 'add', 补充: 'add', 添加: 'add', add: 'add', write: 'add',
+  删: 'delete', 删除: 'delete', delete: 'delete',
+  重构: 'refactor', refactor: 'refactor',
+  回滚: 'rollback', rollback: 'rollback',
   解释: 'explain', 说明: 'explain', explain: 'explain',
   总结: 'summarize', summarize: 'summarize',
   对比: 'compare', compare: 'compare',
@@ -453,48 +456,54 @@ export function createPredictorService(options) {
         unindexCacheKey(key)
       }
     }
-    const offeredDeletes = []
-    const offeredUpdates = []
-    for (const [turnKey, raw] of offeredTexts.entries()) {
-      if (!Array.isArray(raw)) {
-        offeredDeletes.push(turnKey)
-        continue
+    for (const [turnKey, raw] of offeredTexts) {
+      if (!Array.isArray(raw)) { offeredTexts.delete(turnKey); continue }
+      let firstBad = -1
+      for (let i = 0; i < raw.length; i += 1) {
+        const e = raw[i]
+        if (!e || typeof e.expiresAt !== 'number' || e.expiresAt <= ts || (e.suggestionId && !offerStillValid(e.suggestionId))) { firstBad = i; break }
       }
-      const kept = raw.filter((e) => e && typeof e.expiresAt === 'number' && e.expiresAt > ts && (!e.suggestionId || offerStillValid(e.suggestionId)))
-      if (kept.length === 0) offeredDeletes.push(turnKey)
-      else if (kept.length !== raw.length) offeredUpdates.push([turnKey, kept])
+      if (firstBad >= 0) {
+        const kept = raw.slice(0, firstBad)
+        for (let i = firstBad + 1; i < raw.length; i += 1) {
+          const e = raw[i]
+          if (e && typeof e.expiresAt === 'number' && e.expiresAt > ts && (!e.suggestionId || offerStillValid(e.suggestionId))) kept.push(e)
+        }
+        if (kept.length === 0) offeredTexts.delete(turnKey)
+        else offeredTexts.set(turnKey, kept)
+      }
     }
-    for (const turnKey of offeredDeletes) offeredTexts.delete(turnKey)
-    for (const [turnKey, kept] of offeredUpdates) offeredTexts.set(turnKey, kept)
-    for (const [id] of offerMetaById.entries()) {
+    for (const [id] of offerMetaById) {
       if (!offerStillValid(id)) offerMetaById.delete(id)
     }
-    for (const [id] of offerTextById.entries()) {
+    for (const [id] of offerTextById) {
       if (!offerStillValid(id)) offerTextById.delete(id)
     }
     for (const [sid, entry] of prewarmCache) {
       if (entry.expiresAt <= ts) prewarmCache.delete(sid)
     }
     const dismissCutoff = ts - DISMISS_MEMORY_TTL_MS
-    const dismissDeletes = []
-    const dismissUpdates = []
-    for (const [sid, list] of recentDismissedKeysBySession.entries()) {
-      if (!Array.isArray(list)) {
-        dismissDeletes.push(sid)
-        continue
+    for (const [sid, list] of recentDismissedKeysBySession) {
+      if (!Array.isArray(list)) { recentDismissedKeysBySession.delete(sid); continue }
+      let firstBad = -1
+      for (let i = 0; i < list.length; i += 1) {
+        const e = list[i]
+        if (!e || typeof e.key !== 'string' || typeof e.at !== 'number' || e.at <= dismissCutoff) { firstBad = i; break }
       }
-      const kept = list.filter((e) => e && typeof e.key === 'string' && typeof e.at === 'number' && e.at > dismissCutoff)
-      if (kept.length === 0) dismissDeletes.push(sid)
-      else if (kept.length !== list.length) dismissUpdates.push([sid, kept])
+      if (firstBad >= 0) {
+        const kept = list.slice(0, firstBad)
+        for (let i = firstBad + 1; i < list.length; i += 1) {
+          const e = list[i]
+          if (e && typeof e.key === 'string' && typeof e.at === 'number' && e.at > dismissCutoff) kept.push(e)
+        }
+        if (kept.length === 0) recentDismissedKeysBySession.delete(sid)
+        else recentDismissedKeysBySession.set(sid, kept)
+      }
     }
-    for (const sid of dismissDeletes) recentDismissedKeysBySession.delete(sid)
-    for (const [sid, kept] of dismissUpdates) recentDismissedKeysBySession.set(sid, kept)
     const affinityCutoff = ts - AFFINITY_TTL_MS
-    const affinityDeletes = []
-    for (const [ak, entry] of recentAcceptedByHash.entries()) {
-      if (!entry || typeof entry.at !== 'number' || entry.at <= affinityCutoff) affinityDeletes.push(ak)
+    for (const [ak, entry] of recentAcceptedByHash) {
+      if (!entry || typeof entry.at !== 'number' || entry.at <= affinityCutoff) recentAcceptedByHash.delete(ak)
     }
-    for (const ak of affinityDeletes) recentAcceptedByHash.delete(ak)
   }
 
   function ensureIdleSweep() {
@@ -799,36 +808,41 @@ export function createPredictorService(options) {
     if (resultCache.size === 0 || anchor == null) return undefined
     const bucket = cachedKeysByAnchor.get(anchorIndexKey(anchor))
     if (bucket === undefined) return undefined
+    const nowMs = now()
     const pauseRev = String(snap?.pauseRevision ?? 0)
     const turnRev = String(snap?.turnRevision ?? 0)
     const revStr = String(revision)
     const curMode = providerMode(effective.config)
     const curStrat = activeStrategy(effective.config)
     const curMp = curStrat.mainPrefixEnabled ? 'mp1' : 'mp0'
-    const keyMatchesCurrent = (key) => {
+    const curTf = String(curStrat.turnFactsMode)
+    const curTs = String(curStrat.trimStrategy)
+    const curMax = String(curStrat.maxPromptChars)
+    const curPv = String(curStrat.promptVariant)
+    const parseMatch = (key) => {
       const parts = key.split('\u0000')
       const len = parts.length
-      if (len < 16) return false
+      if (len < 16) return null
       return (
         parts[len - 2] === turnRev &&
         parts[len - 3] === pauseRev &&
         parts[len - 4] === curMode &&
         parts[len - 5] === curMp &&
-        parts[len - 6] === String(curStrat.turnFactsMode) &&
-        parts[len - 7] === String(curStrat.trimStrategy) &&
-        parts[len - 8] === String(curStrat.maxPromptChars) &&
-        parts[len - 9] === String(curStrat.promptVariant) &&
+        parts[len - 6] === curTf &&
+        parts[len - 7] === curTs &&
+        parts[len - 8] === curMax &&
+        parts[len - 9] === curPv &&
         parts[len - 10] === PROMPT_VERSION &&
         parts[len - 11] === revStr
-      )
+      ) ? parts : null
     }
     let bestManual = undefined
     let bestManualAttempt = -1
     for (const key of bucket.manualKeys) {
       const found = cachedOffer(key)
-      if (found === undefined || found.kind !== RESULT_OFFER || found.expiresAt <= now()) continue
-      if (!keyMatchesCurrent(key)) continue
-      const parts = key.split('\u0000')
+      if (found === undefined || found.kind !== RESULT_OFFER || found.expiresAt <= nowMs) continue
+      const parts = parseMatch(key)
+      if (parts === null) continue
       const attemptPart = parts[5] ?? ''
       const attemptNum = attemptPart.length === 2 && attemptPart[0] === 'r' ? Number(attemptPart[1]) : 0
       if (Number.isInteger(attemptNum) && attemptNum >= bestManualAttempt) {
@@ -839,7 +853,7 @@ export function createPredictorService(options) {
     if (bestManual !== undefined) return { offer: bestManual, trigger: 'manual' }
     if (allowAuto && bucket.autoKey !== '') {
       const autoFound = cachedOffer(bucket.autoKey)
-      if (autoFound !== undefined && autoFound.kind === RESULT_OFFER && autoFound.expiresAt > now() && keyMatchesCurrent(bucket.autoKey)) {
+      if (autoFound !== undefined && autoFound.kind === RESULT_OFFER && autoFound.expiresAt > nowMs && parseMatch(bucket.autoKey) !== null) {
         return { offer: autoFound, trigger: 'auto' }
       }
     }
@@ -1116,7 +1130,8 @@ export function createPredictorService(options) {
     }
     const reservedCount = hasStrongPhase ? Math.min(2, instantCandidates.length + macroList.length) : (macroList.length > 0 ? 1 : 0)
     const userBudget = Math.max(1, LOCAL_PHRASES_MAX - reservedCount)
-    for (const text of macroList) add(text, SOURCE_CONTEXT)
+    const macroCap = Math.min(2, macroList.length)
+    for (let mi = 0; mi < macroCap; mi += 1) add(macroList[mi], SOURCE_CONTEXT)
     let userAdded = 0
     for (const text of habitOut) {
       if (userAdded >= userBudget) break
@@ -1131,6 +1146,7 @@ export function createPredictorService(options) {
       if (out.length > prevLen) userAdded += 1
     }
     for (const text of instantCandidates) add(text, SOURCE_CONTEXT)
+    for (let mi = macroCap; mi < macroList.length; mi += 1) add(macroList[mi], SOURCE_CONTEXT)
     for (const text of habitOut) add(text, SOURCE_HABIT)
     for (const text of regularPinned) add(text, SOURCE_PINNED)
     return out
@@ -1908,18 +1924,20 @@ export function createPredictorService(options) {
           targets.add(m[0].trim().toLowerCase())
         }
         for (const m of unbackticked.matchAll(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/gu)) targets.add(m[0].toLowerCase())
-        for (const m of unbackticked.matchAll(/\b[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml)\b/giu)) targets.add(m[0].toLowerCase())
+        for (const m of unbackticked.matchAll(/\b[A-Za-z0-9_.-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|json|mdx?|css|scss|html|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt|rst|txt)\b/giu)) targets.add(m[0].toLowerCase())
         const discTokens = new Set([
-          ...(trimmed.toLowerCase().match(/(?:\d+|\b(?:test|lint|check|build|diff|status|log|commit|push|fix|run|add|remove)\b)/giu) ?? []),
+          ...(trimmed.toLowerCase().match(/(?:\d+|\b(?:test|lint|check|build|diff|status|log|commit|push|fix|run|add|remove|revert|rollback|rebase|pull|merge|deploy|release|typecheck|format|refactor|rename|delete|drop|install|upgrade|explain|summarize|compare|review|debug|inspect|retry|restart|split|extract)\b)/giu) ?? []),
+          ...(trimmed.match(/(?:权限|超时|端口|限流|类型|构建|测试|冲突|文档|配置)/gu) ?? []),
           ...(trimmed.match(/\b[A-Z]{2,8}\b/gu) ?? []).map((s) => s.toLowerCase()),
           ...(trimmed.match(/(?:(?:option|approach|plan|方案|选项)\s*[A-Da-d]\b|(?<![A-Za-z])[A-D](?![A-Za-z]))/gu) ?? []).map((s) => s.toLowerCase().replace(/\s+/gu, '')),
         ])
         const stripped = unbackticked
           .replace(/\b(?:npm|pnpm|yarn|bun|npx|pytest|cargo|go|git|node)\s+(?:run\s+)?[a-z0-9_.:/-]+(?:\s+[a-z0-9_.:/-]+)?/giu, ' ')
           .replace(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/gu, ' ')
-          .replace(/\b[A-Za-z0-9_.-]+\.(?:[cm]?js|tsx?|py|go|rs|java|json|md|css|html|ya?ml)\b/giu, ' ')
-          .replace(/^(?:(?:请|帮我|麻烦|先|再)+|\b(?:please|can\s+you|could\s+you|let['’]?s)\s+)/iu, '')
-          .replace(/(?:一下|(?<=[看查跑试测改修发提推删等问写读做补核])下|(?<![下每这那哪])个|吧)(?=[\u4e00-\u9fff\s]|$)/gu, '')
+          .replace(/\b[A-Za-z0-9_.-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|json|mdx?|css|scss|html|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt|rst|txt)\b/giu, ' ')
+          .replace(/^(?:(?:请|帮我|麻烦|先|再)+|\b(?:please|can\s+you|could\s+you|help\s+me|let['’]?s|just|try\s+to|go\s+ahead\s+and)\s+)/iu, '')
+          .replace(/(?:顺便|顺手|试着|尝试)/gu, '')
+          .replace(/(?:一下|(?<=[看查跑试测改修发提推删等问写读做补核])下|(?<![下每这那哪])个|吧|[了啊呀呢哦哈嘛]+$)(?=[\u4e00-\u9fff\s]|$)/gu, '')
           .trim()
         const normalizedStripped = stripped
           .replace(/^(?:运行|执行)/u, '跑')
@@ -1927,7 +1945,10 @@ export function createPredictorService(options) {
           .replace(/^修复/u, '修')
           .replace(/^execute\b/iu, 'run')
           .replace(/^(?:inspect|view)\b/iu, 'check')
-        const rawLead = (/^(?:[\u4e00-\u9fff]|[A-Za-z]{2,12})/u.exec(normalizedStripped)?.[0] ?? '').toLowerCase()
+        const rawLead2 = /^[\u4e00-\u9fff]{2}/u.exec(normalizedStripped)?.[0] ?? ''
+        const rawLead = (rawLead2 !== '' && LEAD_VERB_SYNONYMS[rawLead2] !== undefined)
+          ? rawLead2
+          : (/^(?:[\u4e00-\u9fff]|[A-Za-z]{2,12})/u.exec(normalizedStripped)?.[0] ?? '').toLowerCase()
         const leadVerb = LEAD_VERB_SYNONYMS[rawLead] ?? rawLead
         const chars = Array.from(normalizePhraseKey(normalizedStripped || trimmed))
         const bigrams = new Set()

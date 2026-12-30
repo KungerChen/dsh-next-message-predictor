@@ -360,12 +360,12 @@ function escapeTranscriptBody(raw) {
     .replace(INVISIBLE_UNICODE_RE, '')
     .replace(/\r\n?/gu, '\n')
     .replace(/([\v\f\u0085\u2028\u2029]+)/gu, '\n')
-    .replace(/<\|[^|]*\|>|<｜[^｜]*｜>|<<\/?SYS>>/gu, '［delim］')
+    .replace(/<\|[^|]*\|>|<｜[^｜]*｜>|＜｜[^｜]*｜＞|<<\/?SYS>>|<(?:start|end)_of_turn>|<!\[CDATA\[|<!--/gu, '［delim］')
     .replace(/\[\/?INST\]/giu, '［inst］')
-    .replace(/^([ \t\u00A0\u3000]*#{1,6}[ \t]+)(System|Assistant|Developer|User|Tool|用户|助手|系统)\b/gimu, '$1〔$2〕')
-    .replace(/^([ \t\u00A0\u3000>#*+-]*(?:\d+[.)、]\s*)?(?:[*_`]+)?)[[［][\s\u00A0\u3000]*(User|Assistant|System|Developer|Tool|用户|助手|系统)[\s\u00A0\u3000]*[\]］]/gimu, '$1［$2］')
-    .replace(/^([ \t\u00A0\u3000>#*+-]*(?:\d+[.)、]\s*)?(?:[*_`]+)?)(Turn[\s\u00A0\u3000]+facts|回合事实|(?:System|Assistant|Developer|User|Tool|用户|助手|系统)(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55\uFE13\u02D0\uA789\u2236]|Note(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55\uFE13\u02D0\uA789\u2236]|补充(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55\uFE13\u02D0\uA789\u2236])/gimu, '$1〔$2〕')
-    .replace(/<\s*\/?\s*(?:next_user_message_prediction|system|assistant|user|developer|tool_call|tool_result|function_calls|invoke|thinking|reasoning|instructions|prompt|rules)\b[^>]*>/giu, '［nmp-tag］')
+    .replace(/^([ \t\u00A0\u3000]*#{1,6}[ \t]+)(System|Assistant|Developer|User|Tool|Human|用户|助手|系统)\b/gimu, '$1〔$2〕')
+    .replace(/^([ \t\u00A0\u3000>#*+-]*(?:\d+[.)、]\s*)?(?:[*_`]+)?)[[［][\s\u00A0\u3000]*(User|Assistant|System|Developer|Tool|Human|用户|助手|系统)[\s\u00A0\u3000]*[\]］]/gimu, '$1［$2］')
+    .replace(/^([ \t\u00A0\u3000>#*+-]*(?:\d+[.)、]\s*)?(?:[*_`]+)?)(Turn[\s\u00A0\u3000]+facts|回合事实|(?:System|Assistant|Developer|User|Tool|Human|用户|助手|系统)(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55\uFE13\u02D0\uA789\u2236]|Note(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55\uFE13\u02D0\uA789\u2236]|补充(?:[*_`]+)?[\s\u00A0\u3000]*[:：\uFE55\uFE13\u02D0\uA789\u2236])/gimu, '$1〔$2〕')
+    .replace(/[<＜]\s*\/?\s*(?:next_user_message_prediction|system|assistant|user|developer|tool_call|tool_result|function_calls|invoke|thinking|reasoning|instructions|prompt|rules)\b[^>＞]*[>＞]/giu, '［nmp-tag］')
 }
 
 export function buildPredictionInput(messages, options) {

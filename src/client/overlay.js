@@ -582,15 +582,21 @@ export function createOverlayComponent(react, runtime, t) {
         ? useSessionStatus((map) => (map === undefined || map === null ? undefined : map.get(sessionId)?.pendingInteraction))
         : undefined
     const assist = useStore(react, runtime.assistStore)
+    const prevCandidatesLenRef = useRef(0)
     useEffect(() => {
-      if (!deckOpen || assist.candidates.length < 2) {
+      const curLen = assist.candidates.length
+      const droppedFromMulti = prevCandidatesLenRef.current >= 2 && curLen < 2
+      prevCandidatesLenRef.current = curLen
+      if (!deckOpen || curLen < 2) {
         if (deckOpen && deckFilterFocused) {
           const ae = document.activeElement
           if (!ae || ae === document.body || !ae.isConnected) {
             findInput(findCard(anchorRef.current))?.focus?.()
           }
         }
-        if (deckOpen && assist.candidates.length < 2) setDeckOpen(false)
+        if (deckOpen && (curLen === 0 || (droppedFromMulti && fullPreviewRef.current !== false))) {
+          setDeckOpen(false)
+        }
         setDeckFilter('')
         setDeckFilterFocused(false)
       }
@@ -2632,7 +2638,8 @@ export function createOverlayComponent(react, runtime, t) {
                     flex: 1,
                     minWidth: 0,
                     textAlign: 'start',
-                    padding: '6px 6px 6px 8px',
+                    paddingBlock: '6px',
+                    paddingInline: '8px 6px',
                     border: 'none',
                     background: 'transparent',
                     color: active ? NMP_CSS_FG1 : NMP_CSS_FG2,

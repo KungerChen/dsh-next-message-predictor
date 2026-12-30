@@ -146,19 +146,35 @@ export function buildInstantCandidates(input) {
       rawProposals.push(lang === 'en' ? 'Try an alternative without that permission' : '换个不需要该权限的方案')
     } else if (isTimedOut && !entities.error) {
       rawProposals.push(lang === 'en' ? 'Check why the command timed out' : '排查命令超时的原因')
-    } else if (errClass === 'type' && !entities.error) {
-      rawProposals.push(lang === 'en' ? (codeRestricted ? 'Analyze the type errors' : 'Fix the type errors') : (codeRestricted ? '排查类型报错原因' : '修复类型报错'))
     } else if (entities.error) {
       if (/^HTTP-429$/iu.test(entities.error)) {
         rawProposals.push(lang === 'en' ? 'Check rate limits and retry with backoff' : '排查限流原因并加退避重试')
       } else if (/^HTTP-5\d{2}$/iu.test(entities.error)) {
         rawProposals.push(lang === 'en' ? `Check upstream service for \`${entities.error}\`` : `排查 \`${entities.error}\` 服务端异常`)
+      } else if (/^HTTP-401$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check auth credentials or token expiration' : '检查鉴权凭据或令牌是否过期')
+      } else if (/^HTTP-403$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check access permissions for this endpoint' : '检查该接口的访问权限')
+      } else if (/^HTTP-404$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check the request path or resource URL' : '检查请求路径或资源地址是否存在')
       } else if (/^EADDRINUSE$/iu.test(entities.error)) {
         rawProposals.push(lang === 'en' ? 'Check which process occupies the port' : '排查哪个进程占用了端口')
       } else if (/^(?:ECONNREFUSED|ETIMEDOUT)$/iu.test(entities.error)) {
         rawProposals.push(lang === 'en' ? `Check connectivity for \`${entities.error}\`` : `排查网络连接或超时（\`${entities.error}\`）`)
       } else if (/^ENOENT$/iu.test(entities.error)) {
         rawProposals.push(lang === 'en' ? 'Check the missing file or path' : '检查缺失的文件或路径')
+      } else if (/^(?:EACCES|EPERM)$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? `Check file or directory permissions (\`${entities.error}\`)` : `排查文件或目录权限（\`${entities.error}\`）`)
+      } else if (/^EBUSY$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check which process is locking the file' : '检查哪个进程占用了该文件或资源')
+      } else if (/^(?:ERR_MODULE_NOT_FOUND|ModuleNotFoundError)$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check missing dependency or import path' : '检查缺失的依赖或导入路径')
+      } else if (/^ERESOLVE$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check peer dependency conflicts' : '排查 peer dependency 冲突')
+      } else if (/^EPIPE$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check why the downstream process exited early' : '检查管道中断或下游进程提前退出原因')
+      } else if (/^(?:ELIFECYCLE|ERR_PNPM_)/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? `Check which script step failed (\`${entities.error}\`)` : `排查脚本执行失败的具体步骤（\`${entities.error}\`）`)
       } else if (/^non-fast-forward$/iu.test(entities.error)) {
         rawProposals.push(lang === 'en' ? 'Check git status and pull/rebase before pushing' : '先看 git status，拉取或变基后再决定')
       } else if (codeRestricted) {
