@@ -1609,7 +1609,7 @@ export function createOverlayComponent(react, runtime, t) {
 
     useEffect(() => {
       setHoverChunkIdx(-1)
-    }, [assist.candidateIndex])
+    }, [assist.candidateIndex, assist.matchedPrefix])
 
     // Keep the keyboard-selected item scrolled into view inside the Candidate Deck Popover.
     useEffect(() => {
@@ -2252,7 +2252,7 @@ export function createOverlayComponent(react, runtime, t) {
         }, lastAnnouncedRef.current.text)
       : null
 
-    const retryableNotice = notice.kind === 'none' && ['timeout', 'transport', 'busy', 'stream-failed'].includes(notice.reason)
+    const retryableNotice = isRetryableNoticeReason
     const noticeNode = showNotice
       ? h(
           'div',
@@ -2396,8 +2396,10 @@ export function createOverlayComponent(react, runtime, t) {
                 deckScrollbarCleanupRef.current?.()
                 deckScrollbarCleanupRef.current = null
                 deckScrollbarDragRef.current = false
-                const input = findInput(findCard(anchorRef.current))
-                if (input && !editorHasFocus(input)) input.focus?.()
+                if (!deckFilterFocused && !deckRef.current?.contains?.(document.activeElement)) {
+                  const input = findInput(findCard(anchorRef.current))
+                  if (input && !editorHasFocus(input)) input.focus?.()
+                }
               }
             },
             style: {
@@ -2439,6 +2441,7 @@ export function createOverlayComponent(react, runtime, t) {
               onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
               onClick: (event) => {
                 event.stopPropagation()
+                findInput(findCard(anchorRef.current))?.focus?.()
                 setDeckOpen(false)
                 setDeckFilter('')
                 runtime.predictNow({ intent: intentId })
@@ -2518,7 +2521,16 @@ export function createOverlayComponent(react, runtime, t) {
                   return
                 }
                 if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
-                  if (rows.length === 0) return
+                  if (rows.length === 0) {
+                    if (event.key === 'Tab') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      findInput(findCard(anchorRef.current))?.focus?.()
+                      setDeckOpen(false)
+                      setDeckFilter('')
+                    }
+                    return
+                  }
                   event.preventDefault()
                   event.stopPropagation()
                   const targetIdx = rows.includes(assist.candidateIndex) ? assist.candidateIndex : rows[0]
@@ -2689,6 +2701,7 @@ export function createOverlayComponent(react, runtime, t) {
                         onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
                         onClick: (event) => {
                           event.stopPropagation()
+                          findInput(findCard(anchorRef.current))?.focus?.()
                           setDeckOpen(false)
                           setDeckFilter('')
                           void runtime.pinSuggestion?.(candText)
@@ -2751,7 +2764,7 @@ export function createOverlayComponent(react, runtime, t) {
               color: NMP_CSS_FG3,
               userSelect: 'none',
             },
-          }, `↑↓ · 1–9 · Enter/Tab${sendOnTab ? ` (${t('ghost.adopt')})` : ''}${isContinuation ? '' : ' · Del'} · Esc · ${partialShortcutLabel}`),
+          }, `↑↓${assist.candidates.length > 1 ? ' · 1–9' : ''} · Enter/Tab${sendOnTab ? ` (${t('ghost.adopt')})` : ''}${isContinuation || assist.candidates.length <= 1 ? '' : ' · Del'} · Esc · ${partialShortcutLabel}`),
         )
       : null
 
@@ -2833,9 +2846,10 @@ export function createOverlayComponent(react, runtime, t) {
               style: {
                 position: 'absolute',
                 top: `${geometry.top}px`,
-                // Right edge of the editor's text area, whatever the label's width.
-                left: `${geometry.left + geometry.width}px`,
-                transform: 'translateX(-100%)',
+                // Logical inline-end edge of the editor's text area (respects RTL).
+                ...(geometry.direction === 'rtl'
+                  ? { left: `${geometry.left}px` }
+                  : { left: `${geometry.left + geometry.width}px`, transform: 'translateX(-100%)' }),
                 pointerEvents: 'auto',
                 border: NMP_BD1,
                 borderRadius: '6px',

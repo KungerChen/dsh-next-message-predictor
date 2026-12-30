@@ -107,12 +107,18 @@ const NEG_POLARITY_RE = /(?:不要|先别|别|暂不|禁止|不得|不准|\b(?:d
 const LEAD_VERB_SYNONYMS = {
   跑: 'run', 重跑: 'run', run: 'run',
   看: 'check', 看看: 'check', check: 'check',
-  修: 'fix', 改: 'fix', fix: 'fix', repair: 'fix',
-  查: 'debug', 排查: 'debug', 分析: 'debug', debug: 'debug', investigate: 'debug', inspect: 'debug', trace: 'debug',
+  修: 'fix', 改: 'fix', 更新: 'fix', 修改: 'fix', fix: 'fix', repair: 'fix', update: 'fix', modify: 'fix', edit: 'fix',
+  查: 'debug', 排查: 'debug', 分析: 'debug', debug: 'debug', investigate: 'debug', trace: 'debug',
   加: 'add', 补: 'add', 补充: 'add', 添加: 'add', add: 'add', write: 'add',
   删: 'delete', 删除: 'delete', delete: 'delete',
   重构: 'refactor', refactor: 'refactor',
-  回滚: 'rollback', rollback: 'rollback',
+  拆: 'split', 拆分: 'split', 抽离: 'split', split: 'split', extract: 'split',
+  优化: 'optimize', optimize: 'optimize', improve: 'optimize',
+  回滚: 'rollback', 回退: 'rollback', 撤销: 'rollback', rollback: 'rollback', revert: 'rollback', undo: 'rollback',
+  整理: 'draft', 梳理: 'draft', draft: 'draft',
+  核对: 'confirm', 确认: 'confirm', confirm: 'confirm',
+  重试: 'retry', retry: 'retry',
+  显示: 'show', 展示: 'show', show: 'show',
   解释: 'explain', 说明: 'explain', explain: 'explain',
   总结: 'summarize', summarize: 'summarize',
   对比: 'compare', compare: 'compare',
@@ -122,9 +128,9 @@ const ENTITY_STOP = new Set(['for', 'all', 'set', 'get', 'new', 'let', 'var', 'c
 const BARE_GENERIC_RE = /^(?:继续|继续吧|继续做|继续执行|继续推进|往下做|往下走|下一步|按这个来|好的[，,\s]*继续|继续下一步|continue|go on|keep going|next|ok[,\s]+continue|looks?\s+good|sounds?\s+good|go\s+ahead|do\s+it|carry\s+on|yes[,\s]+go\s+ahead|proceed)[。．.!！]*$/iu
 
 function intentBucketOf(text) {
+  if (/(?:为什么|原因|解释|分析|说明|梳理|总结|排查|风险|对比|\b(?:why|explain|how|compare|debug|trace|analyze|summarize|inspect)\b|[？?]$)/iu.test(text)) return 'inspect'
   if (/(?:测试|回归|验证|检查|\b(?:test|check|lint|verify|diff)\b)/iu.test(text)) return 'verify'
-  if (/(?:为什么|原因|解释|排查|风险|对比|\b(?:why|explain|how|compare|debug|trace)\b|[？?]$)/iu.test(text)) return 'inspect'
-  if (/(?:修复|修改|实现|添加|补充|重构|继续|\b(?:fix|edit|add|update|refactor|continue)\b)/iu.test(text)) return 'action'
+  if (/(?:修复|修改|实现|添加|补充|重构|继续|推进|下一步|处理|\b(?:fix|edit|add|update|refactor|continue|proceed|next)\b)/iu.test(text)) return 'action'
   return 'other'
 }
 
@@ -508,7 +514,7 @@ export function createPredictorService(options) {
 
   function ensureIdleSweep() {
     if (disposed || idleSweepTimer !== undefined) return
-    if (resultCache.size === 0 && offeredTexts.size === 0 && requestMemory.size === 0 && offerMetaById.size === 0 && prewarmCache.size === 0) return
+    if (resultCache.size === 0 && offeredTexts.size === 0 && requestMemory.size === 0 && offerMetaById.size === 0 && prewarmCache.size === 0 && offerTextById.size === 0 && recentDismissedKeysBySession.size === 0 && recentAcceptedByHash.size === 0) return
     idleSweepTimer = setTimeout(() => {
       idleSweepTimer = undefined
       if (disposed) return
@@ -565,6 +571,7 @@ export function createPredictorService(options) {
       : config
     const record = {
       sessionId,
+      branchEpoch: anchor.branchEpoch,
       turnId: anchor.turnId,
       completedEventSeq: anchor.completedEventSeq,
       revision: rev,
@@ -970,7 +977,7 @@ export function createPredictorService(options) {
     const errClass = ctx.contextEntities?.errorClass ?? ''
     const hasConflictPhase = detectConflictPhase(finalAssistantText)
     const openLoopNormLocal = typeof ctx.openLoopTarget === 'string' && ctx.openLoopTarget.trim() !== '' ? normalizePhraseKey(ctx.openLoopTarget) : ''
-    const hasStrongPhase = hasError || needsTest || hasConflictPhase || ctx.assistantAskingHighImpact === true || (ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true)
+    const hasStrongPhase = hasError || (needsTest && ctx.turnStats?.docsOnlyEdit !== true) || hasConflictPhase || ctx.assistantAskingHighImpact === true || (ctx.assistantAskingChoice === true && ctx.userAlreadyChose !== true)
     const habitOut = []
     if (config.habitSuggestions === true) {
       let habits = []
@@ -1122,7 +1129,11 @@ export function createPredictorService(options) {
     const regularPinned = rankedPinned.filter((t) => !macroExpandedTexts.has(t))
     const reqIntentLocal = typeof request?.intent === 'string' ? request.intent : ''
     if (reqIntentLocal !== '') {
-      const sortByIntent = (arr) => arr.sort((a, b) => intentScoreDelta(reqIntentLocal, b, BARE_GENERIC_RE.test(String(b).trim())) - intentScoreDelta(reqIntentLocal, a, BARE_GENERIC_RE.test(String(a).trim())))
+      const sortByIntent = (arr) => arr.sort((a, b) => {
+        const bT = String(b).trim()
+        const aT = String(a).trim()
+        return intentScoreDelta(reqIntentLocal, b, BARE_GENERIC_RE.test(bT) || BARE_ACK_HABIT_RE.test(bT)) - intentScoreDelta(reqIntentLocal, a, BARE_GENERIC_RE.test(aT) || BARE_ACK_HABIT_RE.test(aT))
+      })
       if (instantCandidates.length > 1) sortByIntent(instantCandidates)
       if (macroList.length > 1) sortByIntent(macroList)
       if (habitOut.length > 1) sortByIntent(habitOut)
@@ -1130,7 +1141,7 @@ export function createPredictorService(options) {
     }
     const reservedCount = hasStrongPhase ? Math.min(2, instantCandidates.length + macroList.length) : (macroList.length > 0 ? 1 : 0)
     const userBudget = Math.max(1, LOCAL_PHRASES_MAX - reservedCount)
-    const macroCap = Math.min(2, macroList.length)
+    const macroCap = hasStrongPhase && instantCandidates.length > 0 ? Math.min(1, macroList.length) : Math.min(2, macroList.length)
     for (let mi = 0; mi < macroCap; mi += 1) add(macroList[mi], SOURCE_CONTEXT)
     let userAdded = 0
     for (const text of habitOut) {
@@ -1270,7 +1281,8 @@ export function createPredictorService(options) {
     let prewarmHit = prewarmCache.get(request.anchor.sessionId) ?? null
     if (
       prewarmHit !== null &&
-      (prewarmHit.turnId !== request.anchor.turnId ||
+      (prewarmHit.branchEpoch !== request.anchor.branchEpoch ||
+        prewarmHit.turnId !== request.anchor.turnId ||
         prewarmHit.completedEventSeq !== request.anchor.completedEventSeq ||
         prewarmHit.strategyKey !== prewarmStrategyKey ||
         prewarmHit.expiresAt <= now())
@@ -1283,6 +1295,7 @@ export function createPredictorService(options) {
       const inflightPrewarm = prewarmInflight.get(request.anchor.sessionId)
       if (
         inflightPrewarm !== undefined &&
+        inflightPrewarm.branchEpoch === request.anchor.branchEpoch &&
         inflightPrewarm.turnId === request.anchor.turnId &&
         inflightPrewarm.completedEventSeq === request.anchor.completedEventSeq &&
         inflightPrewarm.strategyKey === prewarmStrategyKey
@@ -1797,7 +1810,7 @@ export function createPredictorService(options) {
     // independent of staleReason(), waiter exits, or whether a suggestionId is produced (R39, R40).
     if (!neverDispatched && results !== null && typeof results.recordCall === 'function') {
       try {
-        void results.recordCall({
+        void Promise.resolve(results.recordCall({
           callId,
           turnKey: turnKeyFor(request),
           trigger: request.trigger,
@@ -1808,7 +1821,7 @@ export function createPredictorService(options) {
           latencyMs: elapsedMs,
           usage: outcome.usage ?? null,
           partialUsage: outcome.partialUsage ?? null,
-        })
+        })).catch(() => {})
       } catch {
         /* 统计记录失败不影响主路径 */
       }
@@ -1945,6 +1958,9 @@ export function createPredictorService(options) {
           .replace(/^修复/u, '修')
           .replace(/^execute\b/iu, 'run')
           .replace(/^(?:inspect|view)\b/iu, 'check')
+          .replace(/\b(?:the|a|an)\b/giu, ' ')
+          .replace(/[ \t]+/gu, ' ')
+          .trim()
         const rawLead2 = /^[\u4e00-\u9fff]{2}/u.exec(normalizedStripped)?.[0] ?? ''
         const rawLead = (rawLead2 !== '' && LEAD_VERB_SYNONYMS[rawLead2] !== undefined)
           ? rawLead2
@@ -2170,7 +2186,7 @@ export function createPredictorService(options) {
       }
     }
     try {
-      void results.recordRequest({
+      void Promise.resolve(results.recordRequest({
         requestId: request.requestId,
         suggestionId,
         sessionId: request.anchor.sessionId,
@@ -2191,7 +2207,7 @@ export function createPredictorService(options) {
         latencyMs: meta?.latencyMs ?? Math.max(0, Date.now() - startedAt),
         usage: meta?.usage ?? undefined,
         suggestionGraphemes: isOffer && !fallback && typeof result.text === 'string' ? Array.from(result.text).length : undefined,
-      })
+      })).catch(() => {})
     } catch {
       /* 记录失败静默 */
     }
@@ -2208,6 +2224,9 @@ export function createPredictorService(options) {
     const request = validation.request
     const cacheOnly = raw?.cacheOnly === true
     const sessionId = request.anchor.sessionId
+    if (typeof adapter.sessionManageable === 'function' && adapter.sessionKnown?.(sessionId) === true && adapter.sessionManageable(sessionId) === false) {
+      return { status: 200, body: { ok: true, result: { kind: 'stale' } } }
+    }
     const turn = sessionTurnIdentity(request.anchor)
     const initialState = sessionState.snapshot(sessionId, turn)
     const expected = request.sessionVersion
@@ -2809,6 +2828,7 @@ export function createPredictorService(options) {
     const current = () => !disposed && !signal?.aborted && effective.config.enabled &&
       effective.config.sendOnTab && revision === expectedConfigRevision
     if (!current()) return refuse('session-state-changed')
+    if (typeof adapter.sessionManageable === 'function' && adapter.sessionManageable(sessionId) !== true) return refuse('send-unavailable')
     if (adapter.sendClaimAvailable?.() !== true) return refuse('send-unavailable')
     const offer = sessionState.sendableOffer(suggestionId, sessionId, sessionVersion, expectedConfigRevision)
     if (offer === null) return refuse('session-state-changed')

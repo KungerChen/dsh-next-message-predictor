@@ -528,7 +528,9 @@ export function createClientRuntime(options) {
   }
   const onStorage = (event) => {
     if (disposed || !event || typeof event !== 'object') return
-    if (event.storageArea && globalThis.localStorage && event.storageArea !== globalThis.localStorage) return
+    try {
+      if (event.storageArea && globalThis.localStorage && event.storageArea !== globalThis.localStorage) return
+    } catch { return }
     if (event.key === LOCAL_RECENCY_STORAGE_KEY) {
       if (event.newValue === null) localPhraseRecency.clear()
       else if (typeof event.newValue === 'string') mergeRecencyJson(event.newValue)
@@ -1485,7 +1487,7 @@ export function createClientRuntime(options) {
   function invalidateSessionWork(sessionId, wholeSession, state) {
     clearNotice()
     clearManualFallback(true)
-    const activeTurnKey = latestEnv !== null ? turnKeyOf(latestEnv) : ''
+    const activeTurnKey = latestEnv !== null && latestEnv.sessionId === sessionId ? turnKeyOf(latestEnv) : ''
     if (wholeSession) {
       completionArm = null
       pendingBySession.delete(sessionId)
@@ -1951,6 +1953,11 @@ export function createClientRuntime(options) {
           const currentEnv = latestEnv
           if (disposed || currentEnv === null) return
           if (!sameAnchor(currentEnv, env) || !semanticEmpty(currentEnv) || !eligibility(currentEnv).ok) {
+            const curRetry = assistStore.getSnapshot()
+            if (curRetry.status === 'offered' && curRetry.provisional === true && curRetry.turnKey === tkey) {
+              setAssist({ upgrading: false })
+              return
+            }
             endWithoutOffer({ ...INITIAL_ASSIST, status: 'failed', reason: 'transport', error: textOf(error), sessionId: env.sessionId })
             return
           }
@@ -2156,6 +2163,11 @@ export function createClientRuntime(options) {
         const currentEnv = latestEnv
         if (disposed || currentEnv === null) return
         if (!sameAnchor(currentEnv, env) || !semanticEmpty(currentEnv) || !eligibility(currentEnv).ok) {
+          const curBusy = assistStore.getSnapshot()
+          if (curBusy.status === 'offered' && curBusy.provisional === true && curBusy.turnKey === tkey) {
+            setAssist({ upgrading: false })
+            return
+          }
           endWithoutOffer({ ...INITIAL_ASSIST, status: 'unavailable', reason: result.reason, hintMs: result.retryAfterMs, sessionId: env.sessionId })
           return
         }
@@ -2929,6 +2941,14 @@ export function createClientRuntime(options) {
         }
         clearManualFallback(true)
         clearWork('idle')
+      } else if (
+        state.status === 'offered' &&
+        state.provisional === true &&
+        semanticEmpty(env) &&
+        sameAnchor(previous, env) &&
+        (state.matchedPrefix !== '' || state.offerDraftRev !== env.draftRev || state.contextRevision !== env.contextRevision)
+      ) {
+        setAssist({ matchedPrefix: '', offerDraftRev: env.draftRev, contextRevision: env.contextRevision })
       }
       return
     }

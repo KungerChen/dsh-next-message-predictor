@@ -160,7 +160,7 @@ test('Wave 25A/C: readStatus live diagnostics/capabilities/mainPrefixStatus upda
   const overlaySrc = readText('src/client/overlay.js')
   assert.match(overlaySrc, /'aria-haspopup': 'listbox'/u)
   assert.match(overlaySrc, /runtime\.canSteerManually\(\)/u)
-  assert.match(overlaySrc, /isContinuation \? '' : ' · Del'/u)
+  assert.match(overlaySrc, /isContinuation \|\| assist\.candidates\.length <= 1 \? '' : ' · Del'/u)
 
   const settingsSrc = readText('src/client/settings.js')
   assert.match(settingsSrc, /role: 'list'/u)

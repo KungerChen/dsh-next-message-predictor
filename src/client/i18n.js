@@ -72,7 +72,8 @@ function nmpUnpackLzAll(s, l1, seed = '') {
         const dist = ((code / 17) | 0) + 1
         const len = (code % 17) + 2
         const start = out.length - dist
-        for (let k = 0; k < len; k += 1) out += out[start + k]
+        if (dist >= len) out += out.slice(start, start + len)
+        else for (let k = 0; k < len; k += 1) out += out[start + k]
         i += 4
       }
     } else if (c === 3) {
@@ -80,21 +81,24 @@ function nmpUnpackLzAll(s, l1, seed = '') {
       const dist = ((code / 72) | 0) + 1
       const len = (code % 72) + 19
       const start = out.length - dist
-      for (let k = 0; k < len; k += 1) out += out[start + k]
+      if (dist >= len) out += out.slice(start, start + len)
+      else for (let k = 0; k < len; k += 1) out += out[start + k]
       i += 4
     } else if (c < 128 && S3[c] >= 0) {
       const code = (S3[c] * 122 + M[s.charCodeAt(i + 1)]) * 122 + M[s.charCodeAt(i + 2)]
       const dist = ((code / 17) | 0) + 1
       const len = (code % 17) + 2
       const start = out.length - dist
-      for (let k = 0; k < len; k += 1) out += out[start + k]
+      if (dist >= len) out += out.slice(start, start + len)
+      else for (let k = 0; k < len; k += 1) out += out[start + k]
       i += 3
     } else if (c < 128 && S2[c] >= 0) {
       const code = S2[c] * 122 + M[s.charCodeAt(i + 1)]
       const dist = ((code / 4) | 0) + 1
       const len = (code % 4) + (l1 ? 1 : 2)
       const start = out.length - dist
-      for (let k = 0; k < len; k += 1) out += out[start + k]
+      if (dist >= len) out += out.slice(start, start + len)
+      else for (let k = 0; k < len; k += 1) out += out[start + k]
       i += 2
     } else {
       out += s[i]
@@ -158,34 +162,13 @@ function nmpPeekLocaleKey(id, key) {
   if (cached !== undefined) return cached[key]
   const raw = NMP_RAW_DICTIONARIES[id]
   if (key === 'settings.nav' && typeof raw?.__nav === 'string') return raw.__nav
-  if (raw && typeof raw.__packed === 'string' && !raw.__lz && typeof __NMP_I18N_KEYS !== 'undefined') {
-    const idx = __NMP_I18N_KEYS.indexOf(key)
-    if (idx < 0) return undefined
-    const packed = raw.__packed
-    let pos = 0
-    for (let line = 0; line < idx; line += 1) {
-      const nl = packed.indexOf('\n', pos)
-      if (nl < 0) return undefined
-      pos = nl + 1
-    }
-    const end = packed.indexOf('\n', pos)
-    return nmpUnescapePacked(end < 0 ? packed.slice(pos) : packed.slice(pos, end))
-  }
   return nmpDictionaryOf(id)?.[key]
 }
 
 /** Language id -> dictionary. The ids are LANGUAGE_IDS (src/shared/config.js). */
-export const NMP_DICTIONARIES = Object.freeze({
-  get zh() { return nmpDictionaryOf('zh') },
-  get en() { return nmpDictionaryOf('en') },
-  get ja() { return nmpDictionaryOf('ja') },
-  get ko() { return nmpDictionaryOf('ko') },
-  get es() { return nmpDictionaryOf('es') },
-  get fr() { return nmpDictionaryOf('fr') },
-  get de() { return nmpDictionaryOf('de') },
-  get ru() { return nmpDictionaryOf('ru') },
-  get pt() { return nmpDictionaryOf('pt') },
-})
+export const NMP_DICTIONARIES = Object.freeze(LANGUAGE_IDS.reduce((acc, id) => (
+  Object.defineProperty(acc, id, { enumerable: true, get: () => nmpDictionaryOf(id) })
+), {}))
 
 /** Each language under its own name, as the language list shows it. */
 export const NMP_LANGUAGE_NAMES = Object.freeze({

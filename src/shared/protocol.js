@@ -69,7 +69,7 @@ export function isId(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_ID_LENGTH && !/[\u0000-\u001f\u007f]/u.test(value)
 }
 
-const PROTO_KEY_DENY = new Set(['__proto__', 'constructor', 'prototype'])
+const PROTO_KEY_DENY = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf'])
 
 export function isSessionId(value) {
   // Handed to the Host's session store: forbid path separators, traversal, and prototype-pollution keys.
@@ -103,6 +103,7 @@ export function sessionTurnIdentity(anchor) {
  */
 export function validateTurnAnchor(anchor) {
   if (!isPlainRecord(anchor)) return 'anchor must be a plain object'
+  if (PROTO_KEY_DENY.has(anchor.branchEpoch) || PROTO_KEY_DENY.has(anchor.turnId)) return 'invalid anchor identity'
   if (!isId(anchor.sessionId)) return 'anchor.sessionId is required'
   if (!isSessionId(anchor.sessionId)) return 'anchor.sessionId is not a valid id'
   if (typeof anchor.branchEpoch !== 'string' || anchor.branchEpoch.length > MAX_ANCHOR_STRING || /[\u0000-\u001f\u007f]/u.test(anchor.branchEpoch)) {

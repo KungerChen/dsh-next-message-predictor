@@ -788,7 +788,8 @@ export function createSettingsComponent(react, runtime, t) {
       if (confirmSend && (config.enabled !== true || config.sendOnTab === true)) setConfirmSend(false)
       if (confirmRedact && config.redactSecrets === false) setConfirmRedact(false)
       if (confirmMainPrefix && config.reuseMainPrefix === true) setConfirmMainPrefix(false)
-    }, [recording, config.enabled, confirmSend, config.sendOnTab, confirmRedact, config.redactSecrets, confirmMainPrefix, config.reuseMainPrefix])
+      if (confirmLedgerReset && configState.budget?.modelPaused !== true) setConfirmLedgerReset(false)
+    }, [recording, config.enabled, confirmSend, config.sendOnTab, confirmRedact, config.redactSecrets, confirmMainPrefix, config.reuseMainPrefix, confirmLedgerReset, configState.budget?.modelPaused])
 
     // Allow Escape anywhere in the window (capture phase) to dismiss any open confirmation dialog
     // without racing shortcut recording, IME composition, or an open help tooltip.
@@ -996,6 +997,8 @@ export function createSettingsComponent(react, runtime, t) {
           setFieldErrors({})
           setPinnedDraft(null)
           setPinnedText('')
+          setEditingPinnedIdx(-1)
+          setEditingPinnedText('')
           setPinnedError('')
         },
       })
@@ -1081,6 +1084,8 @@ export function createSettingsComponent(react, runtime, t) {
             step: limits.step,
             'data-nmp-setting': field,
             'aria-label': t(`settings.${field}`),
+            'aria-invalid': error !== '' || undefined,
+            'aria-describedby': error !== '' ? `nmp-err-${field}` : undefined,
             style: { ...FIELD_STYLE, width: '112px', border: `1px solid ${error !== '' ? NMP_DANGER : risky ? NMP_WARNING : NMP_CSS_BD}` },
             value: drafts[field] === undefined ? String(config[field]) : drafts[field],
             disabled: busy,
@@ -1114,7 +1119,7 @@ export function createSettingsComponent(react, runtime, t) {
         {
           first: opts.first,
           dim: opts.dim,
-          note: error !== '' ? error : risky ? t(`warn.${field}`) : `${t('settings.rangeLabel')}${nmpNumber(limits.min)} – ${nmpNumber(limits.max)}${t('settings.defaultLabel')}${nmpNumber(DEFAULT_CONFIG[field])}`,
+          note: error !== '' ? h('span', { id: `nmp-err-${field}`, role: 'alert' }, error) : risky ? t(`warn.${field}`) : `${t('settings.rangeLabel')}${nmpNumber(limits.min)} – ${nmpNumber(limits.max)}${t('settings.defaultLabel')}${nmpNumber(DEFAULT_CONFIG[field])}`,
           noteColor: error !== '' ? NMP_DANGER : risky ? NMP_WARNING : undefined,
         },
       )
@@ -1835,6 +1840,8 @@ export function createSettingsComponent(react, runtime, t) {
           setPinnedDraft(null)
           setPinnedText('')
           setPinnedError('')
+          setEditingPinnedIdx(-1)
+          setEditingPinnedText('')
         },
       })
     }
@@ -2056,6 +2063,8 @@ export function createSettingsComponent(react, runtime, t) {
                         setPinnedDraft(null)
                         setPinnedImportText('')
                         setPinnedImportMsg(msg)
+                        setEditingPinnedIdx(-1)
+                        setEditingPinnedText('')
                       },
                     })
                   } else {

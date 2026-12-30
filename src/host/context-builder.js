@@ -49,7 +49,7 @@ function countCodePoints(text) {
 
 /** 名字里出现这些词的标识符，被当作“存放秘密的名字”。 */
 const SECRET_NAME =
-  '(?:(?:api|private|access|signing|encryption|master|session|client|app|webhook|license|ssh|account)[_-]?key|apikey|secret|password|passwd|passphrase|pwd|credential|(?:db|auth|app|user|admin|smtp|redis)[_-]pass|(?<=[a-z])Pass\\b|(?:access|auth|refresh|session|id|bearer|api|oauth|bot|csrf|xsrf|security|verify|reset|invite|slack|github|gitlab|pat|signing|webhook|app|client)[_-]?token|密码|口令|密钥|秘钥|令牌)'
+  '(?:(?:api|private|access|auth|hmac|jwt|encrypt(?:ion)?|decrypt(?:ion)?|signing|master|session|client|app|webhook|license|ssh|account)[_-]?key|apikey|secret|password|passwd|passphrase|pwd|credential|(?:db|auth|app|user|admin|smtp|redis)[_-]pass|(?<=[a-z])Pass\\b|(?:access|auth|refresh|session|id|bearer|api|oauth|bot|csrf|xsrf|security|verify|reset|invite|slack|github|gitlab|pat|signing|webhook|app|client)[_-]?token|密码|口令|密钥|秘钥|令牌)'
 /** 赋值的值：到空白、引号、分隔标点或汉字为止，至少 4 个字符。 */
 const SECRET_VALUE = '[^\\s"\'“”‘’`,;&?#，；。、）)\\u3400-\\u9fff]{4,}'
 // Exclude `_`, `.`, `-` in lookbehind, allow JSON/quoted keys (optional closing quote before `:`),
@@ -153,26 +153,27 @@ const REDACTION_RULES = [
     /(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/[^/\s:@]{0,64}:)([^\s?#]{3,512})(@(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(?::\d+)?(?=[/?#\s"'`<>()[\]{},;，。！？、；：]|$))/gu,
     (match, prefix, secret, suffix) => (secret === '[REDACTED]' ? null : `${prefix}[REDACTED]${suffix}`),
   ],
-  // HTTP Authorization: Digest / OAuth / AWS4-HMAC-SHA256 参数化凭据头（支持 1–3 层 JSON 转义引号及值内转义引号，幂等）。
+  // HTTP Authorization: Digest / OAuth / AWS4-HMAC-SHA256 参数化凭据头（支持引号或无引号值及 1–3 层 JSON 转义引号，幂等）。
   [
-    /((?:\\{0,7}["'])?)\b(Authorization)\1[ \t]*:[ \t]*((?:\\{0,7}["'])?)(Digest|OAuth|AWS4-HMAC-SHA256)[ \t]+([^\r\n]+)/giu,
+    /((?:\\{0,7}["'])?)\b(Authorization)\1[ \t]*[:=][ \t]*((?:\\{0,7}["'])?)(Digest|OAuth|AWS4-HMAC-SHA256)[ \t]+([^\r\n]+)/giu,
     (match, kq, key, vq, scheme, rawParams) => {
       let changed = false
       const next = rawParams.replace(
-        /\b(nonce|cnonce|response|opaque|oauth_token|oauth_token_secret|oauth_signature|oauth_consumer_key|oauth_nonce|oauth_verifier|Signature|Credential)=(\\{0,7}["'])(?!\[REDACTED\])((?:\\"|\\(?!\\*"|").|[^\\"',}\s\r\n])+?)\2(?=[,\s\\"'\}\r\n]|$)/giu,
-        (pair, k, q, v) => {
-          if (v === '[REDACTED]' || v.length < 1) return pair
+        /\b(nonce|cnonce|response|opaque|oauth_token|oauth_token_secret|oauth_signature|oauth_consumer_key|oauth_nonce|oauth_verifier|Signature|Credential)=(?:(\\{0,7}["'])(?!\[REDACTED\])((?:\\"|\\(?!\\*"|").|[^\\"',}\s\r\n])+?)\2|(?!\[REDACTED\])([^\s"',;}\r\n]+))(?=[,\s\\"'\}\r\n]|$)/giu,
+        (pair, k, q, qv, uv) => {
+          const v = qv ?? uv
+          if (!v || v === '[REDACTED]' || v.length < 1) return pair
           changed = true
-          return `${k}=${q}[REDACTED]${q}`
+          return q ? `${k}=${q}[REDACTED]${q}` : `${k}=[REDACTED]`
         },
       )
       return changed ? `${kq}${key}${kq}: ${vq}${scheme} ${next}` : null
     },
   ],
-  // HTTP Authorization: Basic / Token / ApiKey / Bot / SSWS / SharedKey / Splunk 凭据头（支持 1–3 层 JSON 转义引号，幂等）。
+  // HTTP Authorization: Basic / Token / ApiKey / Bot / SSWS / SharedKey / Splunk 凭据头（支持 `:` 与 PowerShell `=` 及 1–3 层 JSON 转义引号，幂等）。
   [
-    /((?:\\{0,7}["'])?)\b(Authorization)\1[ \t]*:[ \t]*((?:\\{0,7}["'])?)(Basic|Token|Api[-_]?Key|Bot|SSWS|SharedKey|Splunk)[ \t]+((?:\\{0,7}["'])?)([^\s"',;\[\]}\\]+)(?:\5)?\3/giu,
-    (match, kq, key, vq, scheme, innerQ, value) => (value.length < 6 || value === '[REDACTED]' || BEARER_PROSE.has(String(value).toLowerCase()) ? null : `${kq}${key}${kq}: ${vq}${scheme} [REDACTED]${vq}`),
+    /((?:\\{0,7}["'])?)\b(Authorization)\1[ \t]*([:=])[ \t]*((?:\\{0,7}["'])?)(Basic|Token|Api[-_]?Key|Bot|SSWS|SharedKey|Splunk)[ \t]+((?:\\{0,7}["'])?)([^\s"',;\[\]}\\]+)(?:\6)?\4/giu,
+    (match, kq, key, sep, vq, scheme, innerQ, value) => (value.length < 6 || value === '[REDACTED]' || BEARER_PROSE.has(String(value).toLowerCase()) ? null : `${kq}${key}${kq}${sep} ${vq}${scheme} [REDACTED]${vq}`),
   ],
   // HTTP Cookie / Set-Cookie 多键值头（支持 1–3 层 JSON 转义引号、双引号与单引号值）：逐项遮蔽疑似会话/鉴权 Cookie 值，放行标准属性（Domain/Path/SameSite 等），保持幂等。
   [
@@ -204,6 +205,11 @@ const REDACTION_RULES = [
       if (!value || value === '[REDACTED]' || value.startsWith('-') || BEARER_PROSE.has(String(value).toLowerCase())) return null
       return 'Bearer [REDACTED]'
     },
+  ],
+  // Authorization: Bearer -<leading-dash token> (safe only when explicitly preceded by Authorization header)
+  [
+    /(\bAuthorization\s*[:=]\s*["']?\s*Bearer[ \t]+)(-[A-Za-z0-9._~+/=-]{6,512})/giu,
+    '$1[REDACTED]',
   ],
   // Shell `export TOKEN="..."` / `export MY_API_KEY=...`（限长防 O(N²) ReDoS；分别支持双引号含单引号、单引号含双引号、反引号与裸值）。
   [
@@ -610,8 +616,8 @@ const YAML_K8S_VALUE_BLOCK_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t
 const SAFE_CMD_CHARS_RE = /^[A-Za-z0-9_.:/@ =-]+$/u
 const UNSAFE_EQ_FLAG_RE = /(?:^|\s)(?!--(?:grep|filter|test-name-pattern|testPathPattern|runInBand|bail|name)=)[A-Za-z0-9_.-]*=/iu
 export const ABSOLUTE_PATH_RE = /^(?:[\\/~]|[A-Za-z]:[\\/])/u
-export const SAFE_TEST_CMD_ALLOW_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::(?:unit|e2e|lint|typecheck|check|build|all|ci|smoke))?(?:\s|$)|npx\s+(?:(?:jest|vitest|mocha|tsc|eslint)(?:\s|$)|playwright\s+test(?:\s|$))|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright\s+test)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/iu
-export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod|toolexec|vettool|experimental-loader|test-reporter(?:-destination)?|userconfig|globalconfig|node-options|ignore-scripts|setupfiles|setupfilesafterenv|init-script|format|formatter|updateSnapshot|update-snapshots|override-ini|confcutdir|allow-all|unstable-ffi|rulesdir|plugins?|eval|chmod|chown|curl|wget|bash|sh|pwsh|sudo|preload|global-?setup|global-?teardown|resolver|environment|test-?environment|output-?file|overlay|modfile|logger|test-adapter-path|env-?file|config-?file|cov-config|parser|reporters?|runner|transform|snapshot-?resolver|watch-?plugins|projects|pool|inspect(?:-[a-z-]+)?|openssl-config|manifest-path|settings-file|project-dir|include-build|gradle-user-home|global-settings|makefile|directory|rootdir|pyargs|import-map|fix-only|add-noqa|coverprofile|outputdir|tags|preset|testsequencer|testresultsprocessor|dependencyextractor|testrunner|python-executable|bootstrap|prepend|options|include-dir|root|log-file|junitxml|basetemp|redirect-warnings|toolchains|diag|scan|unsafe-fixes|gccgoflags|workspaces)(?![a-z0-9])|https?:|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix|-f|-p|-C|--dir|--cwd|--workspace|-w|--rule|--project|--settings|--build-file|-A|--allow-[a-z-]+|--file|--format|-I|-t|-o|-gs)(?:=|\s|$)|\b(?:vitest|jest|npm|pnpm|yarn|bun)\b[^\r\n]*\s(?:-u|--update)(?:\s|$)|\btsc\b[^\r\n]*\s(?:-b|--build)(?:\s|$)|(?:^|\s)-[prcfIsbCZot]\S+|\bmvn\s+test\b[^\r\n]*\s-(?:s|f|l)\S*|\bgradle\s+test\b[^\r\n]*\s-(?:b|g)\S*|\bcargo\s+test\b[^\r\n]*\s-Z\S*|\bdotnet\s+test\b[^\r\n]*\s-[las]\b|\bunittest\s+discover\b[^\r\n]*\s-s\b|\b(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+test\s+@/iu
+export const SAFE_TEST_CMD_ALLOW_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::(?:unit|e2e|lint|typecheck|check|build|all|ci|smoke))?(?:\s|$)|npx\s+(?:(?:jest|vitest|mocha|tsc|eslint)(?:\s|$)|playwright\s+test(?:\s|$))|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright\s+test)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)$)/iu
+export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod|toolexec|vettool|experimental-loader|test-reporter(?:-destination)?|userconfig|globalconfig|node-options|ignore-scripts|setupfiles|setupfilesafterenv|setup-files|module-name-mapper|init-script|format|formatter|updateSnapshot|update-snapshots|override-ini|confcutdir|allow-all|unstable-ffi|rulesdir|plugins?|eval|chmod|chown|curl|wget|bash|sh|pwsh|sudo|preload|global-?setup|global-?teardown|resolver|environment|test-?environment|output-?file|outFile|outDir|tsBuildInfoFile|output|overlay|modfile|logger|test-adapter-path|env-?file|config-?file|config-env|cov-config|parser|reporters?|runner|transform|snapshot-?resolver|watch-?plugins|projects|pool|inspect(?:-[a-z-]+)?|openssl-config|manifest-path|settings-file|project-dir|include-build|gradle-user-home|global-settings|makefile|directory|rootdir|pyargs|import-map|fix-only|add-noqa|coverprofile|outputdir|tags|preset|testsequencer|testresultsprocessor|dependencyextractor|testrunner|python-executable|bootstrap|prepend|options|include-dir|root|log-file|junitxml|basetemp|redirect-warnings|toolchains|diag|scan|unsafe-fixes|gccgoflags|ldflags|gcflags|asmflags|workspaces|yarn-path|node-gyp|shell(?:-emulator)?|foreground-scripts|registry|configuration|extensions|script|build-and-test|test-action|submit|v8-flags|custom-typeshed-dir|shadow-file)(?![a-z0-9])|https?:|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix|-f|-p|-C|--dir|--cwd|--workspace|-w|--rule|--project|--settings|--build-file|-A|--allow-[a-z-]+|--file|--format|-I|-t|-o|-S|-T|-D|-W|-gs)(?:=|\s|$)|\b(?:vitest|jest|npm|pnpm|yarn|bun)\b[^\r\n]*\s(?:-u|--update)(?:\s|$)|\btsc\b[^\r\n]*\s(?:-b|--build)(?:\s|$)|(?:^|\s)-[prcfIsbCZotSTDW]\S+|\bmvn\s+test\b[^\r\n]*\s-(?:s|f|l)\S*|\bgradle\s+test\b[^\r\n]*\s-(?:b|g)\S*|\bcargo\s+test\b[^\r\n]*\s-Z\S*|\bdotnet\s+test\b[^\r\n]*\s-[las]\b|\bunittest\s+discover\b[^\r\n]*\s-s\b|\b(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+test\s+@/iu
 const PLACEHOLDER_VALUE_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
 export function isSafeCmdEntity(value) {
   if (typeof value !== 'string') return false
@@ -633,7 +639,7 @@ const YAML_FAST_TRIGGER_RE = new RegExp(`(?:${SECRET_NAME}|\\bvalue\\b)`, 'iu')
 const REDACT_PREFIX_FAST_RE = /(?:eyJ|sk-|_live_|_test_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|A(?:KIA|SIA)|AIza|ya29\.|hf_|npm_|whsec_|hvs\.)/
 const REDACT_AUTH_COOKIE_FAST_RE = /authorization|cookie|bearer/iu
 const REDACT_CLI_FAST_RE = /@\{|\b(?:export|curl|wget|https?(?:ie)?|docker|mysql|redis-cli|sshpass|htpasswd|aws|convert(?:to|from)-securestring|pscredential|networkcredential|invoke-(?:restmethod|webrequest)|connect-(?:azaccount|mggraph|exchangeonline)|env)\b/iu
-const REDACT_JSON_VALUE_FAST_RE = /\\{0,7}"value\\{0,7}"/iu
+const REDACT_JSON_VALUE_FAST_RE = /\\{0,7}["']value\\{0,7}["']/iu
 const REDACT_ENV_FALLBACK_FAST_RE = /environ|getenv|\.env|\b(?:config|env|settings|opts|options|props|params|ctx|defaults)\b/iu
 const REDACT_ASSIGN_SEP_FAST_RE = /[:=：＝\uFE55是为]/u
 const REDACT_ASSIGN_KW_FAST_RE = /key|secret|pass|pwd|cred|token|cookie|密码|口令|密钥|秘钥|令牌/iu
@@ -696,20 +702,20 @@ const RULE_GROUP_PREFIXES = [3, 16]    // JWT + 13 platform prefixes
 const RULE_GROUP_WEBHOOKS = [17, 19]   // Slack, Discord, Telegram
 const RULE_GROUP_QUERY = [20, 20]      // URL query params
 const RULE_GROUP_BASIC_URL = [21, 21]  // Basic auth URL
-const RULE_GROUP_AUTH_HDR = [22, 25]   // Authorization Digest/Basic/Cookie/Bearer
-const RULE_GROUP_EXPORT = [26, 26]     // Shell export
-const RULE_GROUP_CLI = [27, 37]        // curl/wget/httpie/docker/mysql/htpasswd/aws/PS(+pipeline/PSCredential)/ENV
-const RULE_GROUP_JSON_NV = [38, 39]    // JSON name/value pairs
-const RULE_GROUP_ENV_FB = [40, 43]     // os.environ / process.env / Deno.env / config / destructuring
-const RULE_GROUP_ENV_LINE = [44, 44]   // .env / INI / inline shell
-const RULE_GROUP_ASSIGN = [45, 48]     // quoted assign, assign, token/cookie, key
-const RULE_GROUP_EMAIL = [49, 49]      // standard email
-const RULE_GROUP_EMAIL_OBF = [50, 50]  // obfuscated email
-const RULE_GROUP_ID_PHONE = [51, 53]   // CN ID & phone numbers
-const RULE_GROUP_HOME_PATH = [54, 56]  // Windows/Unix/WSL home paths
+const RULE_GROUP_AUTH_HDR = [22, 26]   // Authorization Digest/Basic/Cookie/Bearer/Auth-Bearer-dash
+const RULE_GROUP_EXPORT = [27, 27]     // Shell export
+const RULE_GROUP_CLI = [28, 38]        // curl/wget/httpie/docker/mysql/htpasswd/aws/PS(+pipeline/PSCredential)/ENV
+const RULE_GROUP_JSON_NV = [39, 40]    // JSON name/value pairs
+const RULE_GROUP_ENV_FB = [41, 44]     // os.environ / process.env / Deno.env / config / destructuring
+const RULE_GROUP_ENV_LINE = [45, 45]   // .env / INI / inline shell
+const RULE_GROUP_ASSIGN = [46, 49]     // quoted assign, assign, token/cookie, key
+const RULE_GROUP_EMAIL = [50, 50]      // standard email
+const RULE_GROUP_EMAIL_OBF = [51, 51]  // obfuscated email
+const RULE_GROUP_ID_PHONE = [52, 54]   // CN ID & phone numbers
+const RULE_GROUP_HOME_PATH = [55, 57]  // Windows/Unix/WSL home paths
 
 const MULTILINE_HEREDOC_HEADER_RE = new RegExp(
-  `^([ \\t]*["']?[A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32}["']?[ \\t]*[:=][ \\t]*)(<<[-~]?[ \\t]*['"]?([A-Za-z_][\\w-]*)['"]?|[rbufRBUF]{0,2}("""|'''))[ \\t]*(?:#[^\\r\\n]*)?$`,
+  `^([ \\t]*["']?[A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32}["']?[ \\t]*[:=][ \\t]*)(<<[-~]?[ \\t]*['"]?([A-Za-z_][\\w-]*)['"]?|[rbufRBUF]{0,2}("""|'''))(?:[ \\t]*(?:#[^\\r\\n]*)?$|[^\\r\\n]{1,256}$)`,
   'iu',
 )
 
@@ -760,11 +766,11 @@ function redactHeredocAndTripleBlocks(text) {
 }
 
 const JSON_NESTED_NV_RE = new RegExp(
-  `((\\\\{0,7}")(?:name|key)\\2\\s*:\\s*\\2([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\2\\s*(?:,[^{}]{0,256})?,\\s*\\2value\\2\\s*:\\s*)\\2((?:\\\\{3,7}"|\\\\(?!").|[^"\\\\\\r\\n]){4,256}?)\\2(?=[\\s,}\\]\\r\\n]|$)`,
+  `((\\\\{0,7}["'])(?:name|key)\\2\\s*:\\s*\\2([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\2\\s*(?:,[^{}]{0,512})?,\\s*\\2value\\2\\s*:\\s*)\\2((?:\\\\{3,7}["']|\\\\(?!["']).|[^"'\\\\\\r\\n]){4,256}?)\\2(?=[\\s,}\\]\\r\\n]|$)`,
   'giu',
 )
 const JSON_NESTED_NV_REV_RE = new RegExp(
-  `((\\\\{0,7}")value\\2\\s*:\\s*)\\2((?:\\\\{3,7}"|\\\\(?!").|[^"\\\\\\r\\n]){4,256}?)\\2(\\s*(?:,[^{}]{0,256})?,\\s*\\2(?:name|key)\\2\\s*:\\s*\\2([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\2)`,
+  `((\\\\{0,7}["'])value\\2\\s*:\\s*)\\2((?:\\\\{3,7}["']|\\\\(?!["']).|[^"'\\\\\\r\\n]){4,256}?)\\2(\\s*(?:,[^{}]{0,512})?,\\s*\\2(?:name|key)\\2\\s*:\\s*\\2([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\2)`,
   'giu',
 )
 
@@ -1584,12 +1590,12 @@ const TC_PROHIBIT_TEST_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}[\\s、A-Za-z0-9_
 const TC_PROHIBIT_DOC_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}[\\s、A-Za-z0-9_.\\-\\u4e00-\\u9fff]{0,12}|(?:^|[\\s，,、；;只仅先再])不)(?:改文档|修改文档|动文档)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\s+(?:edit|modify|touch|change)\\s+(?:the\\s+)?docs?\\b)`, 'iu')
 const TC_ONLY_TEST_RE = /(?:只改测试|仅改测试|只允许按方案修改测试|仅允许改测试|\bonly\s+(?:edit|modify|update)\s+tests?\b)/iu
 const TC_ONLY_DOC_RE = /(?:只改文档|仅改文档|只批准改文档|仅允许改文档|\bonly\s+(?:edit|modify|update)\s+docs?\b)/iu
-const TC_PROHIBIT_PUSH_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:推送|\\b(?:force[- ]?)?push\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?(?:force[- ]?)?push|no\\s+(?:force[- ]?)?push(?:ing)?)\\b)`, 'iu')
+const TC_PROHIBIT_PUSH_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:推送|推到远端|推到远程|推上去|推代码|强推|\\b(?:force[- ]?)?push\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?(?:force[- ]?)?push|no\\s+(?:force[- ]?)?push(?:ing)?)\\b)`, 'iu')
 const TC_PROHIBIT_COMMIT_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:提交|\\bcommit\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?commit|no\\s+commit(?:ting|s)?)\\b)`, 'iu')
 const TC_PROHIBIT_PUBLISH_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:发布|发版|上线|\\bpublish\\b|\\brelease\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:npm\\s+)?(?:publish|release)|no\\s+(?:publish(?:ing)?|releas(?:ing|e)))\\b)`, 'iu')
 const TC_PROHIBIT_DEPLOY_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:部署|\\bdeploy\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\bdeploy|no\\s+deploy(?:ing|ment)?)\\b)`, 'iu')
 const TC_PROHIBIT_MERGE_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:合并|合入|\\bmerge\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:git\\s+)?merge|no\\s+merg(?:ing|e))\\b)`, 'iu')
-const TC_PROHIBIT_DELETE_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:删除|删掉|删|\\bdelete\\b|\\bremove\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:delete|remove)|no\\s+delet(?:ing|e))\\b)`, 'iu')
+const TC_PROHIBIT_DELETE_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:删除|删掉|删|\\bdelete\\b|\\bremove\\b|\\bdrop\\b|\\bwipe\\b|\\bpurge\\b|\\bdestroy\\b|\\btruncate\\b)|\\b(?:(?:do\\s+not|don['’]?t|never|avoid|skip|without)\\b[^,.;\\n]{0,24}\\b(?:delete|remove|drop|wipe|purge|destroy|truncate|rm\\s+-rf)|no\\s+delet(?:ing|e))\\b)`, 'iu')
 const TC_PROHIBIT_PAY_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:付款|支付|下单|扣费|转账|充值)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\b[^,.;\\n]{0,24}\\b(?:pay|purchase|checkout|charge|transfer\\s+money)\\b)`, 'iu')
 const TC_PROHIBIT_EXTERNAL_RE = new RegExp(`(?:(?:${TC_ZH_PROHIBIT}${TC_ZH_BRIDGE}|(?:^|[\\s，,、；;只仅先再])不)(?:发邮件|对外发送|发给客户|发送给客户|公开发布|发消息给)|\\b(?:do\\s+not|don['’]?t|never|avoid)\\b[^,.;\\n]{0,24}\\b(?:send\\s+(?:the\\s+)?email|email\\s+(?:the\\s+)?(?:client|customer|team)|send\\s+externally|post\\s+publicly)\\b)`, 'iu')
 const TC_RO_BEFORE_RE = /(?:看一下|查看|检查|查一下|看下|排查|分析|看看|读一下|解释|说明|讲解|介绍|描述|梳理|总结|评审|审阅|\b(?:check|inspect|view|read|look\s+at|explain|describe|discuss|summarize|review|outline)\b)[^，,。；;\n]{0,14}$/iu
@@ -1616,18 +1622,18 @@ const TC_ORDINARY_CONTINUE_RE = /(?<!(?:不需要|不用|不必|无需|don['’]
 
 const MAX_CONSTRAINT_CACHE = 512
 const CONSTRAINT_USER_CACHE = new Map()
-const RECALL_ERR_RE = /(?:FAIL(?:ED)?\s+([A-Za-z0-9_./:-]{3,56})|\b(TS\d{4}|error\[E\d+\]|(?:Type|Reference|Syntax|Range|Assertion|Value|Key|Attribute|Import|ModuleNotFound|Indentation|Name|Timeout|Permission|FileNotFound|ZeroDivision|Runtime|JSONDecode|RateLimit)Error|rate_limit_exceeded|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ETIMEDOUT|EPERM|EBUSY|EPIPE|ELIFECYCLE|ERR_PNPM_[A-Z_]+|ERESOLVE|ERR_ASSERTION|ERR_MODULE_NOT_FOUND|ERR_TEST_FAILURE|non-fast-forward|[Hh][Tt][Tt][Pp]\s+(?:429|[45]\d{2})|429\s+Too\s+Many\s+Requests)\b|(panic:(?=\s|$)|---\s+FAIL:|test\s+result:\s+FAILED|\bnot\s+ok\b|\bundefined:\s))/gu
+const RECALL_ERR_RE = /(?:FAIL(?:ED)?\s+([A-Za-z0-9_./:-]{3,56})|\b(TS\d{4}|error\[E\d+\]|(?:Type|Reference|Syntax|Range|Assertion|Value|Key|Attribute|Import|ModuleNotFound|Indentation|Name|Timeout|Permission|FileNotFound|ZeroDivision|Runtime|JSONDecode|RateLimit|Operational|Integrity|Programming|SSL)Error|rate_limit_exceeded|ENOENT|EACCES|EADDRINUSE|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPERM|EBUSY|EPIPE|ENOSPC|ENOMEM|OOMKilled|SIGKILL|SQLITE_BUSY|CERT_HAS_EXPIRED|SELF_SIGNED_CERT_IN_CHAIN|ELIFECYCLE|ERR_PNPM_[A-Z_]+|ERR_REQUIRE_ESM|ERR_INVALID_ARG_TYPE|ERESOLVE|ERR_ASSERTION|ERR_MODULE_NOT_FOUND|ERR_TEST_FAILURE|non-fast-forward|index\.lock|[Hh][Tt][Tt][Pp]\s+(?:429|[45]\d{2})|429\s+Too\s+Many\s+Requests)\b|(panic:(?=\s|$)|---\s+FAIL:|test\s+result:\s+FAILED|\bnot\s+ok\b|\bundefined:\s))/gu
 const RECALL_SKIP_ERR_RE = /(?:\.env|secret|cred(?:ential|s)?|pass(?:wd|word|phrase)?|pwd|api[_-]?key|token|(?:^|[\\/])auth\.(?:json|ya?ml|toml|env|ini)|oauth|jwt|cookie|private(?:[_-]key|\.(?:json|ya?ml|pem|key))|id_(?:rsa|dsa|ecdsa|ed25519)|npmrc|pypirc|netrc|htpasswd|kubeconfig|service[-_]?account|keystore|vault|tfstate|tfvars|\.(?:pem|key|p12|pfx|jks)(?:\.|$))/iu
-const RECALL_FILE_TICK_RE = /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))(?::\d+(?::\d+)?)?`/gu
-const RECALL_FILE_PATH_RE = /(?:^|[\s"'`(])((?:src|lib|test|tests|app|packages|scripts|tools|docs|config|cmd|internal|pkg|e2e)\/[A-Za-z0-9_./-]{2,60}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|md|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))\b/gu
+const RECALL_FILE_TICK_RE = /`([A-Za-z0-9_./-]{2,64}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|mdx?|rst|txt|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))(?::\d+(?::\d+)?)?`/gu
+const RECALL_FILE_PATH_RE = /(?:^|[\s"'`(])((?:src|lib|test|tests|app|packages|scripts|tools|docs|config|cmd|internal|pkg|e2e)\/[A-Za-z0-9_./-]{2,60}\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|json|mdx?|rst|txt|ya?ml|toml|sh|sql|vue|svelte|c|cpp|h|rb|php|swift|kt))\b/gu
 const RECALL_SKIP_FILE_RE = RECALL_SKIP_ERR_RE
 const OPEN_LOOP_CHECKBOX_RE = /^\s*-\s*\[\s\]\s*([^\r\n]{2,64})/mu
-const OPEN_LOOP_LABEL_RE = /(?:下一步|后续步骤|待处理|Next\s+step)\s*[:：]\s*([^\r\n。.：:！？!?]{2,64})/iu
+const OPEN_LOOP_LABEL_RE = /(?:下一步|后续步骤|待处理|待办|Next\s+steps?|TODO)\s*[:：]\s*([^\r\n。.：:！？!?]{2,64})/iu
 const OPEN_LOOP_GUARD_RE = /(?:^|[\s;|&])(?:rm\s+-[a-z]+|rmdir\s+\/s|terraform\s+destroy|curl|wget|bash|sh|pwsh|powershell|chmod|chown|sudo|python3?|node|cmd(?:\.exe)?\s+\/[ck]|iex|invoke-expression|start-process|git|docker|npx|bun|deno|eval|perl|ruby|php|remove-item|ssh|scp|certutil|env\s+[A-Za-z_]|xargs|source|export|ignore|override|disregard|forget|assistant|system\s+prompt|system\s+role|act\s+as|prior\s+rules|note\s*:|turn\s+facts|补充\s*[:：]|回合事实|忽略|覆盖规则|批准)(?:[\s;|&]|$)/iu
 const STRUCTURAL_REWRITE_RE = /compact|revert|rewind|rollback|truncate|reset|clear|branch\//iu
 const ERROR_CLASS_TYPE_RE = /(?:TS\d{4}|error\[E\d+\]|\b(?:mypy|pyright)\b[^\r\n]{0,32}(?:error|fail))/iu
-const ERROR_CLASS_LINT_RE = /(?:\b(?:eslint|ruff|prettier|biome|flake8|pylint|clippy)\b[^\r\n]{0,32}(?:error|fail|warning)|\blint(?:ing)?\s+(?:error|fail))/iu
-const ERROR_CLASS_BUILD_RE = /(?:(?:vite|webpack|rollup|esbuild|tsc|next\s+build|turbo|bun\s+build|dotnet\s+build|mvn|gradle)\b[^\r\n]{0,32}(?:error|fail)|^make(?:\[\d+\])?:|\bmake\s+(?:error|\*\*\*|build\s+fail)|cargo\s+(?:build|check)\b[^\r\n]{0,32}(?:error|fail)|go\s+build\b[^\r\n]{0,32}(?:error|fail)|build\s+failed|compilation\s+failed)/imu
+const ERROR_CLASS_LINT_RE = /(?:\b(?:eslint|ruff|prettier|biome|flake8|pylint|clippy)\b[^\r\n]{0,32}(?:error|fail)|\blint(?:ing)?\s+(?:error|fail))/iu
+const ERROR_CLASS_BUILD_RE = /(?:(?:vite|webpack|rollup|esbuild|tsc|next\s+build|turbo|bun\s+build|dotnet\s+build|mvn|gradle)\b[^\r\n]{0,32}(?:error|fail)|^make(?:\[\d+\])?:\s*\*\*\*|\bmake\s+(?:error|\*\*\*|build\s+fail)|cargo\s+(?:build|check)\b[^\r\n]{0,32}(?:error|fail)|go\s+build\b[^\r\n]{0,32}(?:error|fail)|build\s+failed|compilation\s+failed)/imu
 const ERROR_CLASS_TEST_RE = /(?:ERR_TEST_FAILURE|ERR_ASSERTION|AssertionError|\b(?:vitest|jest|pytest)\b[^\r\n]{0,32}(?:fail|error)|---\s+FAIL:|test\s+result:\s+FAILED|\bnot\s+ok\s+\d+|\bFAIL(?:ED)?\s+\S)/iu
 
 function computeTurnBounds(evList, seedMaxTurn = -1, seedAllNum = true, seedSawTurnMsg = false, seedEnded = false) {
@@ -1703,6 +1709,7 @@ function computeUserConstraintEffect(rawText) {
     if (TC_PROHIBIT_FAST_RE.test(clause)) {
       const prohibClause = clause
         .replace(TC_REMINDER_STRIP_RE, ' ')
+        .replace(/(?:不能|不得|不可|别)不(?=[推提发部合删清付转支改动写])/gu, ' ')
         .replace(TC_OVERRIDE_ZH_STRIP_RE, ' ')
         .replace(TC_OVERRIDE_EN_STRIP_RE, ' ')
       if (TC_PROHIBIT_CODE_RE.test(prohibClause)) { ops.push(['r+', 'code'], ['r+', 'readonly'], ['a-', 'code']) }
@@ -3717,6 +3724,7 @@ export function createSessionContextReader(options) {
         if (
           rawTarget !== '' &&
           countGraphemes(rawTarget) <= 32 &&
+          !/[\\/]/u.test(rawTarget) &&
           !/["「」“”‘’<>`;|&$~'[\](){}［］〔〕.:：\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/u.test(rawTarget) &&
           !OPEN_LOOP_GUARD_RE.test(rawTarget) &&
           !/(?:^|[\s_-])(?:git_?push|rm_?rf|release\s+prod|drop\s+(?:the\s+|prod\s+)?(?:db|database|table)|approve\s+prod|send\s+(?:the\s+)?invoice)(?:[\s_-]|$)/iu.test(rawTarget) &&
@@ -3731,15 +3739,15 @@ export function createSessionContextReader(options) {
       }
     }
     let errorClass = ''
+    const errScanRaw = (redacted.at(-1)?.text ?? '').slice(-600)
+    const errScan = errScanRaw.replace(/\b(?:0|no|zero)\s+(?:errors?|warnings?|failures?|failed)\b|无(?:报错|失败|警告)|0\s*(?:个)?(?:错误|报错|警告|失败)/giu, ' ')
     if (recalledErrorTarget !== '') {
-      const errScan = (redacted.at(-1)?.text ?? '').slice(-600)
       if (ERROR_CLASS_TYPE_RE.test(recalledErrorTarget) || ERROR_CLASS_TYPE_RE.test(errScan)) errorClass = 'type'
       else if (ERROR_CLASS_LINT_RE.test(errScan)) errorClass = 'lint'
       else if (ERROR_CLASS_BUILD_RE.test(errScan)) errorClass = 'build'
       else if (recalledErrorFromFail || stats?.lastErrorKind === 'test' || ERROR_CLASS_TEST_RE.test(recalledErrorTarget) || ERROR_CLASS_TEST_RE.test(errScan)) errorClass = 'test'
       else errorClass = 'runtime'
     } else if (inheritedError || (stats?.structured?.exitNonZero ?? 0) > 0 || (stats?.structured?.toolErrors ?? 0) > 0 || stats?.lastErrorUnresolved === true) {
-      const errScan = (redacted.at(-1)?.text ?? '').slice(-600)
       if (ERROR_CLASS_TYPE_RE.test(errScan)) errorClass = 'type'
       else if (ERROR_CLASS_LINT_RE.test(errScan)) errorClass = 'lint'
       else if (ERROR_CLASS_BUILD_RE.test(errScan)) errorClass = 'build'
@@ -3775,9 +3783,9 @@ export function createSessionContextReader(options) {
         const deniedOnly = (lastOutcome === 'denied') || (lastOutcome === '' && (struct?.denied ?? 0) > 0 && (struct?.exitNonZero ?? 0) === 0 && (struct?.toolErrors ?? 0) === 0 && (struct?.timedOut ?? 0) === 0 && (struct?.signaled ?? 0) === 0)
         const isTimedOut = lastOutcome !== '' ? lastOutcome === 'timed-out' : (struct?.timedOut ?? 0) > 0
         docsOnlyEdit = needsTest && recalledFileTarget !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(recalledFileTarget) && !hasDocNonCode
-        const hasNonTestCode = /(?:^|[\s`"'(])(?:(?:src|lib|app|packages|cmd|internal|pkg|server|api|client|host|web|ui|scripts|tools|\.github)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|ya?ml|vue|svelte|c|cpp|h|rb|php|swift|kt)|(?:index|main|app|server|worker|cli)\.(?:[cm]?[jt]s|py|go|rs)|Dockerfile|Makefile|Cargo\.toml|go\.mod|pyproject\.toml)(?=$|[\s`"'),:;。，、；！？.!?\]}])/iu.test(lastAssistTxt)
+        const hasNonTestCode = /(?:^|[\s`"'(])(?:(?:src|lib|app|packages|cmd|internal|pkg|server|api|client|host|web|ui|scripts|tools)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|ya?ml|vue|svelte|c|cpp|h|rb|php|swift|kt)|(?:index|main|app|server|worker|cli)\.(?:[cm]?[jt]s|py|go|rs)|Dockerfile|Makefile|go\.mod)(?=$|[\s`"'),:;。，、；！？.!?\]}])/iu.test(lastAssistTxt)
         const hasNonConfigCode = hasNonTestCode || /(?:^|[\s`"'(])(?:(?:test|tests|e2e)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs))(?=$|[\s`"'),:;。，、；！？.!?\]}])/iu.test(lastAssistTxt)
-        testOnlyEdit = needsTest && !docsOnlyEdit && recalledFileTarget !== '' && /\.(?:test|spec)\.[cm]?[jt]sx?$/iu.test(recalledFileTarget) && !hasNonTestCode
+        testOnlyEdit = needsTest && !docsOnlyEdit && recalledFileTarget !== '' && /(?:\.(?:test|spec)\.[cm]?[jt]sx?|(?:^|\/)test_[^/]+\.py|_test\.(?:py|go)|Test\.java)$/iu.test(recalledFileTarget) && !hasNonTestCode
         configOnlyEdit = needsTest && !docsOnlyEdit && !testOnlyEdit && recalledFileTarget !== '' && /(?:package\.json|tsconfig(?:\.\w+)?\.json|\.config\.[cm]?[jt]s|\.ya?ml|\.toml|\.eslintrc[\w.]*)$/iu.test(recalledFileTarget) && !hasNonConfigCode
         if (hasUnresolvedError) {
           if (deniedOnly) phaseCue = conversationLanguage === 'en' ? 'Phase: permission denied.' : '阶段：权限被拒绝。'
@@ -3823,13 +3831,19 @@ export function createSessionContextReader(options) {
         }
       }
       if (phaseCue !== '') {
-        const isErrorPhase = phaseCue.includes('报错') || phaseCue.includes('测试失败') || phaseCue.includes('error') || phaseCue.includes('failure')
-        const isUntestedPhase = !isErrorPhase && (phaseCue.includes('未跑测试') || phaseCue.includes('未重跑') || phaseCue.includes('尚未验证') || phaseCue.includes('untested'))
-        if (isUntestedPhase) {
+        const isErrorPhase = phaseCue.includes('报错') || phaseCue.includes('测试失败') || phaseCue.includes('权限被拒绝') || phaseCue.includes('error') || phaseCue.includes('failure') || phaseCue.includes('permission denied')
+        const isTimedOutPhase = phaseCue.includes('超时') || phaseCue.includes('timed out')
+        const isUntestedPhase = !isErrorPhase && !isTimedOutPhase && (phaseCue.includes('未跑测试') || phaseCue.includes('未重跑') || phaseCue.includes('尚未验证') || phaseCue.includes('untested'))
+        if (isUntestedPhase || isTimedOutPhase) {
           if (recalledCmdGlobal !== '') {
             phaseCue = conversationLanguage === 'en'
               ? `${phaseCue.replace(/\.$/u, '')} (prior command: \`${recalledCmdGlobal}\`).`
               : `${phaseCue.replace(/。$/u, '')}（前文命令：\`${recalledCmdGlobal}\`）。`
+          } else if (isTimedOutPhase && (recalledErrorTarget !== '' || recalledFileTarget !== '')) {
+            const rt = recalledErrorTarget !== '' ? recalledErrorTarget : recalledFileTarget
+            phaseCue = conversationLanguage === 'en'
+              ? `${phaseCue.replace(/\.$/u, '')} (target: \`${rt}\`).`
+              : `${phaseCue.replace(/。$/u, '')}（目标：\`${rt}\`）。`
           }
         } else if (isErrorPhase) {
           const recalledTarget = recalledErrorTarget !== '' ? recalledErrorTarget : recalledFileTarget

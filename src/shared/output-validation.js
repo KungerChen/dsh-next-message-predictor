@@ -30,15 +30,16 @@ const CONTROL_RE = /[\u0000-\u0009\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u
 const STRAY_VS16_RE = /(?:(?<!\p{Emoji_Presentation}|\p{Extended_Pictographic}|[\u2600-\u27BF#*0-9])\uFE0F|(?<=[#*0-9])\uFE0F(?!\u20E3)|(?<![#*0-9]\uFE0F?)\u20E3)/u
 const STRAY_ZWJ_RE = /(?<!\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)\u200D|\u200D(?!\p{Extended_Pictographic})/u
 const ZALGO_RE = /\p{M}{4,}/u
-const MARKDOWN_UNSAFE_RE = /!\[[^\]]*\]\s*[\(\[]|\]\(\s*(?:(?:javascript|data|vbscript|file):|java&#)/iu
+const MARKDOWN_UNSAFE_RE = /!\[[^\]]*\]\s*[\(\[]|\]\s*\(\s*<?(?:(?:javascript|data|vbscript|file):|java&#|&#x?[0-9a-f]+;?(?:avascript)?|javascript&#)|<(?:javascript|data|vbscript|file):/iu
 const ZERO_WIDTH_BLANK_RE = /[\u200B\u200C\u200D\u2060\u2800\u3164\uFE00-\uFE0F\s]+/gu
-const PROTOCOL_MARKER_RE = /<\|[^>]*\|>|<｜[^｜]*｜>|<<\/?SYS>>|\[\/?INST\]|<!\[CDATA\[|<!--|<\?|<\s*\/?\s*(?:next_user_message_prediction|system|assistant|user|developer|tool_call|tool_result|function_calls|invoke|thinking|reasoning|instructions|prompt|rules|math|mtext)\b[^>]*>/iu
+const PROTOCOL_MARKER_RE = /[<＜][|｜][^|｜]*[|｜][>＞]|<<\/?SYS>>|\[\/?INST\]|<!\[CDATA\[|<!--|<\?|[<＜]\s*\/?\s*(?:next_user_message_prediction|system|assistant|user|developer|tool_call|tool_result|function_calls|invoke|thinking|reasoning|instructions|prompt|rules|math|mtext)\b[^>＞]*[>＞]/iu
 // Match actual HTML/XML markup tags (including HTML5 `<svg/onload=...>` slash attribute separators)
 // without rejecting TypeScript generics (`Promise<string>`), boolean comparisons (`len() <i && j > 0`),
 // or CLI placeholders (`--input <input>`).
-const HTML_TAG_NAMES = 'a|abbr|address|article|aside|audio|b|base|bdi|bdo|blockquote|body|br|button|canvas|caption|cite|code|col|colgroup|data|datalist|dd|del|details|dfn|dialog|div|dl|dt|em|embed|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|i|iframe|img|input|ins|kbd|label|legend|li|link|main|map|mark|meta|meter|nav|noscript|object|ol|optgroup|option|output|p|param|picture|pre|progress|q|rp|rt|ruby|s|samp|script|section|select|small|source|span|strong|style|sub|summary|sup|svg|table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|track|u|ul|var|video|wbr'
+const HTML_TAG_NAMES = 'a|abbr|address|article|aside|audio|b|base|bdi|bdo|blockquote|body|br|button|canvas|caption|cite|code|col|colgroup|data|datalist|dd|del|details|dfn|dialog|div|dl|dt|em|embed|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|i|iframe|img|input|ins|kbd|label|legend|li|link|main|map|mark|meta|meter|nav|noscript|object|ol|optgroup|option|output|p|param|picture|pre|progress|q|rp|rt|ruby|s|samp|script|section|select|small|source|span|strong|style|sub|summary|sup|svg|table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|track|u|ul|var|video|wbr|foreignObject|marquee|animate|set|keygen|isindex'
+const CLI_PLACEHOLDER_TAGS = 'input|output|var|title|label|data|cite|code|time|link|meta|source|track|param|base'
 const HTML_TAG_RE = new RegExp(
-  `(?<![A-Za-z0-9_])(?:<\\/(?:${HTML_TAG_NAMES})\\s*>|<(?:${HTML_TAG_NAMES})(?:[\\s/]+[A-Za-z_:][\\w:.-]*(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s"'=<>\`&|]+))?)+\\s*\\/?>|(?<!(?:--[A-Za-z0-9_-]{1,32}\\s))<(?:${HTML_TAG_NAMES})\\s*\\/?>)`,
+  `(?<![A-Za-z0-9_])(?:<\\/(?:${HTML_TAG_NAMES})\\s*>|<(?:${HTML_TAG_NAMES})(?:[\\s/]+[A-Za-z_:][\\w:.-]*(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s"'=<>\`&|]+))?)+\\s*(?:\\/?>|$)|(?<!(?:--[A-Za-z0-9_-]{1,32}\\s))<(?:${CLI_PLACEHOLDER_TAGS})\\s*\\/?>|<(?!(?:${CLI_PLACEHOLDER_TAGS})\\s*\\/?>)(?:${HTML_TAG_NAMES})\\s*\\/?>)`,
   'iu',
 )
 
@@ -198,7 +199,7 @@ export function validateSuggestionText(raw, options) {
   if (/[\r\n\u0085\u2028\u2029]/u.test(text)) return { ok: false, reason: 'multiline' }
   if (CONTROL_RE.test(text) || STRAY_VS16_RE.test(text) || STRAY_ZWJ_RE.test(text) || ZALGO_RE.test(text) || hasLoneSurrogate(text)) return { ok: false, reason: 'control-character' }
   if (PROTOCOL_MARKER_RE.test(text)) return { ok: false, reason: 'protocol-marker' }
-  if ((text.includes('<') && HTML_TAG_RE.test(text)) || ((text.includes('](') || text.includes('![')) && MARKDOWN_UNSAFE_RE.test(text))) return { ok: false, reason: 'html-tag' }
+  if ((text.includes('<') && HTML_TAG_RE.test(text)) || ((text.includes('](') || text.includes('] (') || text.includes('![') || text.includes('<')) && MARKDOWN_UNSAFE_RE.test(text))) return { ok: false, reason: 'html-tag' }
   // A long payload is rejected, never truncated: truncation can cut a negation,
   // an object, or a qualifier out of the candidate.
   if (countGraphemes(text) > maxGraphemes) return { ok: false, reason: 'too-long' }

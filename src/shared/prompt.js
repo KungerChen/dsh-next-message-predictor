@@ -114,8 +114,8 @@ export function detectConversationLanguage(messages) {
       if (recentVerdict !== '') return recentVerdict
     }
   }
-  if (sawUsers === 1 && recentNonCli.length > 0) {
-    const recentVerdict = classifyLangText(recentNonCli[0])
+  if (recentNonCli.length > 0) {
+    const recentVerdict = classifyLangText(recentNonCli.join(' '))
     if (recentVerdict !== '') return recentVerdict
   }
   if (boundedUsers.length > 0) {
@@ -125,7 +125,8 @@ export function detectConversationLanguage(messages) {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i]
     if (m?.role === 'assistant' && typeof m.text === 'string') {
-      return classifyLangText(m.text) === 'en' ? 'en' : 'zh'
+      const verdict = classifyLangText(m.text)
+      if (verdict !== '') return verdict
     }
   }
   return 'zh'
@@ -360,7 +361,7 @@ function escapeTranscriptBody(raw) {
     .replace(INVISIBLE_UNICODE_RE, '')
     .replace(/\r\n?/gu, '\n')
     .replace(/([\v\f\u0085\u2028\u2029]+)/gu, '\n')
-    .replace(/<\|[^|]*\|>|<｜[^｜]*｜>|＜｜[^｜]*｜＞|<<\/?SYS>>|<(?:start|end)_of_turn>|<!\[CDATA\[|<!--/gu, '［delim］')
+    .replace(/[<＜][|｜][^|｜]*[|｜][>＞]|<<\/?SYS>>|<(?:start|end)_of_turn>|<!\[CDATA\[|<!--/gu, '［delim］')
     .replace(/\[\/?INST\]/giu, '［inst］')
     .replace(/^([ \t\u00A0\u3000]*#{1,6}[ \t]+)(System|Assistant|Developer|User|Tool|Human|用户|助手|系统)\b/gimu, '$1〔$2〕')
     .replace(/^([ \t\u00A0\u3000>#*+-]*(?:\d+[.)、]\s*)?(?:[*_`]+)?)[[［][\s\u00A0\u3000]*(User|Assistant|System|Developer|Tool|Human|用户|助手|系统)[\s\u00A0\u3000]*[\]］]/gimu, '$1［$2］')

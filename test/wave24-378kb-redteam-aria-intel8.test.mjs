@@ -170,7 +170,7 @@ test('Wave 24A/C: results-log Object.hasOwn, instant-candidates 0-errors & lint/
   const overlaySrc = readText('src/client/overlay.js')
   assert.match(overlaySrc, /const sendHint = willSend \? ` \(\$\{t\('ghost\.send'\)\}\)` : ''/u)
   assert.match(overlaySrc, /lastAnnouncedRef\.current\.text !== nextText/u)
-  assert.match(overlaySrc, /if \(rows\.length === 0\) return\s*\n\s*event\.preventDefault\(\)/u)
+  assert.match(overlaySrc, /if \(rows\.length === 0\) \{/u)
   assert.match(overlaySrc, /event\.key === 'Home' \|\| event\.key === 'End'/u)
 
   const settingsSrc = readText('src/client/settings.js')

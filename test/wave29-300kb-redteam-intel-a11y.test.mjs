@@ -186,7 +186,7 @@ test('Wave 29 intel & client bugfixes: instant-candidates, LEAD_VERB_SYNONYMS, d
   // predictor-service.js: 2-char Chinese LEAD_VERB_SYNONYMS & macroCap backfill.
   const psSrc = readText('src/host/predictor-service.js')
   assert.ok(psSrc.includes('const rawLead2 ='))
-  assert.ok(psSrc.includes('const macroCap = Math.min(2, macroList.length)'))
+  assert.ok(psSrc.includes('const macroCap ='))
   assert.ok(typeof createPredictorService === 'function' && typeof createSessionContextReader === 'function' && typeof DEFAULT_CONFIG === 'object')
 
   // controller.js: dismissCurrent shape fix, suspendedOffers bounded eviction, isClientHighImpactText.

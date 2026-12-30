@@ -399,6 +399,13 @@ function compactJsChunk(source) {
               i = j
               continue
             }
+            if (word === 'undefined' && (lastNonWsChar === '(' || lastNonWsChar === ',')) {
+              flushSep(ch, 'ident')
+              out += word
+              recordToken(word, 'ident', word, false)
+              i = j
+              continue
+            }
             flushSep('v', 'keyword')
             out += 'void 0'
             recordToken('0', 'number')
@@ -779,7 +786,20 @@ for (const relative of INPUTS) {
   if (startMatches.length !== endMatches.length) {
     throw new Error(`mismatched @nmp-host-only markers in ${relative}: ${startMatches.length} start vs ${endMatches.length} end`)
   }
-  const stripped = stripExports(stripImports(raw)).replace(/\/\* @nmp-host-only-start \*\/[\s\S]*?\/\* @nmp-host-only-end \*\//g, '')
+  let stripped = stripExports(stripImports(raw)).replace(/\/\* @nmp-host-only-start \*\/[\s\S]*?\/\* @nmp-host-only-end \*\//g, '')
+  // Wave 30: Shrink 254 `t('settings.xxx')` calls inside `createSettingsComponent` via a local prefix helper (`~-1.2 KB`, zero source churn!).
+  if (relative === 'src/client/settings.js') {
+    const sStart = stripped.indexOf('function createSettingsComponent(react, runtime, t) {')
+    const sEnd = stripped.indexOf('function nmpSwitch(')
+    if (sStart >= 0 && sEnd > sStart) {
+      const head = stripped.slice(0, sStart)
+      const mid = stripped.slice(sStart, sEnd)
+        .replace('function createSettingsComponent(react, runtime, t) {', "function createSettingsComponent(react, runtime, t) {\n  const _ts = (k) => t('settings.' + k)")
+        .replace(/\bt\('settings\.([^']+)'\)/g, "_ts('$1')")
+        .replace(/\bt\(`settings\.\$\{([^`]+)\}`\)/g, '_ts($1)')
+      stripped = head + mid + stripped.slice(sEnd)
+    }
+  }
   if (/@nmp-host-only/.test(stripped)) {
     throw new Error(`unstripped @nmp-host-only marker left in ${relative}`)
   }
@@ -1330,7 +1350,7 @@ function replaceTypeofChecks(src) {
       }
       if (mode === 'tpl') {
         if (ch === '\\' && i + 1 < n) { i += 2; continue }
-        if (ch === '$' && next === '{') { tplBraces.push(1); braceStack.push('tpl'); mode = 'code'; prevCh = lastCh; lastCh = '('; lastWord = ''; i += 2; continue }
+        if (ch === '$' && next === '{') { tplBraces.push(1); braceStack.push('tpl'); caseTernaryStack.push(-1); mode = 'code'; prevCh = lastCh; lastCh = '('; lastWord = ''; i += 2; continue }
         if (ch === '`') { mode = 'code'; prevCh = lastCh; lastCh = '`'; lastWord = '' }
         i += 1
         continue
@@ -1394,8 +1414,9 @@ function replaceTypeofChecks(src) {
   })
   // Run token-level alpha-renamer BEFORE mergeConsecutiveDecls so every 2nd+ `const`/`let` declarator stays visible.
   const BROWSER_GLOBALS = [
-    'document','window','navigator','performance','location','history','screen','localStorage','sessionStorage','crypto','fetch','console','alert','confirm','prompt','getComputedStyle','getSelection','matchMedia','requestAnimationFrame','cancelAnimationFrame','MutationObserver','ResizeObserver','IntersectionObserver','AbortController','AbortSignal','URL','URLSearchParams','Event','KeyboardEvent','MouseEvent','PointerEvent','FocusEvent','InputEvent','CustomEvent','Node','Element','HTMLElement','SVGElement','Document','Window','Range','Selection','Text','DocumentFragment','CSS','CSSStyleSheet','DOMRect','DOMParser','FormData','Headers','Request','Response','Blob','File','Intl','JSON','Math','Date','Array','Object','String','Number','Boolean','RegExp','Error','TypeError','RangeError','SyntaxError','Map','Set','WeakMap','WeakSet','Promise','Symbol','Proxy','Reflect','setTimeout','clearTimeout','setInterval','clearInterval','queueMicrotask','react','props','state','style','event','children','className','key','ref','current','value','label','title','type','name','status','origin','self','top','parent','length','frames','closed','opener','target',
+    'document','window','navigator','performance','location','history','screen','localStorage','sessionStorage','crypto','fetch','console','alert','confirm','prompt','getComputedStyle','getSelection','matchMedia','requestAnimationFrame','cancelAnimationFrame','MutationObserver','ResizeObserver','IntersectionObserver','AbortController','AbortSignal','URL','URLSearchParams','Event','KeyboardEvent','MouseEvent','PointerEvent','FocusEvent','InputEvent','CustomEvent','Node','Element','HTMLElement','SVGElement','Document','Window','Range','Selection','Text','DocumentFragment','CSS','CSSStyleSheet','DOMRect','DOMParser','FormData','Headers','Request','Response','Blob','File','Intl','JSON','Math','Date','Array','Object','String','Number','Boolean','RegExp','Error','TypeError','RangeError','SyntaxError','Map','Set','WeakMap','WeakSet','Promise','Symbol','Proxy','Reflect','setTimeout','clearTimeout','setInterval','clearInterval','queueMicrotask','react','props','style','children','className','key','ref','label','title','type','name','status','origin','self','top','parent','length','frames','closed','opener',
   ]
+  const SAFE_ALPHA_LOCALS = new Set(['state','event','assist','value','result','config','painted','current','text','target','body','index','message','candidates','anchor','next','options','error','patch','card','budget','entry','items','lines','draft','notice','session','prefix','suffix','action','input','panel','timer','width','height','count','found','saved','clean','match','parts','token','field','bytes','chars','limit','delay','start','delta','score','words','depth','total'])
   const NEVER_ALPHA = new Set([
     ...SAFE_SKIP_NAMES,
     ...TYPE_HELPER_GLOBALS,
@@ -1518,7 +1539,7 @@ function replaceTypeofChecks(src) {
       }
       if (mode === 'tpl') {
         if (ch === '\\' && i + 1 < n) { i += 2; continue }
-        if (ch === '$' && next === '{') { tplBraces.push(1); braceStack.push('tpl'); mode = 'code'; prevCh = lastCh; lastCh = '('; lastWord = ''; i += 2; continue }
+        if (ch === '$' && next === '{') { tplBraces.push(1); braceStack.push('tpl'); caseTernaryStack.push(-1); mode = 'code'; prevCh = lastCh; lastCh = '('; lastWord = ''; i += 2; continue }
         if (ch === '`') { mode = 'code'; prevCh = lastCh; lastCh = '`'; lastWord = '' }
         i += 1; continue
       }
@@ -1546,7 +1567,7 @@ function replaceTypeofChecks(src) {
     })
   }
   // Also mark unique non-prop/non-key function/arrow params (`(a, b) =>` / `function f(a, b)`) as alphaDecls safely.
-  const PARAM_SKIP = new Set(['react','event','state','props','style','children','key','ref','index','value','error','reason','result','config','options','signal','source','target','window','document','globalThis','arguments','undefined','null','true','false','async','await','this','super'])
+  const PARAM_SKIP = new Set(['react','props','style','children','key','ref','reason','signal','source','window','document','globalThis','arguments','undefined','null','true','false','async','await','this','super'])
   for (let ci = 0; ci < finalChunks.length; ci += 1) {
     if (isSkippedChunk(chunksList[ci])) continue
     const ch = finalChunks[ci]
@@ -1561,11 +1582,12 @@ function replaceTypeofChecks(src) {
       }
     }
   }
-  // Defense-in-depth: never alpha-rename any identifier that appears as an object key (`{ foo:` or `, foo:`) anywhere in code chunks.
+  // Defense-in-depth: never alpha-rename any identifier that appears as an object key (`{ foo:` or `, foo:`) anywhere in code chunks,
+  // EXCEPT verified lexer-safe locals in SAFE_ALPHA_LOCALS (scanAlphaTokens skips `isObjKey`/`isPropAccess`/`isMethodKey` and expands `isObjShorthand`).
   for (let ci = 0; ci < finalChunks.length; ci += 1) {
     if (isSkippedChunk(chunksList[ci])) continue
     for (const m of finalChunks[ci].matchAll(/[{,]\s*([A-Za-z_$][A-Za-z0-9_$]{3,})\s*:(?!=)/g)) {
-      alphaBlocked.add(m[1])
+      if (!SAFE_ALPHA_LOCALS.has(m[1])) alphaBlocked.add(m[1])
     }
   }
   const alphaMap = new Map()
@@ -1812,7 +1834,8 @@ function replaceTypeofChecks(src) {
   let domChunks = styleChunks
   if (free1B.length >= 3 && divSym && spanSym && btnSym) {
     const dH = free1B.shift(), sH = free1B.shift(), bH = free1B.shift()
-    domHelpers.push(`${dH}=(p,...c)=>react.createElement(${divSym},p,...c)`, `${sH}=(p,...c)=>react.createElement(${spanSym},p,...c)`, `${bH}=(p,...c)=>react.createElement(${btnSym},{type:${btnSym},...p},...c)`)
+    const rEH = nextShort()
+    domHelpers.push(`${rEH}=react.createElement`, `${dH}=(p,...c)=>${rEH}('div',p,...c)`, `${sH}=(p,...c)=>${rEH}('span',p,...c)`, `${bH}=(p,...c)=>${rEH}(${btnSym},{type:${btnSym},...p},...c)`)
     const divRe = new RegExp(`(?<![.\\w$])h\\(${divSym},`, 'g')
     const spanRe = new RegExp(`(?<![.\\w$])h\\(${spanSym},`, 'g')
     const btnRe = new RegExp(`(?<![.\\w$])h\\(${btnSym},\\{type:${btnSym},`, 'g')
@@ -1881,8 +1904,8 @@ function replaceTypeofChecks(src) {
               while (k < n && (src[k] === ' ' || src[k] === '\t')) k += 1
               const nxt = src[k] ?? ''
               const isShorthandOrKey = top === 'obj' && (lastCh === '{' || lastCh === ',') && (nxt === ',' || nxt === '}' || nxt === ':' || nxt === '(')
-              const isParam = top === 'paren' && (lastCh === '(' || lastCh === ',') && (nxt === ',' || nxt === ')' || nxt === '=')
-              if (nxt !== ':' && nxt !== '=' && !isShorthandOrKey && !isParam) {
+              // Wave 30: do NOT skip call args like `fn(document, ...)` / `fn(window, ...)` — verified 0 occurrences as param names!
+              if (nxt !== ':' && nxt !== '=' && !isShorthandOrKey) {
                 out += sym; prevCh = lastCh; lastCh = w[w.length - 1]; lastWord = w; i = j; continue
               }
             }
@@ -2072,6 +2095,115 @@ function replaceTypeofChecks(src) {
       return out + chunk.slice(pos)
     })
   }
+  // Wave 30: Self-contained `typeof document`/`window` check folds + boolean `===!0` / `new Map()` / `new Set()` helpers.
+  const bEqH = nextShort(), nMpH = nextShort(), nStH = nextShort()
+  domHelpers.push(`${bEqH}=v=>v===!0`, `${nMpH}=()=>new Map()`, `${nStH}=()=>new Set()`)
+  const docAlias = domHelpers.find((d) => d.includes("typeof document<'u'"))?.split('=')[0]
+  const winAlias = domHelpers.find((d) => d.includes("typeof window<'u'"))?.split('=')[0]
+  domChunks = domChunks.map((chunk, ci) => {
+    if (isSkippedChunk(chunksList[ci])) return chunk
+    return transformCodeOutsideStrings(chunk, (c) => {
+      let s = c
+        .replace(/(?<![.\w$])new Map\(\)/g, `${nMpH}()`)
+        .replace(/(?<![.\w$])new Set\(\)/g, `${nStH}()`)
+        .replace(/(?<![.\w$])([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\[\w+\])*)===!0(?![\w$])/g, `${bEqH}($1)`)
+        .replace(/(?<![.\w$])([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\[\w+\])*)!==!0(?![\w$])/g, `!${bEqH}($1)`)
+        .replace(/(^|[;\n(])([A-Za-z_$][\w$]*)\+=1(?=[;\n)])/g, '$1$2++')
+        .replace(/(^|[;\n(])([A-Za-z_$][\w$]*)-=1(?=[;\n)])/g, '$1$2--')
+      if (docAlias) {
+        s = s
+          .replace(/typeof document==='undefined'/g, `!${docAlias}`)
+          .replace(/typeof document!=='undefined'/g, docAlias)
+          .replace(/typeof document<'u'/g, docAlias)
+      }
+      if (winAlias) {
+        s = s
+          .replace(/typeof window==='undefined'/g, `!${winAlias}`)
+          .replace(/typeof window!=='undefined'/g, winAlias)
+          .replace(/typeof window<'u'/g, winAlias)
+      }
+      return s
+    })
+  })
+  // Wave 30: Self-contained compaction of `i18n.js` internal symbols (keeps wave9c slice & all contracts intact!).
+  const I18N_INTERNAL_RENAMES = [
+    ['NMP_RAW_DICTIONARIES', '_rD'],
+    ['NMP_UNPACKED_CACHE', '_uC'],
+    ['NMP_PLAIN_CACHE', '_pC'],
+    ['NMP_PARENT_LOCALES', '_pL'],
+    ['NMP_LANGUAGE_MEMO_KEY', '_lK'],
+    ['nmpUnescapePacked', '_uE'],
+    ['nmpPlainOf', '_pO'],
+    ['nmpDictionaryOf', '_dO'],
+    ['nmpPeekLocaleKey', '_pK'],
+  ]
+  domChunks = domChunks.map((chunk, ci) => {
+    if (!chunksList[ci].includes('function nmpUnpackLzAll')) return chunk
+    let s = chunk
+    for (const [oldNm, newNm] of I18N_INTERNAL_RENAMES) {
+      s = s.replace(new RegExp(`(?<![.\\w$])${oldNm}(?![\\w$])`, 'g'), newNm)
+    }
+    // Self-contained compaction of `i18n.js` bodies (keeps wave9c slice & all contracts intact, zero external helper refs).
+    s = transformCodeOutsideStrings(s, (c) => c
+      .replace(/^const /gm, 'let ')
+      .replace(/if\(dist>=len\)out\+=out\.slice\(start,start\+len\)\nelse for\(let k=0;k<len;k\+=1\)out\+=out\[start\+k\]/g, 'if(dist>=len)out+=out.slice(start,start+len);else for(let k=0;k<len;k++)out+=out[start+k]')
+      .replace(/\bconst (?=(?:cached|nextSeen|primary|dictionary|fallback|packed|plain|lines|start|code|dist|seed|next|idx|nl|end)\b)/g, 'let ')
+      .replace(/(?<![.\w$])(cached|nextSeen|primary|dictionary|fallback|packed|plain|lines|start|code|dist|seed|next)(?![\w$])/g, (m) => ({
+        cached: '_0', nextSeen: '_1', primary: '_2', dictionary: '_3', fallback: '_4',
+        packed: '_7', plain: '_8', lines: '_9',
+        start: 'a0', code: 'a1', dist: 'a2', seed: 'a3', next: 'a4',
+      }[m] ?? m)))
+    s = s.replace(/\bconst (?!NMP_DICTIONARIES\b)/g, 'let ')
+    return s
+  })
+  // Wave 30: Fold repeated `{ok:!1,[reasonKey]:x}` failure objects into a 2B helper per top key (net ~-550 B).
+  const failKeyCounts = new Map()
+  const FAIL_OBJ_RE = /\{ok:!1,\[([A-Za-z_$][\w$]*)\]:/g
+  for (let ci = 0; ci < domChunks.length; ci += 1) {
+    if (isSkippedChunk(chunksList[ci])) continue
+    transformCodeOutsideStrings(domChunks[ci], (c) => {
+      for (const m of c.matchAll(FAIL_OBJ_RE)) failKeyCounts.set(m[1], (failKeyCounts.get(m[1]) ?? 0) + 1)
+      return c
+    })
+  }
+  const failHelpers = []
+  for (const [kSym, cnt] of failKeyCounts) {
+    if (cnt >= 5) {
+      const fH = nextShort()
+      failHelpers.push([kSym, fH])
+      domHelpers.push(`${fH}=r=>({ok:!1,[${kSym}]:r})`)
+    }
+  }
+  if (failHelpers.length > 0) {
+    const fMap = new Map(failHelpers)
+    const F_CALL_RE = /\{ok:!1,\[([A-Za-z_$][\w$]*)\]:([^,{}]+)\}/g
+    domChunks = domChunks.map((chunk, ci) => {
+      if (isSkippedChunk(chunksList[ci])) return chunk
+      return transformCodeOutsideStrings(chunk, (c) => c.replace(F_CALL_RE, (m, k, v, offset) => {
+        if (!fMap.has(k)) return m
+        const needSp = offset > 0 && /[A-Za-z0-9_$]/.test(c[offset - 1])
+        return `${needSp ? ' ' : ''}${fMap.get(k)}(${v})`
+      }))
+    })
+  }
+  // Wave 30: Convert ALL non-contract `const ` declarations to `let ` (-2 B each, ~-860 B extra!) and merge adjacent single-line `let` decls!
+  domChunks = domChunks.map((chunk, ci) => {
+    if (isSkippedChunk(chunksList[ci])) return chunk
+    let s = transformCodeOutsideStrings(chunk, (c) => c.replace(/\bconst (?!PLUGIN_VERSION =|PLUGIN_BUILD_ID =|__NMP_I18N_KEYS =|NMP_LOCALE_|_iA=Array\.isArray)/g, 'let '))
+    if (docAlias) {
+      s = s
+        .replace(/typeof document==='undefined'/g, `!${docAlias}`)
+        .replace(/typeof document!=='undefined'/g, docAlias)
+        .replace(/typeof document<'u'/g, docAlias)
+    }
+    if (winAlias) {
+      s = s
+        .replace(/typeof window==='undefined'/g, `!${winAlias}`)
+        .replace(/typeof window!=='undefined'/g, winAlias)
+        .replace(/typeof window<'u'/g, winAlias)
+    }
+    return mergeConsecutiveDecls(s)
+  })
   // Wave 29: Shrink 18 non-contract 3B preamble helpers to collision-free 2B symbols (keeping `_iA`, `_is`, `_if`, `_io`, `_in` verbatim for Wave 22+ contracts!).
   const PREAMBLE_3B_HELPERS = ['_ib','_nf','_ni','_mx','_mn','_mr','_mf','_of','_ok','_pf','_js','_dn','_ae','_re','_pd','_sp','_ps','_ds']
   const preambleRename = new Map()
@@ -2099,7 +2231,7 @@ function replaceTypeofChecks(src) {
   for (const s2 of alphaMap.values()) if (s2.length === 2) promotableSyms.add(s2)
   for (const s2 of renameMap.values()) if (s2.length === 2) promotableSyms.add(s2)
   for (const s2 of hookAliases.values()) if (s2.length === 2) promotableSyms.add(s2)
-  for (const s2 of [ctH, stH, brH, oeH, ocH, jpH, afH]) if (s2.length === 2) promotableSyms.add(s2)
+  for (const s2 of [ctH, stH, brH, oeH, ocH, jpH, afH, bEqH, nMpH, nStH, ...failHelpers.map((x) => x[1])]) if (s2.length === 2) promotableSyms.add(s2)
   let finalInternDecls = internDecls
   let finalStyleDecls = styleHoistDecls
   let finalDomHelpers = domHelpers
@@ -2122,7 +2254,7 @@ function replaceTypeofChecks(src) {
     if (topSyms.length > 0) {
       const promoMap = new Map()
       for (let ti = 0; ti < topSyms.length; ti += 1) promoMap.set(topSyms[ti][0], left1B[ti])
-      const promoRe = new RegExp(`(?:(?<=\\.\\.\\.)|(?<![.\\w$]))(${[...promoMap.keys()].join('|')})(?![\\w$])`, 'g')
+      const promoRe = new RegExp(`(?:(?<=\\.\\.\\.)|(?<![.\\w$]))(${[...promoMap.keys()].map((k) => k.replace(/\$/g, '\\$')).join('|')})(?![\\w$])`, 'g')
       const applyPromo = (src) => transformCodeOutsideStrings(src, (c) => c.replace(promoRe, (m) => promoMap.get(m) ?? m))
       preambleStr = applyPromo(preambleStr)
       domChunks = domChunks.map((chunk, ci) => (isSkippedChunk(chunksList[ci]) ? chunk : applyPromo(chunk)))
@@ -2135,9 +2267,9 @@ function replaceTypeofChecks(src) {
       finalDomHelpers = domHelpers.map(applyPromo)
     }
   }
-  // Wave 29 post-pass: strip trailing commas before `}`/`]` left by earlier transforms.
+  // Wave 30 post-pass: strip trailing commas before `}`/`]` + universally ASI-safe newlines after `}` before `}|]|)|,|;`.
   domChunks = domChunks.map((chunk, ci) => (
-    isSkippedChunk(chunksList[ci]) ? chunk : transformCodeOutsideStrings(chunk, (c) => c.replace(/([^,\[;\s]),(?=[}\]])/g, '$1'))
+    isSkippedChunk(chunksList[ci]) ? chunk : transformCodeOutsideStrings(chunk, (c) => c.replace(/([^,\[;\s]),(?=[}\]])/g, '$1').replace(/\}\n(?=[}\]),;])/g, '}'))
   ))
   // Wave 29: Pack the interned string table via hoisted V5 LZ77 (`nmpUnpackLzAll`) whenever smaller.
   const otherDecls = [...finalStyleDecls, ...finalDomHelpers]
