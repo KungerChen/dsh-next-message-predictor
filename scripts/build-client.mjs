@@ -965,11 +965,15 @@ function applyMicroOptimizations(chunksList, rawDecls) {
   const allSkippedCode = chunksList.filter((c) => isSkippedChunk(c)).join('\n')
   // Build collision-free 2-byte short identifier pool excluding every existing 2-char token, JS keywords, and preamble helpers.
   const USED_2B = new Set(['do','if','in','of','as','is','_g','_s','_a','_d','_o','_n','_p','_r','_f','_m','_t','_c','_e','_i'])
-  for (const hm of ['_ae','_re','_js','_mf','_dn','_N','_u','_iA','_is','_if','_io','_in','_ib','_nf','_ni','_mx','_mn','_mr','_of','_ok','_pf','_pd','_sp','_ps','_ds']) {
+  for (const hm of ['_ae','_re','_js','_mf','_dn','_N','_u','_S','_M','_iA','_is','_if','_io','_in','_ib','_nf','_ni','_mx','_mn','_mr','_of','_ok','_pf','_pd','_sp','_ps','_ds']) {
     if (hm.length === 2) USED_2B.add(hm)
   }
-  for (const m of allCode.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$])\b/g)) USED_2B.add(m[1])
-  for (const m of allSkippedCode.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$])\b/g)) USED_2B.add(m[1])
+  let skippedCodeOnly = ''
+  transformCodeOutsideStrings(allSkippedCode, (c) => { skippedCodeOnly += c + ' '; return c })
+  let codeOnlyPre = ''
+  transformCodeOutsideStrings(allCode, (c) => { codeOnlyPre += c + ' '; return c })
+  for (const m of codeOnlyPre.matchAll(/(?<![A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$])(?![A-Za-z0-9_$])/g)) USED_2B.add(m[1])
+  for (const m of skippedCodeOnly.matchAll(/(?<![A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$])(?![A-Za-z0-9_$])/g)) USED_2B.add(m[1])
   const SHORT_FIRST = '$_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
   const SHORT_SECOND = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$'
   const SHORT_POOL = []
@@ -1001,25 +1005,27 @@ function applyMicroOptimizations(chunksList, rawDecls) {
     const outSet = new Set()
     const stack = []
     let lastTok = ''
+    let prevTok = ''
     let lastTokKind = ''
     let i = 0
     const n = src.length
     const OBJ_PRE = new Set(['=','(',',','[',':','?','!','&','|','+','-','*','%','<','>','~','^'])
-    const OBJ_KW = new Set(['return','throw','case','yield','await','in','of','typeof','void','delete','new','default'])
-    const IDENT_RE = /^[a-z][a-zA-Z0-9_]{4,}$/
+    const OBJ_KW = new Set(['return','throw','case','yield','await','in','of','typeof','void','delete','new','default','const','let','var'])
+    const IDENT_RE = /^(?:[a-z][a-zA-Z0-9_]{4,}|[A-Z][A-Z0-9_]{5,})$/
     while (i < n) {
       const ch = src[i]
       if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') { i += 1; continue }
       if (ch === '{') {
-        const isObj = OBJ_PRE.has(lastTok) || OBJ_KW.has(lastTok)
+        const isArrowBody = lastTok === '>' && prevTok === '='
+        const isObj = !isArrowBody && (OBJ_PRE.has(lastTok) || OBJ_KW.has(lastTok))
         stack.push(isObj ? 'obj' : 'block')
-        lastTok = '{'; lastTokKind = 'p'; i += 1; continue
+        prevTok = lastTok; lastTok = '{'; lastTokKind = 'p'; i += 1; continue
       }
-      if (ch === '}') { stack.pop(); lastTok = '}'; lastTokKind = 'p'; i += 1; continue }
-      if (ch === '(') { stack.push('paren'); lastTok = '('; lastTokKind = 'p'; i += 1; continue }
-      if (ch === ')') { stack.pop(); lastTok = ')'; lastTokKind = 'p'; i += 1; continue }
-      if (ch === '[') { stack.push('bracket'); lastTok = '['; lastTokKind = 'p'; i += 1; continue }
-      if (ch === ']') { stack.pop(); lastTok = ']'; lastTokKind = 'p'; i += 1; continue }
+      if (ch === '}') { stack.pop(); prevTok = lastTok; lastTok = '}'; lastTokKind = 'p'; i += 1; continue }
+      if (ch === '(') { stack.push('paren'); prevTok = lastTok; lastTok = '('; lastTokKind = 'p'; i += 1; continue }
+      if (ch === ')') { stack.pop(); prevTok = lastTok; lastTok = ')'; lastTokKind = 'p'; i += 1; continue }
+      if (ch === '[') { stack.push('bracket'); prevTok = lastTok; lastTok = '['; lastTokKind = 'p'; i += 1; continue }
+      if (ch === ']') { stack.pop(); prevTok = lastTok; lastTok = ']'; lastTokKind = 'p'; i += 1; continue }
       if (/[A-Za-z_$]/.test(ch)) {
         let j = i + 1
         while (j < n && /[A-Za-z0-9_$]/.test(src[j])) j += 1
@@ -1031,9 +1037,9 @@ function applyMicroOptimizations(chunksList, rawDecls) {
           const nxt = src[k] ?? ''
           if (nxt === ',' || nxt === '}' || nxt === ':' || nxt === '=' || nxt === '(') outSet.add(word)
         }
-        lastTok = word; lastTokKind = 'id'; i = j; continue
+        prevTok = lastTok; lastTok = word; lastTokKind = 'id'; i = j; continue
       }
-      lastTok = ch; lastTokKind = 'p'; i += 1
+      prevTok = lastTok; lastTok = ch; lastTokKind = 'p'; i += 1
     }
     return outSet
   }
@@ -1090,12 +1096,13 @@ function replaceTypeofChecks(src) {
   const tplBraces = []
   let regexInClass = false
   let lastCh = ''
+  let prevCh = ''
   let lastWord = ''
   while (i < n) {
     const ch = src[i]
     const next = i + 1 < n ? src[i + 1] : ''
     if (mode === 'code') {
-      if (ch === 't' && src.startsWith('typeof ', i) && lastCh !== '.' && lastCh !== '=' && lastWord !== 'typeof' && !(lastWord !== '' && /[\p{ID_Continue}$_]/u.test(lastCh))) {
+      if (ch === 't' && src.startsWith('typeof ', i) && lastCh !== '.' && !(lastCh === '=' && (prevCh === '=' || prevCh === '!')) && lastWord !== 'typeof' && !(lastWord !== '' && /[\p{ID_Continue}$_]/u.test(lastCh))) {
         const m = TYPEOF_RE.exec(src.slice(i, i + 96))
         if (m !== null) {
           const expr = m[1]
@@ -1104,7 +1111,7 @@ function replaceTypeofChecks(src) {
           const afterCh = src[i + m[0].length] ?? ''
           if (!TYPE_HELPER_GLOBALS.has(expr.split(/[.?]/)[0]) && afterCh !== '*') {
             out += `${op === '!==' ? '!' : ''}${TYPE_FN[typ]}(${expr})`
-            lastCh = ')'
+            prevCh = lastCh; lastCh = ')'
             lastWord = ''
             i += m[0].length
             continue
@@ -1137,13 +1144,13 @@ function replaceTypeofChecks(src) {
         let j = i + 1
         while (j < n && /[\p{ID_Continue}$_]/u.test(src[j])) j += 1
         lastWord = src.slice(i, j)
-        lastCh = lastWord[lastWord.length - 1]
+        prevCh = lastCh; lastCh = lastWord[lastWord.length - 1]
         out += lastWord
         i = j
         continue
       }
       out += ch
-      if (ch !== ' ' && ch !== '\t' && ch !== '\n') { lastCh = ch; lastWord = '' }
+      if (ch !== ' ' && ch !== '\t' && ch !== '\n') { prevCh = lastCh; lastCh = ch; lastWord = '' }
       i += 1
       continue
     }
@@ -1190,6 +1197,8 @@ function replaceTypeofChecks(src) {
     s = s.replace(/(?<![.\w$])JSON\.stringify\(/g, '_js(')
     s = s.replace(/(?<![.\w$])Math\.floor\(/g, '_mf(')
     s = s.replace(/(?<![.\w$])Date\.now\(/g, '_dn(')
+    s = s.replace(/(?<![.\w$])(?<!\bnew\s+)String\(/g, '_S(')
+    s = s.replace(/(?<![.\w$])(?<!\bnew\s+)Number\(/g, '_M(')
     s = s.replace(/(?<![.\w$])void\s+0\b(?![\w$:])/g, '_u')
     s = s.replace(/(?<=[=:,(\[?!&|]\s*|return\s+|case\s+|throw\s+)null\b(?!\s*:)/g, '_N')
     s = s.replace(/(?<![.\w$])([A-Za-z_$][\w$]*)\.addEventListener\(/g, '_ae($1,')
@@ -1341,12 +1350,26 @@ function replaceTypeofChecks(src) {
     }
     return out + chunk.slice(pos)
   })
-  // Safe consecutive single-line `const`/`let` merging (only balanced `()[]{}` lines with `=`).
+  // Safe consecutive single-line `const`/`let` merging (rejects top-level `;` and tracks multi-line template literals).
   const mergeConsecutiveDecls = (src) => {
     const lines = src.split('\n')
     const out = []
     let prevKind = ''
     let prevBalanced = false
+    let inTemplate = false
+    const updateTemplateState = (ln, startInTpl) => {
+      let mode = startInTpl ? '`' : ''
+      for (let i = 0; i < ln.length; i += 1) {
+        const c = ln[i]
+        if (mode !== '') {
+          if (c === '\\') { i += 1; continue }
+          if (c === mode) mode = ''
+          continue
+        }
+        if (c === "'" || c === '"' || c === '`') mode = c
+      }
+      return mode === '`'
+    }
     const isBalancedDecl = (ln) => {
       let p = 0, b = 0, k = 0
       let mode = ''
@@ -1358,6 +1381,7 @@ function replaceTypeofChecks(src) {
           continue
         }
         if (c === "'" || c === '"' || c === '`') { mode = c; continue }
+        if (c === ';' && p === 0 && b === 0 && k === 0) return false
         if (c === '(') p += 1
         else if (c === ')') p -= 1
         else if (c === '{') b += 1
@@ -1372,6 +1396,13 @@ function replaceTypeofChecks(src) {
     }
     for (let i = 0; i < lines.length; i += 1) {
       const ln = lines[i]
+      if (inTemplate) {
+        out.push(ln)
+        inTemplate = updateTemplateState(ln, true)
+        prevKind = ''
+        prevBalanced = false
+        continue
+      }
       const kind = ln.startsWith('const ') ? 'const' : ln.startsWith('let ') ? 'let' : ''
       if (kind !== '' && prevKind === kind && prevBalanced && !ln.startsWith(`${kind} [`)) {
         out[out.length - 1] += ',' + ln.slice(kind.length + 1)
@@ -1381,11 +1412,165 @@ function replaceTypeofChecks(src) {
         prevKind = kind
         prevBalanced = kind !== '' && isBalancedDecl(ln)
       }
+      inTemplate = updateTemplateState(ln, false)
     }
     return out.join('\n')
   }
   const mergedChunks = finalChunks.map((chunk, ci) => (isSkippedChunk(chunksList[ci]) ? chunk : mergeConsecutiveDecls(chunk)))
-  return { chunks: mergedChunks, internDecl: internDecls.length > 0 ? `const ${internDecls.join(',')};` : '' }
+  // Token-level alpha-renamer for multi-decl locals & params (Wave 25B B1): zero IC impact, shorthand-expanding, collision-free 2-byte symbols.
+  const NEVER_ALPHA = new Set([
+    ...SAFE_SKIP_NAMES,
+    ...TYPE_HELPER_GLOBALS,
+    ...Object.getOwnPropertyNames(globalThis),
+    'break','case','catch','class','const','continue','debugger','default','delete','do','else','enum','export','extends','false','finally','for','function','if','import','in','instanceof','let','new','null','return','super','switch','this','throw','true','try','typeof','var','void','while','with','yield','await','async','static','from','of','get','set','target','undefined','arguments','eval','name','status','history','location','self','top','parent','origin','length','frames','screen','closed','opener','event','Infinity','NaN','parseInt','parseFloat','isFinite','isNaN','encodeURI','decodeURI','encodeURIComponent','decodeURIComponent','setTimeout','clearTimeout','setInterval','clearInterval','queueMicrotask','getComputedStyle','getSelection','matchMedia','requestAnimationFrame','cancelAnimationFrame','createClient','PLUGIN_VERSION','PLUGIN_BUILD_ID','NMP_DICTIONARIES','__NMP_I18N_KEYS','NMP_LOCALE_ZH','NMP_LOCALE_EN','NMP_LOCALE_JA','NMP_LOCALE_KO','NMP_LOCALE_ES','NMP_LOCALE_FR','NMP_LOCALE_DE','NMP_LOCALE_RU','NMP_LOCALE_PT',
+  ])
+  const alphaStats = new Map()
+  const alphaLabels = new Set()
+  const alphaDecls = new Set()
+  const scanAlphaTokens = (src, onIdent) => {
+    let i = 0
+    const n = src.length
+    let mode = 'code'
+    const braceStack = []
+    const tplBraces = []
+    let regexInClass = false
+    let lastCh = ''
+    let prevCh = ''
+    let prev2Ch = ''
+    let lastWord = ''
+    let prevWord = ''
+    const OBJ_PRE = new Set(['=','(',',','[',':','?','!','&','|','+','-','*','%','<','>','~','^'])
+    const OBJ_KW = new Set(['return','throw','case','yield','await','in','of','typeof','void','delete','new','default','const','let','var'])
+    while (i < n) {
+      const ch = src[i]
+      const next = i + 1 < n ? src[i + 1] : ''
+      if (mode === 'code') {
+        if (ch === '/' && next === '/') { while (i < n && src[i] !== '\n') i += 1; continue }
+        if (ch === "'" || ch === '"' || ch === '`' || (ch === '/' && (lastCh === '' || '(,=:[!&|?;{}~^+-*%<>'.includes(lastCh) || REGEX_PRECEDING_KEYWORDS.has(lastWord)))) {
+          if (ch === "'") mode = 'sq'
+          else if (ch === '"') mode = 'dq'
+          else if (ch === '`') mode = 'tpl'
+          else { mode = 'regex'; regexInClass = false }
+          i += 1; continue
+        }
+        if (ch === '{') {
+          if (tplBraces.length > 0) tplBraces[tplBraces.length - 1] += 1
+          const isArrowBody = lastCh === '>' && prevCh === '='
+          const isObj = !isArrowBody && (OBJ_PRE.has(lastCh) || OBJ_KW.has(lastWord))
+          braceStack.push(isObj ? 'obj' : 'block')
+          prev2Ch = prevCh; prevCh = lastCh; lastCh = '{'; prevWord = lastWord; lastWord = ''; i += 1; continue
+        }
+        if (ch === '[') {
+          braceStack.push('arr')
+          prev2Ch = prevCh; prevCh = lastCh; lastCh = '['; prevWord = lastWord; lastWord = ''; i += 1; continue
+        }
+        if (ch === ']') {
+          if (braceStack[braceStack.length - 1] === 'arr') braceStack.pop()
+          prev2Ch = prevCh; prevCh = lastCh; lastCh = ']'; prevWord = lastWord; lastWord = ''; i += 1; continue
+        }
+        if (ch === '(') {
+          braceStack.push('paren')
+          prev2Ch = prevCh; prevCh = lastCh; lastCh = '('; prevWord = lastWord; lastWord = ''; i += 1; continue
+        }
+        if (ch === ')') {
+          if (braceStack[braceStack.length - 1] === 'paren') braceStack.pop()
+          prev2Ch = prevCh; prevCh = lastCh; lastCh = ')'; prevWord = lastWord; lastWord = ''; i += 1; continue
+        }
+        if (ch === '}') {
+          if (tplBraces.length > 0) {
+            tplBraces[tplBraces.length - 1] -= 1
+            if (tplBraces[tplBraces.length - 1] === 0) { tplBraces.pop(); braceStack.pop(); mode = 'tpl'; i += 1; continue }
+          }
+          braceStack.pop()
+          prev2Ch = prevCh; prevCh = lastCh; lastCh = '}'; prevWord = lastWord; lastWord = ''; i += 1; continue
+        }
+        if (/[\p{ID_Start}$_]/u.test(ch)) {
+          let j = i + 1
+          while (j < n && /[\p{ID_Continue}$_]/u.test(src[j])) j += 1
+          const word = src.slice(i, j)
+          let k = j
+          while (k < n && (src[k] === ' ' || src[k] === '\t' || src[k] === '\n')) k += 1
+          const nxt = src[k] ?? ''
+          const top = braceStack[braceStack.length - 1]
+          const isPropAccess = lastCh === '.' && prevCh !== '.'
+          const isObjKey = top === 'obj' && (lastCh === '{' || lastCh === ',') && nxt === ':'
+          const isObjShorthand = top === 'obj' && (lastCh === '{' || lastCh === ',') && (nxt === ',' || nxt === '}' || nxt === '=')
+          const isMethodKey = top === 'obj' && (lastCh === '{' || lastCh === ',') && nxt === '('
+          const isAccessor = lastWord === 'get' || lastWord === 'set'
+          const isLabel = lastWord === 'break' || lastWord === 'continue' || (top !== 'obj' && (lastCh === '' || lastCh === ';' || lastCh === '{' || lastCh === '}') && nxt === ':')
+          const isDecl = !isPropAccess && !isObjKey && !isMethodKey && (lastWord === 'const' || lastWord === 'let' || lastWord === 'var' || lastWord === 'function' || (lastWord === '*' && prevWord === 'function') || isObjShorthand || (lastCh === '(' && prevWord === 'catch'))
+          onIdent(i, j, word, { isPropAccess, isObjKey, isObjShorthand, isMethodKey, isAccessor, isLabel, isDecl })
+          prevWord = lastWord; lastWord = word; prev2Ch = prevCh; prevCh = lastCh; lastCh = word[word.length - 1]; i = j; continue
+        }
+        if (ch !== ' ' && ch !== '\t' && ch !== '\n') { prev2Ch = prevCh; prevCh = lastCh; lastCh = ch; prevWord = lastWord; lastWord = '' }
+        i += 1; continue
+      }
+      if (mode === 'sq' || mode === 'dq') {
+        const q = mode === 'sq' ? "'" : '"'
+        if (ch === '\\' && i + 1 < n) { i += 2; continue }
+        if (ch === q || ch === '\n') { mode = 'code'; prev2Ch = prevCh; prevCh = lastCh; lastCh = q; lastWord = '' }
+        i += 1; continue
+      }
+      if (mode === 'tpl') {
+        if (ch === '\\' && i + 1 < n) { i += 2; continue }
+        if (ch === '$' && next === '{') { tplBraces.push(1); braceStack.push('tpl'); mode = 'code'; prev2Ch = prevCh; prevCh = lastCh; lastCh = '('; lastWord = ''; i += 2; continue }
+        if (ch === '`') { mode = 'code'; prev2Ch = prevCh; prevCh = lastCh; lastCh = '`'; lastWord = '' }
+        i += 1; continue
+      }
+      if (mode === 'regex') {
+        if (ch === '\\' && i + 1 < n && next !== '\n') { i += 2; continue }
+        if (ch === '[') regexInClass = true
+        else if (ch === ']') regexInClass = false
+        else if ((ch === '/' && !regexInClass) || ch === '\n') { mode = 'code'; prev2Ch = prevCh; prevCh = lastCh; lastCh = '/'; lastWord = ''; regexInClass = false }
+        i += 1; continue
+      }
+    }
+  }
+  const alphaBlocked = new Set()
+  for (let ci = 0; ci < mergedChunks.length; ci += 1) {
+    if (isSkippedChunk(chunksList[ci])) continue
+    scanAlphaTokens(mergedChunks[ci], (_s, _e, word, flags) => {
+      if (word.length < 4 || NEVER_ALPHA.has(word)) return
+      if (flags.isLabel) { alphaLabels.add(word); return }
+      if (flags.isMethodKey || flags.isAccessor) { alphaBlocked.add(word); return }
+      if (flags.isPropAccess || flags.isObjKey) return
+      let st = alphaStats.get(word)
+      if (st === undefined) { st = { norm: 0, sh: 0 }; alphaStats.set(word, st) }
+      if (flags.isDecl) alphaDecls.add(word)
+      if (flags.isObjShorthand) st.sh += 1
+      else st.norm += 1
+    })
+  }
+  // Never rename any identifier whose name also appears as a bare top-level global ref inside a non-skipped chunk if it wasn't declared via `const/let/var/function/shorthand`
+  const alphaMap = new Map()
+  const alphaCandidates = []
+  for (const [word, st] of alphaStats) {
+    if (!alphaDecls.has(word) || alphaLabels.has(word) || alphaBlocked.has(word) || NEVER_ALPHA.has(word)) continue
+    if (rawDecls.has(word) && !SAFE_SHORTEN_RE.test(word)) continue
+    const netSave = st.norm * (word.length - 2) - st.sh * 3
+    if (netSave >= 4) alphaCandidates.push([netSave, word])
+  }
+  alphaCandidates.sort((a, b) => b[0] - a[0])
+  for (const [, word] of alphaCandidates) alphaMap.set(word, nextShort())
+  const finalAlphaChunks = alphaMap.size === 0 ? mergedChunks : mergedChunks.map((chunk, ci) => {
+    if (isSkippedChunk(chunksList[ci])) return chunk
+    const edits = []
+    scanAlphaTokens(chunk, (s, e, word, flags) => {
+      if (flags.isPropAccess || flags.isObjKey || flags.isMethodKey || flags.isAccessor || flags.isLabel) return
+      const sym = alphaMap.get(word)
+      if (sym !== undefined) edits.push([s, e, flags.isObjShorthand ? `${word}:${sym}` : sym])
+    })
+    if (edits.length === 0) return chunk
+    let out = ''
+    let pos = 0
+    for (let ei = 0; ei < edits.length; ei += 1) {
+      const [s, e, rep] = edits[ei]
+      out += chunk.slice(pos, s) + rep
+      pos = e
+    }
+    return out + chunk.slice(pos)
+  })
+  return { chunks: finalAlphaChunks, internDecl: internDecls.length > 0 ? `const ${internDecls.join(',')};` : '' }
 }
 
 const { chunks: optChunks, internDecl } = applyMicroOptimizations(chunks, declared)
@@ -1398,7 +1583,7 @@ window.__ModuleLoader__.load({
     var module = { exports: {} };
     var exports = module.exports;
     var react = require("react");
-    const _iA=Array.isArray,_is=v=>typeof v==='string',_if=v=>typeof v==='function',_io=v=>typeof v==='object',_in=v=>typeof v==='number',_ib=v=>typeof v==='boolean',_nf=Number.isFinite,_ni=Number.isInteger,_mx=Math.max,_mn=Math.min,_mr=Math.round,_mf=Math.floor,_of=Object.freeze,_ok=Object.keys,_pf=parseFloat,_js=JSON.stringify,_dn=Date.now,_g=globalThis,_N=null,_u=void 0,_ae=(t,e,f,o)=>t.addEventListener(e,f,o),_re=(t,e,f,o)=>t.removeEventListener(e,f,o),_pd=e=>e?.preventDefault?.(),_sp=e=>e?.stopPropagation?.(),_ps=e=>{e?.preventDefault?.();e?.stopPropagation?.()},_ds='data-nmp-setting';
+    const _iA=Array.isArray,_is=v=>typeof v==='string',_if=v=>typeof v==='function',_io=v=>typeof v==='object',_in=v=>typeof v==='number',_ib=v=>typeof v==='boolean',_nf=Number.isFinite,_ni=Number.isInteger,_mx=Math.max,_mn=Math.min,_mr=Math.round,_mf=Math.floor,_of=Object.freeze,_ok=Object.keys,_pf=parseFloat,_js=JSON.stringify,_dn=Date.now,_g=globalThis,_N=null,_u=void 0,_S=String,_M=Number,_ae=(t,e,f,o)=>t.addEventListener(e,f,o),_re=(t,e,f,o)=>t.removeEventListener(e,f,o),_pd=e=>e?.preventDefault?.(),_sp=e=>e?.stopPropagation?.(),_ps=e=>{e?.preventDefault?.();e?.stopPropagation?.()},_ds='data-nmp-setting';
 ${internDecl ? `    ${internDecl}\n` : ''}
 ${optChunks.join('\n')}
 

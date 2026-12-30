@@ -55,11 +55,16 @@ const INTERRUPTED_FINISH = new Set(['threw', 'missing', 'orphaned'])
 const SHARED_STORES = Symbol.for('dsh-next-message-predictor.ledger-stores.v2')
 
 const DAY_KEY_FORMATTERS = new Map()
+const DAY_KEY_MINUTE_CACHE = new Map()
 
 /** 计算一个 IANA 时区下的日历日键（YYYY-MM-DD）。 */
 export function dayKey(nowMs, timeZone) {
-  const date = new Date(nowMs)
   const tz = typeof timeZone === 'string' && timeZone !== '' ? timeZone : 'UTC'
+  const bucket = Math.floor(nowMs / 60_000)
+  const cacheKey = `${tz}\0${bucket}`
+  const cached = DAY_KEY_MINUTE_CACHE.get(cacheKey)
+  if (cached !== undefined) return cached
+  const date = new Date(nowMs)
   try {
     let formatter = DAY_KEY_FORMATTERS.get(tz)
     if (formatter === undefined) {
@@ -72,9 +77,15 @@ export function dayKey(nowMs, timeZone) {
       if (DAY_KEY_FORMATTERS.size >= 32) DAY_KEY_FORMATTERS.clear()
       DAY_KEY_FORMATTERS.set(tz, formatter)
     }
-    return formatter.format(date)
+    const result = formatter.format(date)
+    if (DAY_KEY_MINUTE_CACHE.size >= 512) DAY_KEY_MINUTE_CACHE.delete(DAY_KEY_MINUTE_CACHE.keys().next().value)
+    DAY_KEY_MINUTE_CACHE.set(cacheKey, result)
+    return result
   } catch {
-    return date.toISOString().slice(0, 10)
+    const result = date.toISOString().slice(0, 10)
+    if (DAY_KEY_MINUTE_CACHE.size >= 512) DAY_KEY_MINUTE_CACHE.delete(DAY_KEY_MINUTE_CACHE.keys().next().value)
+    DAY_KEY_MINUTE_CACHE.set(cacheKey, result)
+    return result
   }
 }
 

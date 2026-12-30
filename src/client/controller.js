@@ -1225,6 +1225,11 @@ export function createClientRuntime(options) {
         shallowEq(prev.route, nextState.route) &&
         shallowEq(prev.budget, nextState.budget) &&
         shallowEq(prev.localBuild, nextState.localBuild) &&
+        shallowEq(prev.capabilities, nextState.capabilities) &&
+        shallowEq(prev.mainPrefixStatus, nextState.mainPrefixStatus) &&
+        shallowEq(prev.diagnostics?.counters, nextState.diagnostics?.counters) &&
+        (prev.diagnostics?.recent?.length ?? 0) === (nextState.diagnostics?.recent?.length ?? 0) &&
+        prev.diagnostics?.recent?.at?.(-1)?.at === nextState.diagnostics?.recent?.at?.(-1)?.at &&
         Array.isArray(prev.configErrors) && Array.isArray(nextState.configErrors) &&
         prev.configErrors.length === nextState.configErrors.length &&
         prev.configErrors.every((e, i) => e === nextState.configErrors[i])
@@ -2308,6 +2313,11 @@ export function createClientRuntime(options) {
       const current = latestEnv
       const assist = assistStore.getSnapshot()
       const tkey = current !== null ? turnKeyOf(current) : ''
+      if (body.configRevision !== requestedRevision) {
+        clearPeekUpgrading()
+        void loadStatus()
+        return
+      }
       if (
         current !== null && sameAnchor(current, env) && !invalidatedAnchors.has(key) &&
         configStore.getSnapshot().revision === requestedRevision &&
@@ -2316,6 +2326,10 @@ export function createClientRuntime(options) {
         (sessionVersion === undefined || (sameSessionVersion(body.sessionVersion, sessionVersion) && currentSessionVersion(body.sessionVersion)))
       ) {
         clearPeekUpgrading()
+        backgroundRequestedAnchors.delete(key)
+        cachePeekedAnchors.delete(key)
+        cachePeekedAnchors.set(key, { status: 'hit', at: now() })
+        while (cachePeekedAnchors.size > CLIENT_SET_LIMIT) cachePeekedAnchors.delete(cachePeekedAnchors.keys().next().value)
         const stashedRing = offerRing(peekResult)
         offersBySession.delete(current.sessionId)
         offersBySession.set(current.sessionId, {
@@ -2501,12 +2515,24 @@ export function createClientRuntime(options) {
             text: p,
             source,
             recency: readLocalRecency(p),
-            poolRank: source === SOURCE_PINNED ? 0 : 1,
+            poolRank: source === SOURCE_PINNED ? 0 : source === SOURCE_CONTEXT ? 1 : 2,
             origIdx: matchedEntries.length,
           })
         }
       }
       addPool(configState.config.pinnedPhrases, SOURCE_PINNED)
+      if (!allowBlankTurn) {
+        const pKey = anchorIdentityKey(env)
+        const prov = provisionalByAnchor.get(pKey)
+        const curSess = coordinating() ? sessionStore.getSnapshot() : undefined
+        const provSvOk = !coordinating() || (prov?.sessionVersion && sameSessionVersion(prov.sessionVersion, curSess))
+        if (
+          prov && prov.expiresAt > now() && prov.configRevision === configState.revision && provSvOk &&
+          !invalidatedAnchors.has(pKey) && Array.isArray(prov.local) && prov.local.length > 0
+        ) {
+          addPool(prov.local.map((e) => e?.text), SOURCE_CONTEXT)
+        }
+      }
       if (configState.config.habitSuggestions === true) {
         addPool(sessionHabitsBySession.get(env.sessionId), SOURCE_HABIT)
       }
@@ -3572,7 +3598,7 @@ export function createClientRuntime(options) {
     }
     const removedText = state.candidates[index]
     const removedSrc = Array.isArray(state.sources) ? state.sources[index] : ''
-    if ((removedSrc === SOURCE_PINNED || removedSrc === SOURCE_HABIT) && typeof removedText === 'string') {
+    if ((removedSrc === SOURCE_PINNED || removedSrc === SOURCE_HABIT || removedSrc === SOURCE_CONTEXT) && typeof removedText === 'string') {
       noteLocalDemote(removedText)
     }
     const baseOrig = Array.isArray(state.originalIndices) && state.originalIndices.length === state.candidates.length

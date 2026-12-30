@@ -344,16 +344,19 @@ const SYSTEM_RULES = [
  * O08: options.turnFacts 是一行“回合事实”（不含正文），例如“本回合 12 次工具
  * 调用；修改文件 3 次；未观察到测试命令。”，放在对话记录之后、预测指令之前。
  */
-const INVISIBLE_UNICODE_RE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u2800\u3164\uFEFF\uFFA0\u{E0000}-\u{E007F}]/gu
+const INVISIBLE_UNICODE_RE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u2800\u3164\uFEFF\uFFA0\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu
 
 function sanitizePromptSnippet(text) {
-  return String(text ?? '').replace(INVISIBLE_UNICODE_RE, '').replace(/<\/?next_user_message_prediction\b[^>]*>/giu, '［nmp-tag］')
+  return String(text ?? '')
+    .replace(INVISIBLE_UNICODE_RE, '')
+    .replace(/[\r\n\u0085\u2028\u2029]+/gu, ' ')
+    .replace(/<\/?next_user_message_prediction\b[^>]*>/giu, '［nmp-tag］')
 }
 
 function escapeTranscriptBody(raw) {
   return raw
     .replace(INVISIBLE_UNICODE_RE, '')
-    .replace(/^([ \t\u00A0\u3000>#*-]*)[[［](User|Assistant|System|Developer|Tool|用户|助手|系统)[\s\u00A0\u3000]*[\]］]/gimu, '$1［$2］')
+    .replace(/^([ \t\u00A0\u3000>#*-]*)[[［][\s\u00A0\u3000]*(User|Assistant|System|Developer|Tool|用户|助手|系统)[\s\u00A0\u3000]*[\]］]/gimu, '$1［$2］')
     .replace(/^([ \t\u00A0\u3000>#*-]*)(Turn[\s\u00A0\u3000]+facts|回合事实|(?:System|Assistant|Developer|User|Tool|用户|助手|系统)[\s\u00A0\u3000]*[:：]|Note[\s\u00A0\u3000]*[:：]|补充[\s\u00A0\u3000]*[:：])/gimu, '$1〔$2〕')
     .replace(/<\/?next_user_message_prediction\b[^>]*>/giu, '［nmp-tag］')
 }

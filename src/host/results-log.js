@@ -89,9 +89,8 @@ export function matchScore(suggestion, message) {
   const editRatio = 1 - distance / maxLength
   // F06 / N18: Detect negation/permission polarity reversal (e.g. "提交并推送" vs "不要提交并推送")
   // so a 91% character-overlap opposite instruction is never counted as an effective send!
-  const negRe = /(?:不要|先别|暂不|不用(?!谢)|无需|跳过|取消|禁止|不得|不准|(?<![特区分别类识告])别(?![人的处])|don['’]?t|do not|\b(?:never|skip|cancel|without)\b|\bno\b(?!-op\b))/iu
-  const sugNeg = negRe.test(String(suggestion ?? ''))
-  const msgNeg = negRe.test(String(message ?? ''))
+  const sugNeg = MATCH_NEG_RE.test(String(suggestion ?? ''))
+  const msgNeg = MATCH_NEG_RE.test(String(message ?? ''))
   const intentReversed = sugNeg !== msgNeg
   return {
     exact: a.length === b.length && prefixChars === a.length,
@@ -105,16 +104,21 @@ export function matchScore(suggestion, message) {
 }
 
 function levenshtein(a, b) {
-  const previous = new Uint32Array(b.length + 1)
-  const current = new Uint32Array(b.length + 1)
+  let previous = new Uint32Array(b.length + 1)
+  let current = new Uint32Array(b.length + 1)
   for (let j = 0; j <= b.length; j += 1) previous[j] = j
   for (let i = 1; i <= a.length; i += 1) {
     current[0] = i
+    const ai = a[i - 1]
     for (let j = 1; j <= b.length; j += 1) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1
-      current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost)
+      const del = previous[j] + 1
+      const ins = current[j - 1] + 1
+      const sub = previous[j - 1] + (ai === b[j - 1] ? 0 : 1)
+      current[j] = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub)
     }
-    previous.set(current)
+    const tmp = previous
+    previous = current
+    current = tmp
   }
   return previous[b.length]
 }
@@ -149,11 +153,21 @@ function dayFormatter(timeZone) {
   return formatter
 }
 
+const MATCH_NEG_RE = /(?:不要|先别|暂不|不用(?!谢)|无需|跳过|取消|禁止|不得|不准|(?<![特区分别类识告])别(?![人的处])|don['’]?t|do not|\b(?:never|skip|cancel|without)\b|\bno\b(?!-op\b))/iu
+const DAY_KEY_MINUTE_CACHE = new Map()
+
 function dayKey(nowMs, timeZone) {
+  const zone = typeof timeZone === 'string' && timeZone !== '' ? timeZone : 'UTC'
+  const bucket = Math.floor(nowMs / 60_000)
+  const cacheKey = `${zone}\0${bucket}`
+  const cached = DAY_KEY_MINUTE_CACHE.get(cacheKey)
+  if (cached !== undefined) return cached
   const date = new Date(nowMs)
-  const formatter = dayFormatter(timeZone)
-  if (formatter === null) return date.toISOString().slice(0, 10)
-  return formatter.format(date)
+  const formatter = dayFormatter(zone)
+  const result = formatter === null ? date.toISOString().slice(0, 10) : formatter.format(date)
+  if (DAY_KEY_MINUTE_CACHE.size >= 512) DAY_KEY_MINUTE_CACHE.delete(DAY_KEY_MINUTE_CACHE.keys().next().value)
+  DAY_KEY_MINUTE_CACHE.set(cacheKey, result)
+  return result
 }
 
 

@@ -215,7 +215,7 @@ const REDACTION_RULES = [
   ],
   // CLI 凭据参数：curl -u/-U/--user/--proxy-user（支持组合短参数、空用户名与引号含空格密码）、curl -b/--cookie、docker/mysql/redis-cli/sshpass/htpasswd/aws configure、PowerShell ConvertTo-SecureString、Dockerfile ENV、JSON name/value（支持转义引号、多行与反序）。
   [
-    /\b(curl\b[^\r\n]{0,512}?(?:-[A-Za-z]*[uU]|--(?:proxy-)?user)(?:[ \t]*|=))(?:"([^/\s:@"\r\n]{0,64}:)((?:\\.|[^"\\\r\n]){3,128})"|'([^/\s:@'\r\n]{0,64}:)((?:\\.|[^'\\\r\n]){3,128})'|([^/\s:@"'`]{0,64}:)(?:"((?:\\.|[^"\\\r\n]){3,128})"|'((?:\\.|[^'\\\r\n]){3,128})'|([^\s"'`]{3,128})))/giu,
+    /\b(curl\b[^\r\n]{0,512}?(?:-[A-Za-z]*[uU]|--(?:proxy-)?user)(?:[ \t]*|=))(?:"([^/\s:@"\r\n]{0,64}:)((?:\\.|[^"\\\r\n]){3,128})"|'([^/\s:@'\r\n]{0,64}:)((?:\\.|[^'\\\r\n]){3,128})'|("(?:\\.|[^"\\\r\n]){0,64}":|'(?:\\.|[^'\\\r\n]){0,64}':|[^/\s:@"'`]{0,64}:)(?:"((?:\\.|[^"\\\r\n]){3,128})"|'((?:\\.|[^'\\\r\n]){3,128})'|([^\s"'`]{3,128})))/giu,
     (match, prefix, dqU, dqP, sqU, sqP, bU, bDqP, bSqP, bP) => {
       const q = dqP !== undefined ? '"' : sqP !== undefined ? "'" : ''
       const pq = bDqP !== undefined ? '"' : bSqP !== undefined ? "'" : ''
@@ -275,11 +275,19 @@ const REDACTION_RULES = [
     },
   ],
   [
-    /\b(ConvertTo-SecureString[ \t]+(?:(?:-(?:String|AsPlainText|Force))[ \t]+){0,4})(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&-][^\s"'`;|&]{3,255}))/giu,
+    /\b(ConvertTo-SecureString[ \t]+(?:(?:-(?:String|AsPlainText|Force))(?:[ \t:]+)){0,4})(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&-][^\s"'`;|&]{3,255}))/giu,
     (match, prefix, dq, sq, bare) => {
       const val = dq ?? sq ?? bare
       if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
       return `${prefix}"[REDACTED]"`
+    },
+  ],
+  [
+    /(?:"((?:\\.|[^"\\\r\n]){4,256})"|'((?:\\.|[^'\\\r\n]){4,256})')([ \t]*\|[ \t]*ConvertTo-SecureString\b)/giu,
+    (match, dq, sq, suffix) => {
+      const val = dq ?? sq
+      if (val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val)) return null
+      return `"[REDACTED]"${suffix}`
     },
   ],
   [
@@ -291,16 +299,16 @@ const REDACTION_RULES = [
     },
   ],
   [
-    new RegExp(`(\\{\\s*\\\\?"(?:name|key)\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\\\?"\\s*(?:,[^{}]{0,256})?,\\s*\\\\?"value\\\\?"\\s*:\\s*)(\\\\?")((?:\\\\.|[^"\\\\\\r\\n]){4,256})\\3`, 'giu'),
+    new RegExp(`(\\{(?:[^{}]{0,256},)?\\s*\\\\?"(?:name|key)\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\\\?"\\s*(?:,[^{}]{0,256})?,\\s*\\\\?"value\\\\?"\\s*:\\s*)(\\\\?")((?:\\\\(?!").|[^"\\\\\\r\\n]){4,256}?)\\3`, 'giu'),
     (match, prefix, keyName, q, val) => (SECRET_METADATA_SUFFIX_RE.test(keyName) || val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) ? null : `${prefix}${q}[REDACTED]${q}`),
   ],
   [
-    new RegExp(`(\\{\\s*\\\\?"value\\\\?"\\s*:\\s*)(\\\\?")((?:\\\\.|[^"\\\\\\r\\n]){4,256})\\2(\\s*(?:,[^{}]{0,256})?,\\s*\\\\?"(?:name|key)\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\\\?"\\s*(?:,[^{}]{0,256})?\\})`, 'giu'),
+    new RegExp(`(\\{(?:[^{}]{0,256},)?\\s*\\\\?"value\\\\?"\\s*:\\s*)(\\\\?")((?:\\\\(?!").|[^"\\\\\\r\\n]){4,256}?)\\2(\\s*(?:,[^{}]{0,256})?,\\s*\\\\?"(?:name|key)\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET))[A-Za-z0-9_-]{0,32})\\\\?"\\s*(?:,[^{}]{0,256})?\\})`, 'giu'),
     (match, prefix, q, val, suffix, keyName) => (SECRET_METADATA_SUFFIX_RE.test(keyName) || val === '[REDACTED]' || NOT_A_SECRET_VALUE.test(val) ? null : `${prefix}${q}[REDACTED]${q}${suffix}`),
   ],
   // 环境变量读取中的硬编码默认回退密文（支持 b/r/f 前缀、key=、可选括号/换行、.strip()/.trim() 与 LHS 秘密名；跳过元数据后缀，保留 os.getenv("PORT", "8080") 等良性默认值）。
   [
-    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*[:=][ \\t]*)?(os\\.environ\\.get|os\\.getenv)\\s*\\(\\s*(?:key\\s*=\\s*)?((?:["'][A-Za-z0-9_.-]{1,80}["']|[A-Za-z_][A-Za-z0-9_.]{0,80}))\\s*,\\s*(?:default\\s*=\\s*)?(?:\\(\\s*)?(?:[brfuBRFU]{0,2})(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})')(?:\\s*\\))?\\s*\\)`, 'giu'),
+    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*[:=][ \\t]*(?:\\(\\s*)?)?(os\\.environ\\.get|os\\.getenv)\\s*\\(\\s*(?:key\\s*=\\s*)?((?:["'][A-Za-z0-9_.-]{1,80}["']|[A-Za-z_][A-Za-z0-9_.]{0,80}))\\s*,\\s*(?:default\\s*=\\s*)?(?:\\(\\s*)?(?:[brfuBRFU]{0,2})(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})')(?:\\s*\\))?\\s*\\)`, 'giu'),
     (match, lhs, lhsName, fn, envKey, dqVal, sqVal) => {
       if (lhsName && SECRET_METADATA_SUFFIX_RE.test(lhsName)) return null
       const value = dqVal ?? sqVal
@@ -311,7 +319,7 @@ const REDACTION_RULES = [
     },
   ],
   [
-    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*[:=][ \\t]*)?(os\\.environ\\.get|os\\.getenv)\\s*\\(([^)\\r\\n]{1,120})\\)((?:\\.(?:strip|lstrip|rstrip)\\(\\))?)\\s+(or|if\\s+[^\\r\\n]{1,64}\\s+else)\\s+(?:\\(\\s*)?(?:[brfuBRFU]{0,2})(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})')(?:\\s*\\))?`, 'giu'),
+    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*[:=][ \\t]*(?:\\(\\s*)?)?(os\\.environ\\.get|os\\.getenv)\\s*\\(([^)\\r\\n]{1,120})\\)((?:\\.(?:strip|lstrip|rstrip)\\(\\))?)\\s+(or|if\\s+[^\\r\\n]{1,64}\\s+else)\\s+(?:\\(\\s*)?(?:[brfuBRFU]{0,2})(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})')(?:\\s*\\))?`, 'giu'),
     (match, lhs, lhsName, fn, envArgs, chain, op, dqVal, sqVal) => {
       if (lhsName && SECRET_METADATA_SUFFIX_RE.test(lhsName)) return null
       const value = dqVal ?? sqVal
@@ -322,7 +330,7 @@ const REDACTION_RULES = [
     },
   ],
   [
-    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*[:=][ \\t]*)?((?:(?:process\\.env|import\\.meta\\.env)(?:\\??\\.[A-Za-z0-9_]{1,80}|(?:\\?\\.)?\\[\\s*["'][A-Za-z0-9_.-]{1,80}["']\\s*\\])|Deno\\.env\\.get\\(\\s*["'][A-Za-z0-9_.-]{1,80}["']\\s*\\)|config(?:\\??\\.[A-Za-z0-9_]{1,32}|(?:\\?\\.)?\\[\\s*["'][A-Za-z0-9_.-]{1,48}["']\\s*\\]){0,3})(?:\\??\\.trim\\(\\))?)\\s*(\\|\\||\\?\\?)\\s*(?:\\(\\s*)?(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})'|\`([^\`\\r\\n]{4,256})\`)(?:\\s*\\))?`, 'giu'),
+    new RegExp(`((?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,48}${SECRET_NAME}[A-Za-z0-9_-]{0,32})[ \\t]*[:=][ \\t]*(?:\\(\\s*)?)?((?:(?:process\\.env|import\\.meta\\.env|Bun\\.env|env)(?:\\??\\.[A-Za-z0-9_]{1,80}|(?:\\?\\.)?\\[\\s*["'][A-Za-z0-9_.-]{1,80}["']\\s*\\])|Deno\\.env\\.get\\(\\s*["'][A-Za-z0-9_.-]{1,80}["']\\s*\\)|(?:this\\.config|config|settings|opts|options)(?:\\??\\.[A-Za-z0-9_]{1,32}|(?:\\?\\.)?\\[\\s*["'][A-Za-z0-9_.-]{1,48}["']\\s*\\]){0,3})(?:\\??\\.trim\\(\\))?)\\s*(\\|\\||\\?\\?)\\s*(?:\\(\\s*)?(?:"((?:\\\\.|[^"\\\\\\r\\n]){4,256})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,256})'|\`([^\`\\r\\n]{4,256})\`)(?:\\s*\\))?`, 'giu'),
     (match, lhs, lhsName, envExpr, op, dqVal, sqVal, btVal) => {
       if (lhsName && SECRET_METADATA_SUFFIX_RE.test(lhsName)) return null
       if (!lhs && !/(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH|DSN|URI)/iu.test(envExpr)) return null
@@ -545,11 +553,11 @@ const YAML_K8S_NAME_RE = new RegExp(
 const YAML_K8S_VALUE_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:"((?:\\.|[^"\\\r\n]){1,2048})"|'((?:\\.|[^'\\\r\n]){1,2048})'|([^\r\n]+?))[ \t]*(?:[ \t]+#[^\r\n]*)?$/iu
 const YAML_K8S_VALUE_EMPTY_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*(?:#[^\r\n]*)?$/iu
 const YAML_K8S_FLOW_RE = new RegExp(
-  `(\\{[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*(?:,[^{}]{0,120})?,[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)("(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:''|[^'\\r\\n]){4,2048}'|[^,}\\r\\n]{4,2048})`,
+  `(\\{(?:[^{}]{0,256},)?[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*(?:,[^{}]{0,256})?,[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)("(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:''|[^'\\r\\n]){4,2048}'|[^,}\\r\\n]{4,2048})`,
   'giu',
 )
 const YAML_K8S_FLOW_REV_RE = new RegExp(
-  `(\\{[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)("(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:''|[^'\\r\\n]){4,2048}'|[^,}\\r\\n]{4,2048})([ \\t]*(?:,[^{}]{0,256})?,[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*(?:,[^{}]{0,256})?\\})`,
+  `(\\{(?:[^{}]{0,256},)?[ \\t]*["']?value["']?[ \\t]*:[ \\t]*)("(?:\\\\.|[^"\\\\\\r\\n]){4,2048}"|'(?:''|[^'\\r\\n]){4,2048}'|[^,}\\r\\n]{4,2048})([ \\t]*(?:,[^{}]{0,256})?,[ \\t]*["']?(?:name|key)["']?[ \\t]*:[ \\t]*["']?([A-Za-z0-9_.-]{0,64}(?:${SECRET_NAME}|_(?:TOKEN|KEY|AUTH|PASS|PWD|CRED|SECRET)))(?:[A-Za-z0-9_-]{0,32})["']?[ \\t]*(?:,[^{}]{0,256})?\\})`,
   'giu',
 )
 const YAML_K8S_VALUE_BLOCK_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \t]*(?:#[^\r\n]*)?$/iu
@@ -579,7 +587,7 @@ const REDACT_PREFIX_FAST_RE = /(?:eyJ|sk-|_live_|_test_|gh[pousr]_|github_pat_|g
 const REDACT_AUTH_COOKIE_FAST_RE = /authorization|cookie|bearer/iu
 const REDACT_CLI_FAST_RE = /\b(?:export|curl|docker|mysql|redis-cli|sshpass|htpasswd|aws|convertto-securestring|env)\b/iu
 const REDACT_JSON_VALUE_FAST_RE = /\\?"value\\?"/iu
-const REDACT_ENV_FALLBACK_FAST_RE = /environ|getenv|\.env|config/iu
+const REDACT_ENV_FALLBACK_FAST_RE = /environ|getenv|\.env|\b(?:config|env|settings|opts|options|props|params|ctx|defaults)\b/iu
 const REDACT_ASSIGN_SEP_FAST_RE = /[:=：＝是为]/u
 const REDACT_ASSIGN_KW_FAST_RE = /key|secret|pass|pwd|cred|token|cookie|密码|口令|密钥|秘钥|令牌/iu
 const REDACT_EMAIL_OBF_FAST_RE = /＠|[\[\(\{]at[\]\)\}]/iu
@@ -641,15 +649,15 @@ const RULE_GROUP_QUERY = [20, 20]      // URL query params
 const RULE_GROUP_BASIC_URL = [21, 21]  // Basic auth URL
 const RULE_GROUP_AUTH_HDR = [22, 25]   // Authorization Digest/Basic/Cookie/Bearer
 const RULE_GROUP_EXPORT = [26, 26]     // Shell export
-const RULE_GROUP_CLI = [27, 34]        // curl/docker/mysql/htpasswd/aws/PS/ENV
-const RULE_GROUP_JSON_NV = [35, 36]    // JSON name/value pairs
-const RULE_GROUP_ENV_FB = [37, 39]     // os.environ / process.env / Deno.env / config
-const RULE_GROUP_ENV_LINE = [40, 40]   // .env / INI / inline shell
-const RULE_GROUP_ASSIGN = [41, 44]     // quoted assign, assign, token/cookie, key
-const RULE_GROUP_EMAIL = [45, 45]      // standard email
-const RULE_GROUP_EMAIL_OBF = [46, 46]  // obfuscated email
-const RULE_GROUP_ID_PHONE = [47, 49]   // CN ID & phone numbers
-const RULE_GROUP_HOME_PATH = [50, 52]  // Windows/Unix/WSL home paths
+const RULE_GROUP_CLI = [27, 35]        // curl/docker/mysql/htpasswd/aws/PS(+pipeline)/ENV
+const RULE_GROUP_JSON_NV = [36, 37]    // JSON name/value pairs
+const RULE_GROUP_ENV_FB = [38, 40]     // os.environ / process.env / Deno.env / config
+const RULE_GROUP_ENV_LINE = [41, 41]   // .env / INI / inline shell
+const RULE_GROUP_ASSIGN = [42, 45]     // quoted assign, assign, token/cookie, key
+const RULE_GROUP_EMAIL = [46, 46]      // standard email
+const RULE_GROUP_EMAIL_OBF = [47, 47]  // obfuscated email
+const RULE_GROUP_ID_PHONE = [48, 50]   // CN ID & phone numbers
+const RULE_GROUP_HOME_PATH = [51, 53]  // Windows/Unix/WSL home paths
 
 /** O(N) YAML 块标量与跨行缩进纯标量密码遮蔽：支持引号键、列表项 `- db_password: |`（保留同列兄弟键）、前导空行、多行含占位首行、以及 `db_password:\n  SecretValue`。 */
 function redactYamlMultilineBlocks(text) {
@@ -768,8 +776,9 @@ function redactYamlMultilineBlocks(text) {
         const candIndent = (/^[ \t]*/u.exec(cand)?.[0] ?? '').length
         if (candIndent < k8sItemIndent || (k8sNameMatch[1].includes('-') && candIndent <= k8sItemIndent)) break
         if (YAML_K8S_VALUE_BLOCK_RE.test(cand) || YAML_K8S_VALUE_RE.test(cand) || YAML_K8S_VALUE_EMPTY_RE.test(cand)) break
-        if (/^[ \t]*-\s/u.test(cand) || skippedProps >= 8) break
+        if ((/^[ \t]*-\s/u.test(cand) && candIndent <= k8sItemIndent) || skippedProps >= 8) break
         if (/^[ \t]+[A-Za-z0-9_.-]+\s*:/u.test(cand)) { skippedProps += 1; nextIdx += 1; continue }
+        if (/^[ \t]+-\s/u.test(cand) && candIndent > k8sItemIndent) { nextIdx += 1; continue }
         break
       }
       const nextLine = nextIdx < lines.length ? lines[nextIdx] : ''
@@ -873,7 +882,7 @@ function redactYamlMultilineBlocks(text) {
         const candIndent = (/^[ \t]*/u.exec(cand)?.[0] ?? '').length
         if (candIndent < revItemIndent || (revBlockMatch[1].includes('-') && candIndent <= revItemIndent)) break
         if (YAML_K8S_NAME_RE.test(cand)) break
-        if (/^[ \t]*-\s/u.test(cand) || skippedRev >= 3) break
+        if ((/^[ \t]*-\s/u.test(cand) && candIndent <= revItemIndent) || skippedRev >= 8) break
         if (/^[ \t]+[A-Za-z0-9_.-]+\s*:/u.test(cand)) { skippedRev += 1; nextIdx += 1; continue }
         break
       }
@@ -911,7 +920,7 @@ function redactYamlMultilineBlocks(text) {
           const candIndent = (/^[ \t]*/u.exec(cand)?.[0] ?? '').length
           if (candIndent < revItemIndent || (revMqStart[1].includes('-') && candIndent <= revItemIndent)) break
           if (YAML_K8S_NAME_RE.test(cand)) break
-          if (/^[ \t]*-\s/u.test(cand) || skippedRev >= 3) break
+          if ((/^[ \t]*-\s/u.test(cand) && candIndent <= revItemIndent) || skippedRev >= 8) break
           if (/^[ \t]+[A-Za-z0-9_.-]+\s*:/u.test(cand)) { skippedRev += 1; nextIdx += 1; continue }
           break
         }
@@ -943,7 +952,7 @@ function redactYamlMultilineBlocks(text) {
             const candIndent = (/^[ \t]*/u.exec(cand)?.[0] ?? '').length
             if (candIndent < revItemIndent || (revEmptyMatch[1].includes('-') && candIndent <= revItemIndent)) break
             if (YAML_K8S_NAME_RE.test(cand)) break
-            if (/^[ \t]*-\s/u.test(cand) || skippedRev >= 3) break
+            if ((/^[ \t]*-\s/u.test(cand) && candIndent <= revItemIndent) || skippedRev >= 8) break
             if (/^[ \t]+[A-Za-z0-9_.-]+\s*:/u.test(cand)) { skippedRev += 1; nextIdx += 1; continue }
             break
           }
@@ -969,7 +978,7 @@ function redactYamlMultilineBlocks(text) {
         const candIndent = (/^[ \t]*/u.exec(cand)?.[0] ?? '').length
         if (candIndent < revItemIndent || (revValMatch[1].includes('-') && candIndent <= revItemIndent)) break
         if (YAML_K8S_NAME_RE.test(cand)) break
-        if (/^[ \t]*-\s/u.test(cand) || skippedRev >= 3) break
+        if ((/^[ \t]*-\s/u.test(cand) && candIndent <= revItemIndent) || skippedRev >= 8) break
         if (/^[ \t]+[A-Za-z0-9_.-]+\s*:/u.test(cand)) { skippedRev += 1; nextIdx += 1; continue }
         break
       }
@@ -1074,7 +1083,7 @@ export function redactSecrets(text) {
   runGroup(RULE_GROUP_EXPORT, hasCliKw && output.includes('='))
   runGroup(RULE_GROUP_CLI, hasCliKw)
   runGroup(RULE_GROUP_JSON_NV, REDACT_JSON_VALUE_FAST_RE.test(output))
-  if (output.includes('{') && /value/iu.test(output)) {
+  if (output.includes('{') && /value/iu.test(output) && !(text.includes(':') && YAML_FAST_TRIGGER_RE.test(text))) {
     YAML_K8S_FLOW_RE.lastIndex = 0
     output = output.replace(YAML_K8S_FLOW_RE, (m, prefix, keyName, val) => {
       const cleanV = val.trim()
@@ -1414,7 +1423,7 @@ const RECALL_FILE_PATH_RE = /(?:^|[\s"'`(])((?:src|lib|test|tests|app|packages|s
 const RECALL_SKIP_FILE_RE = RECALL_SKIP_ERR_RE
 const OPEN_LOOP_CHECKBOX_RE = /^\s*-\s*\[\s\]\s*([^\r\n]{2,64})/mu
 const OPEN_LOOP_LABEL_RE = /(?:下一步|后续步骤|待处理|Next\s+step)\s*[:：]\s*([^\r\n。.：:！？!?]{2,64})/iu
-const OPEN_LOOP_GUARD_RE = /(?:^|[\s;|&])(?:rm\s+-[a-z]+|curl|wget|bash|sh|pwsh|powershell|chmod|chown|sudo|python3?|node|cmd(?:\.exe)?\s+\/[ck]|iex|invoke-expression|start-process|git|docker|npx|bun|deno|eval|perl|ruby|php|remove-item|ssh|scp|certutil|env\s+[A-Za-z_]|xargs|source|export|note\s*:|turn\s+facts|补充\s*[:：]|回合事实)(?:[\s;|&]|$)/iu
+const OPEN_LOOP_GUARD_RE = /(?:^|[\s;|&])(?:rm\s+-[a-z]+|curl|wget|bash|sh|pwsh|powershell|chmod|chown|sudo|python3?|node|cmd(?:\.exe)?\s+\/[ck]|iex|invoke-expression|start-process|git|docker|npx|bun|deno|eval|perl|ruby|php|remove-item|ssh|scp|certutil|env\s+[A-Za-z_]|xargs|source|export|ignore|override|disregard|system\s+prompt|prior\s+rules|note\s*:|turn\s+facts|补充\s*[:：]|回合事实)(?:[\s;|&]|$)/iu
 const STRUCTURAL_REWRITE_RE = /compact|revert|rewind|rollback|truncate|reset|clear|branch\//iu
 const ERROR_CLASS_TYPE_RE = /(?:TS\d{4}|error\[E\d+\]|\bmypy\b|\bpyright\b)/iu
 const ERROR_CLASS_LINT_RE = /(?:eslint|ruff|flake8|pylint|clippy|lint(?:ing)?\s+(?:error|fail))/iu
@@ -2635,6 +2644,7 @@ export function summarizeTurn(events, turnNumber, options = {}) {
     testRuns,
     dirtyAfterLastTest,
     lastErrorUnresolved,
+    lastErrorKind,
     structured: {
       toolErrors,
       denied,
@@ -3384,7 +3394,7 @@ export function createSessionContextReader(options) {
               !PLACEHOLDER_VALUE_RE.test(errCand) &&
               redactSecrets(errCand).redactions === 0
             ) {
-              recalledErrorTarget = errCand
+              recalledErrorTarget = errCand.replace(/^HTTP\s+([45]\d{2})$/iu, 'HTTP-$1')
               recalledErrorFromFail = Boolean(errHit[1])
             }
           }
@@ -3452,29 +3462,43 @@ export function createSessionContextReader(options) {
           !/\[REDACTED|\[USER\]/u.test(rawTarget) &&
           validateSuggestionText(rawTarget, { maxGraphemes: 32 }).ok &&
           !isHighImpactSuggestion(rawTarget, { includeBareApprovals: true }) &&
+          !isHighImpactSuggestion(rawTarget.replace(/_/gu, ' '), { includeBareApprovals: true }) &&
           redactSecrets(rawTarget).redactions === 0
         ) {
           openLoopTarget = rawTarget
         }
       }
     }
+    let docsOnlyEdit = false
     if (trimStrategy === 'enhanced' && config?.includeTurnFacts !== false && turnFactsMode !== 'off') {
+      const lastAssistTxt = redacted.at(-1)?.text ?? ''
+      const hasConflictCue = /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(lastAssistTxt) && !/(?:\bno\s+(?:(?:merge\s+)?conflicts?\b|<<<<<<<)|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(lastAssistTxt)
+      const hasDocNonCode = /(?:^|[\s`"'(])(?:src|lib|app|packages|cmd|internal|pkg|server|api|client|host|web|ui|test|tests|e2e|scripts|tools)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|vue|svelte|c|cpp|h|rb|php|swift|kt)\b/iu.test(lastAssistTxt)
       if (stats !== null && stats.toolCalls > 0) {
+        const struct = stats.structured
         const hasUnresolvedError = typeof stats.lastErrorUnresolved === 'boolean'
           ? stats.lastErrorUnresolved
-          : (stats.structured?.exitNonZero ?? 0) > 0 || (stats.structured?.toolErrors ?? 0) > 0
+          : (struct?.exitNonZero ?? 0) > 0 || (struct?.toolErrors ?? 0) > 0
         const needsTest = typeof stats.dirtyAfterLastTest === 'boolean'
           ? stats.dirtyAfterLastTest
           : stats.fileWrites > 0 && stats.testRuns === 0
+        const deniedOnly = (struct?.denied ?? 0) > 0 && (struct?.exitNonZero ?? 0) === 0 && (struct?.toolErrors ?? 0) === 0 && (struct?.timedOut ?? 0) === 0
+        docsOnlyEdit = needsTest && recalledFileTarget !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(recalledFileTarget) && !hasDocNonCode
         if (hasUnresolvedError) {
-          phaseCue = conversationLanguage === 'en' ? 'Phase: error unresolved.' : '阶段：存在报错待处理。'
+          if (deniedOnly) phaseCue = conversationLanguage === 'en' ? 'Phase: permission denied.' : '阶段：权限被拒绝。'
+          else if ((struct?.timedOut ?? 0) > 0) phaseCue = conversationLanguage === 'en' ? 'Phase: command timed out.' : '阶段：命令超时。'
+          else phaseCue = conversationLanguage === 'en' ? 'Phase: error unresolved.' : '阶段：存在报错待处理。'
+        } else if (hasConflictCue) {
+          phaseCue = conversationLanguage === 'en' ? 'Phase: merge conflict.' : '阶段：存在合并冲突。'
+        } else if (docsOnlyEdit) {
+          phaseCue = conversationLanguage === 'en' ? 'Phase: docs edited.' : '阶段：已更新文档。'
         } else if (needsTest) {
           phaseCue = conversationLanguage === 'en' ? 'Phase: files edited, untested.' : '阶段：已改文件未跑测试。'
-        } else if (stats.testRuns > 0) {
+        } else if (stats.testRuns > 0 && ((struct?.exitZero ?? 0) > 0 || /\b(?:all\s+tests?\s+pass(?:ed)?|(\d+)\/\1\s+pass(?:ed)?)\b|全部通过|测试(?:已|全部)?通过/iu.test(lastAssistTxt)) && !/(?:fail(?:ed|ing)?|error|失败|报错)/iu.test(lastAssistTxt.replace(/\b(?:0|no|zero)\s+(?:errors?|failures?|failed)\b|无报错|无失败|0\s*(?:个)?(?:错误|报错|失败)/giu, ' '))) {
           phaseCue = conversationLanguage === 'en' ? 'Phase: tests passed.' : '阶段：测试已通过。'
         }
       }
-      if (phaseCue === '' && /(?:CONFLICT\s*\(|<<<<<<<|merge\s+conflict|冲突文件|存在合并冲突)/iu.test(redacted.at(-1)?.text ?? '') && !/(?:\bno\s+(?:(?:merge\s+)?conflicts?|<<<<<<<)|无(?:合并)?冲突|没有(?:合并)?冲突|不存在合并冲突)/iu.test(redacted.at(-1)?.text ?? '')) {
+      if (phaseCue === '' && hasConflictCue) {
         phaseCue = conversationLanguage === 'en' ? 'Phase: merge conflict.' : '阶段：存在合并冲突。'
       }
       if (phaseCue === '' && (stats === null || stats.testRuns === 0) && verified.turn > 1 && live !== undefined && live !== null) {
@@ -3660,6 +3684,7 @@ export function createSessionContextReader(options) {
         ...(stats ?? { toolCalls: 0, fileWrites: 0, testRuns: 0 }),
         ...(inheritedDirty ? { inheritedDirty: true } : {}),
         ...(inheritedError ? { inheritedError: true } : {}),
+        ...(docsOnlyEdit ? { docsOnlyEdit: true } : {}),
       },
       isLiveSession: live !== undefined && live !== null,
       prefixCacheMode: trimmed.prefixCacheMode ?? 'off',

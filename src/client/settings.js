@@ -2405,13 +2405,15 @@ export function createSettingsComponent(react, runtime, t) {
       const dayBars = days.length > 0
         ? h(
             'div',
-            { 'data-nmp-day-chart': '', style: { display: 'flex', alignItems: 'flex-end', gap: '4px', height: '40px', padding: '6px 0 2px' } },
+            { 'data-nmp-day-chart': '', role: 'list', style: { display: 'flex', alignItems: 'flex-end', gap: '4px', height: '40px', padding: '6px 0 2px' } },
             days.slice(-7).map((d) => {
               const reqs = Number(d.requests) || 0
               const pctH = reqs > 0 ? Math.max(12, Math.round((reqs / maxDayReqs) * 100)) : 4
               const tip = `${d.day}: ${nmpNumber(reqs)} · ${t('settings.tokensIn')}${nmpNumber(Number(d.input) || 0)} / ${t('settings.tokensOut')}${nmpNumber(Number(d.output) || 0)}`
               return h('div', {
                 key: d.day,
+                role: 'listitem',
+                'aria-label': tip,
                 title: tip,
                 style: { flex: 1, height: '100%', display: 'flex', alignItems: 'flex-end' },
               }, h('div', {
@@ -2437,7 +2439,7 @@ export function createSettingsComponent(react, runtime, t) {
               h('span', null, t('settings.sourceBreakdown')),
               h('span', null, `${t('settings.sourceModel')} ${modelPct}% · ${t('settings.sourceLocal')} ${localPct}%`),
             ),
-            h('div', { style: { display: 'flex', height: '6px', borderRadius: '999px', overflow: 'hidden', background: NMP_CSS_BD } },
+            h('div', { 'aria-hidden': 'true', style: { display: 'flex', height: '6px', borderRadius: '999px', overflow: 'hidden', background: NMP_CSS_BD } },
               modelPct > 0 ? h('div', { style: { width: `${modelPct}%`, background: NMP_ACCENT } }) : null,
               localPct > 0 ? h('div', { style: { width: `${localPct}%`, background: 'var(--dsw-alias-accent-success, #22a06b)' } }) : null,
             ),
@@ -2446,7 +2448,7 @@ export function createSettingsComponent(react, runtime, t) {
                   const fmtRate = (label, e, tip) => {
                     const a = Math.max(0, Math.floor(Number(e?.accepted) || 0))
                     const sh = Math.max(0, Math.floor(Number(e?.shown) || 0))
-                    const pct = sh > 0 ? ` (${Math.round((a / sh) * 100)}%)` : ''
+                    const pct = sh > 0 ? ` (${Math.min(100, Math.round((a / sh) * 100))}%)` : ''
                     return h('span', { title: tip }, `${label} ${a}/${sh}${pct}`)
                   }
                   return h('div', { 'data-nmp-source-stats': '', style: { fontSize: '11px', color: NMP_CSS_FG3, display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },

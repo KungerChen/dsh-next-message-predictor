@@ -1753,13 +1753,13 @@ export function createOverlayComponent(react, runtime, t) {
       ? `${Math.max(t('ghost.adopt').length, t('ghost.send').length) + 2}ch`
       : undefined
     const continuationSuffix = isContinuation ? assist.text.slice(draft.length) : ''
-    const continuationNextChunk = isContinuation && partialModHeld ? nmpNextPartialChunk(continuationSuffix) : ''
-    const fullNextChunk = !isContinuation && partialModHeld && env?.focused ? nmpNextPartialChunk(assist.text) : ''
     const activeHoverChunks = useMemo(() => (
       partialModHeld && env?.focused
         ? nmpSplitPartialChunks(isContinuation ? continuationSuffix : assist.text, 12)
         : null
     ), [partialModHeld, env?.focused, isContinuation, continuationSuffix, assist.text])
+    const continuationNextChunk = isContinuation && partialModHeld ? (activeHoverChunks?.[0] ?? '') : ''
+    const fullNextChunk = !isContinuation && partialModHeld && env?.focused ? (activeHoverChunks?.[0] ?? '') : ''
     const renderInteractiveChunks = (chunks, fullText, onAfterAdopt) => {
       if (!Array.isArray(chunks) || chunks.length <= 1) {
         const single = isContinuation ? continuationNextChunk : fullNextChunk
@@ -1917,6 +1917,8 @@ export function createOverlayComponent(react, runtime, t) {
                     {
                       type: 'button',
                       'data-nmp-deck-toggle': '',
+                      'aria-haspopup': 'listbox',
+                      'aria-controls': deckOpen ? deckListId : undefined,
                       'aria-expanded': deckOpen,
                       tabIndex: -1,
                       title: isMacRender
@@ -2133,6 +2135,8 @@ export function createOverlayComponent(react, runtime, t) {
                 {
                   type: 'button',
                   'data-nmp-deck-toggle': '',
+                  'aria-haspopup': 'listbox',
+                  'aria-controls': deckOpen ? deckListId : undefined,
                   'aria-expanded': deckOpen,
                   title: `${assist.candidateIndex + 1}/${assist.candidates.length} (${deckShortcutLabel})`,
                   'aria-label': `${assist.candidateIndex + 1}/${assist.candidates.length}`,
@@ -2400,7 +2404,7 @@ export function createOverlayComponent(react, runtime, t) {
               zIndex: 9999,
             },
           },
-          env?.turnId && !isContinuation ? h('div', {
+          env?.turnId && !isContinuation && typeof runtime.canSteerManually === 'function' && runtime.canSteerManually() ? h('div', {
             'data-nmp-intent-bar': '',
             style: {
               display: 'flex',
@@ -2562,7 +2566,7 @@ export function createOverlayComponent(react, runtime, t) {
             const srcHint = src === 'context' ? t('ghost.localContext') : src === 'habit' ? t('ghost.localHabit') : src === 'pinned' ? t('ghost.localPinned') : ''
             const remainingForRow = isContinuation ? candText.slice(draft.length) : candText
             const rowChunks = active && partialModHeld && env?.focused
-              ? nmpSplitPartialChunks(remainingForRow, 12)
+              ? (candText === assist.text ? activeHoverChunks : nmpSplitPartialChunks(remainingForRow, 12))
               : null
             return h(
               'div',
@@ -2730,7 +2734,7 @@ export function createOverlayComponent(react, runtime, t) {
               color: NMP_CSS_FG3,
               userSelect: 'none',
             },
-          }, `↑↓ · 1–9 · Enter/Tab${sendOnTab ? ` (${t('ghost.adopt')})` : ''} · Del · Esc · ${partialShortcutLabel}`),
+          }, `↑↓ · 1–9 · Enter/Tab${sendOnTab ? ` (${t('ghost.adopt')})` : ''}${isContinuation ? '' : ' · Del'} · Esc · ${partialShortcutLabel}`),
         )
       : null
 

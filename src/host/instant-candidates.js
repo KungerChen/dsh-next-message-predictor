@@ -30,13 +30,19 @@ function isSafePathOrErrorEntity(value, kind = 'error') {
   return redactSecrets(trimmed).redactions === 0
 }
 
+const CLEAN_ENTITIES_CACHE = new WeakMap()
+
 function cleanEntitiesOf(raw) {
   if (raw === null || typeof raw !== 'object') return { cmd: '', file: '', error: '' }
-  return {
+  const cached = CLEAN_ENTITIES_CACHE.get(raw)
+  if (cached !== undefined) return cached
+  const cleaned = {
     cmd: isSafeCmdEntity(raw.cmd) ? raw.cmd.trim() : '',
     file: isSafePathOrErrorEntity(raw.file, 'file') ? raw.file.trim() : '',
     error: isSafePathOrErrorEntity(raw.error, 'error') ? raw.error.trim() : '',
   }
+  CLEAN_ENTITIES_CACHE.set(raw, cleaned)
+  return cleaned
 }
 
 /**
@@ -126,7 +132,13 @@ export function buildInstantCandidates(input) {
     )
   }
   if (hasError) {
-    if (entities.error) {
+    const struct = turnStats?.structured
+    const deniedOnly = (struct?.denied ?? 0) > 0 && (struct?.exitNonZero ?? 0) === 0 && (struct?.toolErrors ?? 0) === 0 && (struct?.timedOut ?? 0) === 0
+    if (deniedOnly) {
+      rawProposals.push(lang === 'en' ? 'Try an alternative without that permission' : '换个不需要该权限的方案')
+    } else if ((struct?.timedOut ?? 0) > 0 && !entities.error) {
+      rawProposals.push(lang === 'en' ? 'Check why the command timed out' : '排查命令超时的原因')
+    } else if (entities.error) {
       if (codeRestricted) {
         rawProposals.push(lang === 'en' ? `Investigate the \`${entities.error}\` error` : `排查 \`${entities.error}\` 的报错原因`)
       } else if (errClass === 'type') {
@@ -223,8 +235,11 @@ export function buildInstantCandidates(input) {
       validateSuggestionText(loopTrim, { maxGraphemes: loopMax }).ok &&
       redactSecrets(loopTrim).redactions === 0 &&
       !isHighImpactSuggestion(loopTrim, { includeBareApprovals: true }) &&
-      !(codeRestricted && extractPositiveActionScopes(loopTrim).has('code')) &&
-      !(restrictions.has('doc') && extractPositiveActionScopes(loopTrim).has('doc'))
+      (() => {
+        if (!codeRestricted && !restrictions.has('doc')) return true
+        const loopScopes = extractPositiveActionScopes(loopTrim)
+        return !(codeRestricted && loopScopes.has('code')) && !(restrictions.has('doc') && loopScopes.has('doc'))
+      })()
     ) {
       rawProposals.push(lang === 'en' ? `Next: ${loopTrim}` : `继续处理「${loopTrim}」`)
     }

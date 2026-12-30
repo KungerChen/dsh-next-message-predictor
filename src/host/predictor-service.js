@@ -1997,7 +1997,7 @@ export function createPredictorService(options) {
           .map((text, idx) => {
             let score = Math.max(0, 3 - idx * 1.5)
             score += groundWeights[idx]
-            if (needsTest && /(?:测试|回归|验证|检查|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 1.5
+            if (needsTest && turnStats?.docsOnlyEdit !== true && /(?:测试|回归|验证|检查|\b(?:test|check|lint|verify)\b)/iu.test(text)) score += 1.5
             if (hasError && /(?:报错|日志|原因|排查|修复|修一下|\b(?:error|log|debug|fix|trace)\b)/iu.test(text)) score += 1.5
             if (errClassR === 'test' && /(?:test|测试|失败|单测)/iu.test(text)) score += 1.2
             if (errClassR === 'type' && /(?:type|类型|tsc|ts\d{4})/iu.test(text)) score += 1.2
@@ -2016,6 +2016,15 @@ export function createPredictorService(options) {
                 : /(?:修复|修改|实现|添加|补充|重构|继续|\b(?:fix|edit|add|update|refactor|continue)\b)/iu.test(text)
                   ? 'action'
                   : 'other'
+            const reqIntent = typeof request?.intent === 'string' ? request.intent : ''
+            if (reqIntent === 'verify' && bucket === 'verify') score += 2.2
+            else if (reqIntent === 'explain' && bucket === 'inspect') score += 2.2
+            else if (reqIntent === 'continue' && bucket === 'action') score += 1.8
+            else if (reqIntent === 'shorter') {
+              const gLen = Array.from(text).length
+              if (gLen <= 16) score += 2.0
+              else if (gLen > 28) score -= 1.0
+            }
             return { text, idx, score, bucket }
           })
           .sort((a, b) => b.score - a.score || a.idx - b.idx)
