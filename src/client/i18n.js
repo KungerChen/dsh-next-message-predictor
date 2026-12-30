@@ -110,15 +110,22 @@ function nmpUnescapePacked(line) {
   return line.replace(/\\([nr\\])/g, (_, ch) => (ch === 'n' ? '\n' : ch === 'r' ? '\r' : '\\'))
 }
 
-/** Lazily decompress one packed locale's raw plain text, recursively resolving optional parent seed `__p`. */
-function nmpPlainOf(id) {
+const NMP_PARENT_LOCALES = { en: 1, zh: 1, es: 1 }
+
+/** Lazily decompress one packed locale's raw plain text, recursively resolving optional parent seed `__p` with cycle guard. */
+function nmpPlainOf(id, seen) {
   const cached = NMP_PLAIN_CACHE[id]
   if (cached !== undefined) return cached
+  if (seen && seen[id]) return ''
   const raw = NMP_RAW_DICTIONARIES[id]
   if (raw && typeof raw.__packed === 'string') {
-    const seed = raw.__p ? nmpPlainOf(raw.__p) : ''
+    let seed = ''
+    if (raw.__p) {
+      const nextSeen = seen ? { ...seen, [id]: 1 } : { [id]: 1 }
+      seed = nmpPlainOf(raw.__p, nextSeen)
+    }
     const plain = raw.__lz ? nmpUnpackLzAll(raw.__packed, raw.__l1 === 1, seed) : raw.__packed
-    NMP_PLAIN_CACHE[id] = plain
+    if (NMP_PARENT_LOCALES[id]) NMP_PLAIN_CACHE[id] = plain
     return plain
   }
   return undefined

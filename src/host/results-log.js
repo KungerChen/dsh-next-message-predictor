@@ -178,6 +178,7 @@ function dayKey(nowMs, timeZone) {
   const cached = DAY_KEY_MINUTE_CACHE.get(cacheKey)
   if (cached !== undefined) return cached
   const date = new Date(nowMs)
+  if (!Number.isFinite(date.getTime())) return '1970-01-01'
   const formatter = dayFormatter(zone)
   if (formatter === null) return date.toISOString().slice(0, 10)
   const result = formatter.format(date)

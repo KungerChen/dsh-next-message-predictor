@@ -806,10 +806,11 @@ export function createPersistentLedger(options) {
     const pendingBeforeReserve = store.persistPending === true
     prune()
     const key = typeof input?.dispatchKey === 'string' ? input.dispatchKey : ''
-    if (key === '') return { ok: false, reason: 'bad-dispatch-key' }
+    if (key === '' || UNSAFE_OBJ_KEYS.has(key)) return { ok: false, reason: 'bad-dispatch-key' }
     if (hasDispatch(key)) return { ok: false, reason: 'already-dispatched' }
     const trigger = typeof input.trigger === 'string' ? input.trigger : ''
     const turnKey = typeof input.turnKey === 'string' ? input.turnKey : ''
+    if (turnKey !== '' && UNSAFE_OBJ_KEYS.has(turnKey)) return { ok: false, reason: 'bad-turn-key' }
     if (turnKey !== '' && !turnCredit(turnKey, trigger, input.manualLimit)) return { ok: false, reason: 'turn-limit' }
     const day = today()
     const check = canReserve(input.estimate, day)

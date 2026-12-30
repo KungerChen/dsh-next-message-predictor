@@ -108,9 +108,15 @@ const LEAD_VERB_SYNONYMS = {
   跑: 'run', run: 'run',
   看: 'check', check: 'check',
   修: 'fix', 改: 'fix', fix: 'fix', repair: 'fix',
+  查: 'debug', 排查: 'debug', 分析: 'debug', debug: 'debug', investigate: 'debug', inspect: 'debug', trace: 'debug',
+  加: 'add', 补: 'add', 补充: 'add', 添加: 'add', add: 'add', write: 'add',
+  解释: 'explain', 说明: 'explain', explain: 'explain',
+  总结: 'summarize', summarize: 'summarize',
+  对比: 'compare', compare: 'compare',
+  验证: 'verify', 回归: 'verify', verify: 'verify', validate: 'verify',
 }
 const ENTITY_STOP = new Set(['for', 'all', 'set', 'get', 'new', 'let', 'var', 'const', 'true', 'false', 'null', 'void', 'yes', 'no', 'and', 'the', 'not', 'use', 'add', 'run'])
-const BARE_GENERIC_RE = /^(?:继续|继续吧|继续做|往下做|下一步|好的[，,\s]*继续|继续下一步|continue|go on|keep going|next|yes[,\s]+go\s+ahead|proceed)[。．.!！]*$/iu
+const BARE_GENERIC_RE = /^(?:继续|继续吧|继续做|继续执行|继续推进|往下做|往下走|下一步|按这个来|好的[，,\s]*继续|继续下一步|continue|go on|keep going|next|ok[,\s]+continue|looks?\s+good|sounds?\s+good|go\s+ahead|do\s+it|carry\s+on|yes[,\s]+go\s+ahead|proceed)[。．.!！]*$/iu
 
 function intentBucketOf(text) {
   if (/(?:测试|回归|验证|检查|\b(?:test|check|lint|verify|diff)\b)/iu.test(text)) return 'verify'
@@ -1104,19 +1110,25 @@ export function createPredictorService(options) {
     if (reqIntentLocal !== '') {
       const sortByIntent = (arr) => arr.sort((a, b) => intentScoreDelta(reqIntentLocal, b, BARE_GENERIC_RE.test(String(b).trim())) - intentScoreDelta(reqIntentLocal, a, BARE_GENERIC_RE.test(String(a).trim())))
       if (instantCandidates.length > 1) sortByIntent(instantCandidates)
+      if (macroList.length > 1) sortByIntent(macroList)
       if (habitOut.length > 1) sortByIntent(habitOut)
       if (regularPinned.length > 1) sortByIntent(regularPinned)
     }
     const reservedCount = hasStrongPhase ? Math.min(2, instantCandidates.length + macroList.length) : (macroList.length > 0 ? 1 : 0)
     const userBudget = Math.max(1, LOCAL_PHRASES_MAX - reservedCount)
     for (const text of macroList) add(text, SOURCE_CONTEXT)
+    let userAdded = 0
     for (const text of habitOut) {
-      if (out.length >= userBudget) break
+      if (userAdded >= userBudget) break
+      const prevLen = out.length
       add(text, SOURCE_HABIT)
+      if (out.length > prevLen) userAdded += 1
     }
     for (const text of regularPinned) {
-      if (out.length >= userBudget) break
+      if (userAdded >= userBudget) break
+      const prevLen = out.length
       add(text, SOURCE_PINNED)
+      if (out.length > prevLen) userAdded += 1
     }
     for (const text of instantCandidates) add(text, SOURCE_CONTEXT)
     for (const text of habitOut) add(text, SOURCE_HABIT)

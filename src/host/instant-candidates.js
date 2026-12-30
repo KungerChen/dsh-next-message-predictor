@@ -146,8 +146,22 @@ export function buildInstantCandidates(input) {
       rawProposals.push(lang === 'en' ? 'Try an alternative without that permission' : '换个不需要该权限的方案')
     } else if (isTimedOut && !entities.error) {
       rawProposals.push(lang === 'en' ? 'Check why the command timed out' : '排查命令超时的原因')
+    } else if (errClass === 'type' && !entities.error) {
+      rawProposals.push(lang === 'en' ? (codeRestricted ? 'Analyze the type errors' : 'Fix the type errors') : (codeRestricted ? '排查类型报错原因' : '修复类型报错'))
     } else if (entities.error) {
-      if (codeRestricted) {
+      if (/^HTTP-429$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check rate limits and retry with backoff' : '排查限流原因并加退避重试')
+      } else if (/^HTTP-5\d{2}$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? `Check upstream service for \`${entities.error}\`` : `排查 \`${entities.error}\` 服务端异常`)
+      } else if (/^EADDRINUSE$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check which process occupies the port' : '排查哪个进程占用了端口')
+      } else if (/^(?:ECONNREFUSED|ETIMEDOUT)$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? `Check connectivity for \`${entities.error}\`` : `排查网络连接或超时（\`${entities.error}\`）`)
+      } else if (/^ENOENT$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check the missing file or path' : '检查缺失的文件或路径')
+      } else if (/^non-fast-forward$/iu.test(entities.error)) {
+        rawProposals.push(lang === 'en' ? 'Check git status and pull/rebase before pushing' : '先看 git status，拉取或变基后再决定')
+      } else if (codeRestricted) {
         rawProposals.push(lang === 'en' ? `Investigate the \`${entities.error}\` error` : `排查 \`${entities.error}\` 的报错原因`)
       } else if (errClass === 'type') {
         rawProposals.push(lang === 'en' ? `Fix the \`${entities.error}\` type error` : `修复 \`${entities.error}\` 类型报错`)
@@ -160,6 +174,8 @@ export function buildInstantCandidates(input) {
       } else {
         rawProposals.push(lang === 'en' ? `Fix the \`${entities.error}\` failure` : `修复 \`${entities.error}\` 报错`)
       }
+    } else if (errClass === 'type') {
+      rawProposals.push(lang === 'en' ? (codeRestricted ? 'Analyze the type errors' : 'Fix the type errors') : (codeRestricted ? '排查类型报错原因' : '修复类型报错'))
     } else if (errClass === 'test') {
       rawProposals.push(lang === 'en' ? (codeRestricted ? 'Analyze the failing tests' : 'Debug the failing tests') : (codeRestricted ? '排查失败测试原因' : '排查失败的测试'))
     } else if (errClass === 'lint') {
@@ -181,8 +197,11 @@ export function buildInstantCandidates(input) {
   if (isDocsOnlyEdit) {
     rawProposals.push(lang === 'en' ? 'Check doc links and examples' : '检查一下文档链接和示例是否一致')
   } else if (isTestOnlyEdit && !entities.cmd) {
-    rawProposals.push(lang === 'en' ? `Run \`${entities.file}\`` : `跑一下 \`${entities.file}\` 验证`)
-  } else if (isConfigOnlyEdit) {
+    const isNodeTest = /\.(?:test|spec)\.[cm]?js$/iu.test(entities.file)
+    rawProposals.push(isNodeTest
+      ? (lang === 'en' ? `Run \`node --test ${entities.file}\`` : `跑一下 \`node --test ${entities.file}\``)
+      : (lang === 'en' ? `Re-run \`${entities.file}\`` : `重跑 \`${entities.file}\` 验证`))
+  } else if (isConfigOnlyEdit && !entities.cmd) {
     rawProposals.push(lang === 'en' ? 'Verify config and run build/typecheck' : '检查配置并跑一下构建或类型检查')
   } else if (needsTest) {
     if (entities.cmd) {

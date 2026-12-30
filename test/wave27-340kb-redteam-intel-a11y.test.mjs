@@ -108,7 +108,7 @@ test('Wave 27A intel & host guards: summarizeTurn exit-nonzero vs denied, RECALL
   const tsExitCleared = summarizeTurn([
     { type: 'tool/call', data: { turn: 1, callId: 'c1', name: 'shell', arguments: { command: 'node scripts/build.mjs' } } },
     { type: 'tool/result', data: { turn: 1, message: { toolCallId: 'c1', isError: true } } },
-    { type: 'tool/call', data: { turn: 1, callId: 'c2', name: 'shell', arguments: { command: 'echo ok' } } },
+    { type: 'tool/call', data: { turn: 1, callId: 'c2', name: 'shell', arguments: { command: 'node scripts/build.mjs' } } },
     { type: 'tool/result', data: { turn: 1, message: { toolCallId: 'c2', isError: false } } },
   ], 1, { liveToolResults: new Map([['c1', { kind: 'exit-nonzero' }], ['c2', { kind: 'exit-zero' }]]) })
   assert.equal(tsExitCleared.lastErrorUnresolved, false)
@@ -222,7 +222,7 @@ test('Wave 27B client & A11y markers: controller provisional/clause-local guard,
   assert.ok(ctl.includes('!isLocalOnlyOffer(state) && suspendedOffers.has(state.turnKey)'))
   assert.ok(ctl.includes("removedSrc === SOURCE_CONTEXT || state.suggestionId.startsWith('local-provisional:')"))
   assert.ok(ctl.includes('provisionalByAnchor.delete(anchorIdentityKey(env))'))
-  assert.ok(ctl.includes('rm\\s+-[a-z]*r[a-z]*'))
+  assert.ok(ctl.includes('-[a-z]*r[a-z]*'))
 
   const ov = readText('src/client/overlay.js')
   assert.ok(ov.includes('assist.provisional === true'))

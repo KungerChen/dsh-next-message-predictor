@@ -48,7 +48,7 @@ export const NMP_BD1 = '1px solid ' + NMP_CSS_BD
 export const NMP_MONO = 'var(--ds-font-family-code, monospace)'
 export const nmpColStyle = (gap, extra) => ({ display: 'flex', flexDirection: 'column', gap, ...extra })
 const nmpTextStyle = (g) => ({ fontFamily: g.fontFamily, fontSize: g.fontSize, fontWeight: g.fontWeight, lineHeight: g.lineHeight, letterSpacing: g.letterSpacing, color: NMP_CSS_CAP })
-const nmpContChipStyle = (left, bg) => ({ display: 'inline-block', flex: 'none', marginLeft: left, padding: '0 4px', borderRadius: '4px', border: NMP_BD1, background: bg, color: NMP_CSS_FG3, font: 'inherit', fontSize: '10px', lineHeight: '15px', verticalAlign: 'middle', textIndent: 0, pointerEvents: 'auto', cursor: 'pointer' })
+const nmpContChipStyle = (left, bg) => ({ display: 'inline-block', flex: 'none', marginInlineStart: left, padding: '0 4px', borderRadius: '4px', border: NMP_BD1, background: bg, color: NMP_CSS_FG3, font: 'inherit', fontSize: '10px', lineHeight: '15px', verticalAlign: 'middle', textIndent: 0, pointerEvents: 'auto', cursor: 'pointer' })
 const nmpChipBtnStyle = (extra) => ({ flex: 'none', pointerEvents: 'auto', border: NMP_BD1, borderRadius: '6px', background: NMP_CSS_BG1, color: NMP_CSS_FG3, font: 'inherit', fontSize: '11px', lineHeight: '18px', padding: '0 6px', cursor: 'pointer', ...extra })
 const NMP_IS_MAC = typeof navigator === 'object' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
 const NMP_IS_LINUX = !NMP_IS_MAC && typeof navigator === 'object' && /Linux|X11/i.test(navigator.platform || navigator.userAgent || '')
@@ -590,6 +590,7 @@ export function createOverlayComponent(react, runtime, t) {
             findInput(findCard(anchorRef.current))?.focus?.()
           }
         }
+        if (deckOpen && assist.candidates.length < 2) setDeckOpen(false)
         setDeckFilter('')
         setDeckFilterFocused(false)
       }
@@ -1132,7 +1133,7 @@ export function createOverlayComponent(react, runtime, t) {
         }
         sendingRef.current.abort()
       }
-      if (!send || typeof actions?.submit !== 'function' || painted.text.trimStart().startsWith('/') ||
+      if (!send || typeof actions?.submit !== 'function' || /^[/／@＠]/u.test(painted.text.trimStart()) ||
         config.capabilities.sendClaim !== true) {
         if (nmpAdoptSuggestion({ runtime, painted, card, actions })) {
           stopKey()
@@ -1222,9 +1223,8 @@ export function createOverlayComponent(react, runtime, t) {
         }
         return { parsedShortcut: cachedShortcutParsed, reverseShortcut: cachedReverseParsed }
       }
-      const platformStr = typeof navigator === 'object' ? (navigator.platform || navigator.userAgent || '') : ''
-      const isMacPlatform = /Mac|iPhone|iPad|iPod/i.test(platformStr)
-      const isLinuxPlatform = !isMacPlatform && /Linux|X11/i.test(platformStr)
+      const isMacPlatform = NMP_IS_MAC
+      const isLinuxPlatform = NMP_IS_LINUX
       const previewModKey = isMacPlatform ? 'Alt' : 'Control'
       let lastPartialRepeatAt = 0
       const onKeyUp = (event) => {
@@ -1719,7 +1719,7 @@ export function createOverlayComponent(react, runtime, t) {
       (assist.suggestionId.startsWith('local-pin:') || assist.suggestionId.startsWith('local-undo:') || assist.suggestionId.startsWith('local-provisional:')))
     const isContextOnlyOffer = assist.fallback === true || currentSource === 'context'
     const willSend = !isContinuation && !isLocalPinOffer && !isContextOnlyOffer && assist.restoredAfterUndo !== true && sendOnTab && fullPreview && configState.capabilities.sendClaim === true &&
-      typeof inputActions?.submit === 'function' && !assist.text.trimStart().startsWith('/')
+      typeof inputActions?.submit === 'function' && !/^[/／@＠]/u.test(assist.text.trimStart())
     const announce = configState.config.announceSuggestions !== false
     // Nothing left to switch to and no manual predictions left on this reply.
     const anotherAvailable = runtime.canOfferAnother()
@@ -1976,7 +1976,7 @@ export function createOverlayComponent(react, runtime, t) {
                       opacity: 0.65,
                       pointerEvents: 'none',
                       whiteSpace: 'nowrap',
-                      marginLeft: '4px',
+                      marginInlineStart: '4px',
                     },
                   }, NMP_PARTIAL_SHORTCUT_LABEL)
                 : null,
@@ -2546,7 +2546,7 @@ export function createOverlayComponent(react, runtime, t) {
                 fontSize: '10px',
                 color: NMP_CSS_FG3,
                 fontFamily: NMP_MONO,
-                paddingRight: '2px',
+                paddingInlineEnd: '2px',
               },
             }, `${deckRowIndices.length}/${baseDeckIndices.length}`) : null,
           ) : null,
@@ -2631,7 +2631,7 @@ export function createOverlayComponent(react, runtime, t) {
                     gap: '8px',
                     flex: 1,
                     minWidth: 0,
-                    textAlign: 'left',
+                    textAlign: 'start',
                     padding: '6px 6px 6px 8px',
                     border: 'none',
                     background: 'transparent',
@@ -2670,7 +2670,7 @@ export function createOverlayComponent(react, runtime, t) {
               ),
               (src !== 'pinned' && !isLocalPinOffer && pinnedPhraseProblem(candText, []) === '') || assist.candidates.length > 1
                 ? h('div', {
-                    style: { display: 'flex', alignItems: 'center', gap: '2px', flex: 'none', padding: '6px 6px 0 0' },
+                    style: { display: 'flex', alignItems: 'center', gap: '2px', flex: 'none', paddingBlockStart: '6px', paddingInlineEnd: '6px' },
                   },
                   src !== 'pinned' && !isLocalPinOffer && pinnedPhraseProblem(candText, []) === ''
                     ? h('button', {

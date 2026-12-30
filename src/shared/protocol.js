@@ -69,9 +69,11 @@ export function isId(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_ID_LENGTH && !/[\u0000-\u001f\u007f]/u.test(value)
 }
 
+const PROTO_KEY_DENY = new Set(['__proto__', 'constructor', 'prototype'])
+
 export function isSessionId(value) {
-  // Handed to the Host's session store: forbid path separators and traversal.
-  return isId(value) && !/[\s\/\\\u0000-\u001f\u007f]/u.test(value) && !value.includes('..')
+  // Handed to the Host's session store: forbid path separators, traversal, and prototype-pollution keys.
+  return isId(value) && !PROTO_KEY_DENY.has(value) && !/[\s\/\\\u0000-\u001f\u007f]/u.test(value) && !value.includes('..')
 }
 
 export function isSessionRevision(value) {

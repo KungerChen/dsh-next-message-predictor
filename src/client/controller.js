@@ -603,15 +603,19 @@ export function createClientRuntime(options) {
 
   function isClientHighImpactText(text) {
     if (typeof text !== 'string' || text.trim() === '') return false
-    const t = text.trim()
-    if (/^(?:好|好的|可以|行|同意|确认|批准|继续|按这个来|直接执行|ok|okay|yes|sure|lgtm|ship\s+it|approve|proceed)[。．.！!]*$/iu.test(t)) return true
-    const stripped = t.replace(/(?:(?:别|不要)忘(?:记|了)?|记得|(?:别|不要)(?:犹豫|等|管)(?:了|着|它|这个)?)/gu, ' ')
-    const hiRe = /(?:推送|发布|发版|上线|部署|提交并推送|提交代码|直接提交|合并|合入|删除|删掉|清空|直接施工|开始施工|按方案施工|付款|支付|转账|对外发送|\b(?:push|publish|deploy|release|delete|merge|commit|drop|truncate|rm\s+-[a-z]*r[a-z]*|wipe|purge|destroy)\b)/iu
+    const t = text.trim().replace(/[\u200B-\u200D\uFE00-\uFE0F]/gu, '')
+    if (/^(?:好|好的|可以|行|同意|确认|批准|照办|冲吧|安排上|准了|走起吧|上线吧|继续|按这个来|直接执行|ok|okay|yes|sure|lgtm|ship\s+it|send\s+it|green\s+light|go\s+ahead|do\s+it(?:\s+now)?|approve|approved|confirmed|proceed)[\p{Emoji_Presentation}\p{Extended_Pictographic}\s。．.！!～~]*$/iu.test(t)) return true
+    const normalized = t.replace(/(?<=[\u3400-\u9fff])[.\s-]+(?=[\u3400-\u9fff])/gu, '').replace(/\b([a-z])(?:\.([a-z])){2,}\b/giu, (m) => m.replace(/\./g, ''))
+    const stripped = normalized.replace(/(?:(?:别|不要)忘(?:记|了)?|记得|(?:别|不要)(?:犹豫|等|管)(?:了|着|它|这个)?|\bdon['’]?t\s+(?:forget\s+to|hesitate\s+to|wait\s+to)\b|\bskip\s+[^,.;!\n]{1,24}\s+and\b)/giu, ' ')
+    const hiRe = /(?:推送|强推|推到线上|发布|发版|上线|部署|回滚|提交并推送|提交代码|直接提交|合并|合入|合到主干|删除|删掉|删库|清库|清空|抹掉|直接施工|开始施工|按方案施工|付款|支付|转账|对外发送|\b(?:push|publish|deploy|release|delete|merge|commit|drop|truncate|rm\s+(?:-[a-z]*r[a-z]*|--recursive)|docker\s+rm|helm\s+(?:upgrade|uninstall|rollback)|kubectl\s+(?:apply|delete|drain)|aws\s+s3\s+(?:rm|rb)|git\s+(?:reset\s+--hard|tag\s+-d)|wipe|purge|destroy)\b)/iu
     const negRe = /(?:不要|先别|别|暂不|禁止|\b(?:don['’]?t|do\s+not|never|skip)\b)/iu
-    const clauses = stripped.split(/[，,。；;\n]+/u)
-    for (let i = 0; i < clauses.length; i += 1) {
-      const c = clauses[i]
-      if (hiRe.test(c) && !negRe.test(c)) return true
+    const pivotParts = stripped.split(/[，,。；;\n]+|(?:\b(?:and\s+then|then|and)\b|直接|然后)/iu)
+    for (let i = 0; i < pivotParts.length; i += 1) {
+      const c = pivotParts[i]
+      const hiM = hiRe.exec(c)
+      if (hiM === null) continue
+      const negM = negRe.exec(c.slice(0, hiM.index))
+      if (negM === null) return true
     }
     return false
   }
@@ -1510,7 +1514,8 @@ export function createClientRuntime(options) {
     const known = knownSessionSnapshot
     const sameHost = known !== null && known.value.hostId === value.hostId
     const sameTurn = sameHost && known.query.anchor?.completedEventSeq === query.anchor?.completedEventSeq &&
-      known.query.anchor?.turnId === query.anchor?.turnId
+      known.query.anchor?.turnId === query.anchor?.turnId &&
+      known.query.anchor?.branchEpoch === query.anchor?.branchEpoch
     if (sameHost && (value.stateRevision < known.value.stateRevision || value.pauseRevision < known.value.pauseRevision)) {
       return true
     }
@@ -3364,7 +3369,7 @@ export function createClientRuntime(options) {
   async function claimSend(painted, signal) {
     const { revision, config, capabilities } = configStore.getSnapshot()
     const sessionVersion = painted.sessionVersion
-    if (isLocalOnlyOffer(painted) || painted.provisional === true || painted.fallback === true || painted.sources?.[painted.candidateIndex] === SOURCE_CONTEXT || (typeof painted.matchedPrefix === 'string' && painted.matchedPrefix !== '') || painted.restoredAfterUndo === true || (typeof painted.text === 'string' && painted.text.trimStart().startsWith('/'))) return 'send-unavailable'
+    if (isLocalOnlyOffer(painted) || painted.provisional === true || painted.fallback === true || painted.sources?.[painted.candidateIndex] === SOURCE_CONTEXT || (typeof painted.matchedPrefix === 'string' && painted.matchedPrefix !== '') || painted.restoredAfterUndo === true || (typeof painted.text === 'string' && /^[/／@＠]/u.test(painted.text.trimStart()))) return 'send-unavailable'
     if (!canRunBuild() || config.sendOnTab !== true || !validSessionVersion(sessionVersion) ||
       !currentSessionVersion(sessionVersion)) return 'session-state-changed'
     if (capabilities.sendClaim !== true) return 'send-unavailable'
@@ -3405,6 +3410,9 @@ export function createClientRuntime(options) {
     const nextPrefix = `${offer.matchedPrefix ?? ''}${chunk}`
     if (!nmpPrefixMatches(state.text, nextPrefix)) return null
     const rev = typeof nextDraftRev === 'number' && Number.isFinite(nextDraftRev) ? nextDraftRev : state.offerDraftRev + 1
+    if (state.matchedPrefix === '' && !isLocalOnlyOffer(state) && !suspendedOffers.has(state.turnKey)) {
+      suspendedOffers.set(state.turnKey, { sessionId: state.sessionId, record: offerRecord(state) })
+    }
     if (latestEnv !== null && latestEnv.sessionId === state.sessionId) {
       latestEnv = { ...latestEnv, draft: nextPrefix, draftRev: rev }
     }
@@ -3612,13 +3620,13 @@ export function createClientRuntime(options) {
     if ((removedSrc === SOURCE_PINNED || removedSrc === SOURCE_HABIT) && typeof removedText === 'string') {
       noteLocalDemote(removedText)
     }
-    if ((removedSrc === SOURCE_CONTEXT || state.suggestionId.startsWith('local-provisional:')) && typeof removedText === 'string' && latestEnv) {
+    if ((removedSrc === SOURCE_CONTEXT || state.suggestionId.startsWith('local-provisional:')) && typeof removedText === 'string' && latestEnv && state.sessionId === latestEnv.sessionId && state.turnId === latestEnv.turnId) {
       const pKey = anchorIdentityKey(latestEnv)
       const prov = provisionalByAnchor.get(pKey)
       if (prov && Array.isArray(prov.local)) {
         const filtered = prov.local.filter((e) => e?.text !== removedText)
         if (filtered.length === 0) provisionalByAnchor.delete(pKey)
-        else provisionalByAnchor.set(pKey, { ...prov, local: filtered })
+        else provisionalByAnchor.set(pKey, { ...prov, text: filtered[0].text, local: filtered })
       }
     }
     const baseOrig = Array.isArray(state.originalIndices) && state.originalIndices.length === state.candidates.length
@@ -3669,6 +3677,11 @@ export function createClientRuntime(options) {
     if (state.suggestionId.startsWith('local-provisional:')) {
       abortInflight()
       provisionalByAnchor.delete(anchorIdentityKey(env))
+      const stashed = offersBySession.get(state.sessionId)
+      if (stashed !== undefined && stashed.turnKey === state.turnKey) {
+        offersBySession.delete(state.sessionId)
+        void reportOutcome(stashed.suggestionId, stashed.sessionId, stashed.sessionVersion, 'closed')
+      }
       addBounded(dismissedTurns, state.turnKey)
       clearTimer()
       setAssist({ ...INITIAL_ASSIST, status: 'dismissed', suggestionId: state.suggestionId, turnKey: state.turnKey, turnId: state.turnId, sessionId: state.sessionId })

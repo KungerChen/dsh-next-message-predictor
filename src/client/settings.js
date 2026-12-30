@@ -383,7 +383,7 @@ function createHelpComponent(react) {
           flex: 'none',
           width: '15px',
           height: '15px',
-          marginLeft: '6px',
+          marginInlineStart: '6px',
           borderRadius: '50%',
           border: `1px solid ${open ? NMP_ACCENT : NMP_CSS_BD}`,
           color: open ? NMP_ACCENT : NMP_CSS_FG3,
@@ -405,7 +405,7 @@ function createHelpComponent(react) {
                 position: 'absolute',
                 top: '21px',
                 // A "?" near the right edge opens leftwards so the text stays on the page.
-                ...(props.align === 'right' ? { right: '-10px' } : { left: '-10px' }),
+                ...(props.align === 'right' ? { insetInlineEnd: '-10px' } : { insetInlineStart: '-10px' }),
                 zIndex: 30,
                 width: '300px',
                 maxWidth: 'min(300px, calc(100vw - 32px))',
@@ -418,7 +418,7 @@ function createHelpComponent(react) {
                 fontSize: '12px',
                 lineHeight: '18px',
                 fontWeight: 400,
-                textAlign: 'left',
+                textAlign: 'start',
                 whiteSpace: 'normal',
                 cursor: 'default',
               },
@@ -1234,7 +1234,7 @@ export function createSettingsComponent(react, runtime, t) {
     )
 
     if (configState.ready !== true) {
-      rows.push(h('div', { style: { ...CARD_STYLE, fontSize: '13px', color: NMP_CSS_FG3 } }, t('settings.loading')))
+      rows.push(h('div', { role: 'status', 'aria-live': 'polite', style: { ...CARD_STYLE, fontSize: '13px', color: NMP_CSS_FG3 } }, t('settings.loading')))
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px', maxWidth: '720px' } }, rows)
     }
 
@@ -1242,7 +1242,7 @@ export function createSettingsComponent(react, runtime, t) {
       rows.push(
         h(
           'div',
-          { style: { ...CARD_STYLE, gap: '4px', border: `1px solid ${NMP_DANGER}`, fontSize: '13px', color: NMP_DANGER } },
+          { role: 'alert', style: { ...CARD_STYLE, gap: '4px', border: `1px solid ${NMP_DANGER}`, fontSize: '13px', color: NMP_DANGER } },
           h('div', null, t('settings.hostUnavailable')),
           h('div', { 'data-nmp-setting': 'hostError', style: { fontSize: '12px' } }, nmpCodeLabel(t, 'reason', configState.hostError)),
         ),
@@ -1871,6 +1871,8 @@ export function createSettingsComponent(react, runtime, t) {
           type: 'text',
           'data-nmp-setting': 'pinnedInput',
           'aria-label': t('settings.pinned'),
+          'aria-invalid': pinnedError !== '' || undefined,
+          'aria-describedby': pinnedError !== '' ? 'nmp-pinned-error' : undefined,
           placeholder: t('settings.pinnedPlaceholder'),
           style: { ...FIELD_STYLE, border: `1px solid ${pinnedError !== '' ? NMP_DANGER : NMP_CSS_BD}` },
           value: pinnedText,
@@ -1945,7 +1947,7 @@ export function createSettingsComponent(react, runtime, t) {
           'aria-expanded': pinnedImportOpen,
           disabled: busy,
           onClick: () => { setPinnedImportOpen((v) => !v); setPinnedImportMsg('') },
-          style: { ...buttonStyle(busy), height: '22px', padding: '0 8px', fontSize: '11px', borderRadius: '999px', marginLeft: 'auto' },
+          style: { ...buttonStyle(busy), height: '22px', padding: '0 8px', fontSize: '11px', borderRadius: '999px', marginInlineStart: 'auto' },
         }, t('settings.pinnedImport')),
         h('button', {
           type: 'button',
@@ -2005,14 +2007,23 @@ export function createSettingsComponent(react, runtime, t) {
           h('div', { style: { ...NMP_HINT_STYLE, fontSize: '11px' } }, t('settings.pinnedImportHint')),
           h('textarea', {
             'data-nmp-pinned-import-input': '',
+            'aria-label': t('settings.pinnedImport'),
+            'aria-describedby': pinnedImportMsg !== '' ? 'nmp-pinned-import-msg' : undefined,
             rows: 3,
             value: pinnedImportText,
             placeholder: '["npm test", "git diff"]',
             onChange: (e) => { setPinnedImportText(e.target.value); if (pinnedImportMsg !== '') setPinnedImportMsg('') },
+            onKeyDown: (e) => {
+              if (e.key === 'Escape' && !e.nativeEvent?.isComposing) {
+                e.preventDefault()
+                e.stopPropagation()
+                setPinnedImportOpen(false)
+              }
+            },
             style: { ...FIELD_STYLE, height: 'auto', minHeight: '60px', padding: '6px 8px', fontSize: '12px', fontFamily: NMP_MONO, resize: 'vertical' },
           }),
           h('div', { style: nmpRowStyle('8px', { justifyContent: 'space-between' }) },
-            h('span', { style: { fontSize: '11px', color: NMP_CSS_FG2 } }, pinnedImportMsg),
+            h('span', { id: 'nmp-pinned-import-msg', role: 'status', 'aria-live': 'polite', style: { fontSize: '11px', color: NMP_CSS_FG2 } }, pinnedImportMsg),
             h('div', { style: nmpRowStyle('6px') },
               pinnedImportText !== ''
                 ? h('button', {
@@ -2100,7 +2111,7 @@ export function createSettingsComponent(react, runtime, t) {
             )
           })()
         : null,
-      pinnedError !== '' ? h('div', { 'data-nmp-setting': 'pinnedError', role: 'alert', style: { ...NMP_HINT_STYLE, color: NMP_DANGER } }, pinnedError) : null,
+      pinnedError !== '' ? h('div', { id: 'nmp-pinned-error', 'data-nmp-setting': 'pinnedError', role: 'alert', style: { ...NMP_HINT_STYLE, color: NMP_DANGER } }, pinnedError) : null,
       !pinnedImportOpen && pinnedImportMsg !== '' ? h('div', { 'data-nmp-setting': 'pinnedImportMsg', role: 'status', style: { ...NMP_HINT_STYLE, color: NMP_CSS_FG2 } }, pinnedImportMsg) : null,
       pinnedList.length === 0
         ? h('div', { 'data-nmp-setting': 'pinnedEmpty', style: NMP_HINT_STYLE }, t('settings.pinnedEmpty'))
@@ -2168,7 +2179,7 @@ export function createSettingsComponent(react, runtime, t) {
         ? h(
             'div',
             { style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap' } },
-            h('span', { 'data-nmp-setting': 'pinnedDirty', style: { ...NMP_HINT_STYLE, marginRight: 'auto' } }, t('settings.unsaved')),
+            h('span', { 'data-nmp-setting': 'pinnedDirty', style: { ...NMP_HINT_STYLE, marginInlineEnd: 'auto' } }, t('settings.unsaved')),
             h('button', { type: 'button', 'data-nmp-setting': 'pinnedDiscard', disabled: busy, onClick: discardPinned, style: buttonStyle(busy) }, t('settings.discard')),
             h(
               'button',
@@ -2651,7 +2662,7 @@ export function createSettingsComponent(react, runtime, t) {
           }, t('settings.refresh')),
         ),
         resultHero,
-        resultNote !== '' ? h('div', { style: NMP_HINT_STYLE }, resultNote) : null,
+        resultNote !== '' ? h('div', { role: summary?.incomplete === true || (summary === null && results !== null) ? 'alert' : 'status', 'aria-live': 'polite', style: NMP_HINT_STYLE }, resultNote) : null,
         summary?.recordingPaused === true ? h('div', { style: { ...NMP_HINT_STYLE, color: NMP_WARNING } }, t('settings.recordingPaused')) : null,
         summary?.recordingGaps === true ? h('div', { style: { ...NMP_HINT_STYLE, color: NMP_WARNING } }, t('settings.recordingGaps')) : null,
         budget?.modelPaused === true ? h('div', { style: NMP_HINT_STYLE },
@@ -2667,7 +2678,7 @@ export function createSettingsComponent(react, runtime, t) {
             }, t('settings.ledgerReset')),
           ),
           confirmLedgerReset ? h('div', {
-            role: 'group',
+            role: 'alertdialog',
             'aria-label': t('settings.ledgerReset'),
             onKeyDown: (event) => {
               if (event.key === 'Escape') {

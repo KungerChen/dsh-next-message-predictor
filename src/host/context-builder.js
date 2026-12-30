@@ -49,14 +49,14 @@ function countCodePoints(text) {
 
 /** 名字里出现这些词的标识符，被当作“存放秘密的名字”。 */
 const SECRET_NAME =
-  '(?:(?:api|private|access|signing|encryption|master|session|client|app|webhook|license|ssh)[_-]?key|apikey|secret|password|passwd|passphrase|pwd|credential|(?:db|auth|app|user|admin|smtp|redis)[_-]pass|(?<=[a-z])Pass\\b|(?:access|auth|refresh|session|id|bearer|api|oauth|bot|csrf|xsrf|security|verify|reset|invite|slack|github|gitlab|pat|signing|webhook|app|client)[_-]?token|密码|口令|密钥|秘钥|令牌)'
+  '(?:(?:api|private|access|signing|encryption|master|session|client|app|webhook|license|ssh|account)[_-]?key|apikey|secret|password|passwd|passphrase|pwd|credential|(?:db|auth|app|user|admin|smtp|redis)[_-]pass|(?<=[a-z])Pass\\b|(?:access|auth|refresh|session|id|bearer|api|oauth|bot|csrf|xsrf|security|verify|reset|invite|slack|github|gitlab|pat|signing|webhook|app|client)[_-]?token|密码|口令|密钥|秘钥|令牌)'
 /** 赋值的值：到空白、引号、分隔标点或汉字为止，至少 4 个字符。 */
 const SECRET_VALUE = '[^\\s"\'“”‘’`,;&?#，；。、）)\\u3400-\\u9fff]{4,}'
 // Exclude `_`, `.`, `-` in lookbehind, allow JSON/quoted keys (optional closing quote before `:`),
 // capture optional opening quote before value so quoted strings never bypass via isCodeRefValue,
 // and bound prefix length to prevent O(N^2) ReDoS on long punctuation runs.
 const ASSIGNMENT_RE = new RegExp(
-  `(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*(?:[:=：＝]|是|为)[ \\t]*(["'“”‘’\`]?)(${SECRET_VALUE})`,
+  `(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32})["'“”‘’\`]?[ \\t]*(?:[:=：＝\uFE55]|是|为)[ \\t]*(["'“”‘’\`]?)(${SECRET_VALUE})`,
   'giu',
 )
 /** 赋值右边这些写法不是秘密本身：字面量、占位符、TS/JS 类型名或环境变量引用（仅放行闭合占位符与无硬编码回退值的环境变量读取；2 参硬编码回退值由专用规则先遮蔽）。 */
@@ -169,22 +169,20 @@ const REDACTION_RULES = [
       return changed ? `${kq}${key}${kq}: ${vq}${scheme} ${next}` : null
     },
   ],
-  // HTTP Authorization: Basic / Token / ApiKey / Bot / SSWS / SharedKey / Splunk 凭据头（支持 JSON 引号键、转义引号与引号值，幂等）。
+  // HTTP Authorization: Basic / Token / ApiKey / Bot / SSWS / SharedKey / Splunk 凭据头（支持 1–3 层 JSON 转义引号，幂等）。
   [
-    /((?:\\?["'])?)\b(Authorization)\1[ \t]*:[ \t]*((?:\\?["'])?)(Basic|Token|Api[-_]?Key|Bot|SSWS|SharedKey|Splunk)[ \t]+((?:\\?["'])?)([^\s"',;\[\]}\\]+)(?:\5)?\3/giu,
+    /((?:\\{0,7}["'])?)\b(Authorization)\1[ \t]*:[ \t]*((?:\\{0,7}["'])?)(Basic|Token|Api[-_]?Key|Bot|SSWS|SharedKey|Splunk)[ \t]+((?:\\{0,7}["'])?)([^\s"',;\[\]}\\]+)(?:\5)?\3/giu,
     (match, kq, key, vq, scheme, innerQ, value) => (value.length < 6 || value === '[REDACTED]' || BEARER_PROSE.has(String(value).toLowerCase()) ? null : `${kq}${key}${kq}: ${vq}${scheme} [REDACTED]${vq}`),
   ],
-  // HTTP Cookie / Set-Cookie 多键值头（支持 JSON 引号键/值、双引号与单引号值）：逐项遮蔽疑似会话/鉴权 Cookie 值，放行标准属性（Domain/Path/SameSite 等），保持幂等。
+  // HTTP Cookie / Set-Cookie 多键值头（支持 1–3 层 JSON 转义引号、双引号与单引号值）：逐项遮蔽疑似会话/鉴权 Cookie 值，放行标准属性（Domain/Path/SameSite 等），保持幂等。
   [
-    /((?:\\?["'])?)\b((?:Set-)?Cookie)\1[ \t]*:[ \t]*((?:\\?["'])?)([^\r\n]+)/giu,
+    /((?:\\{0,7}["'])?)\b((?:Set-)?Cookie)\1[ \t]*:[ \t]*((?:\\{0,7}["'])?)([^\r\n]+)/giu,
     (match, kq, header, vq, rawVal) => {
       let changed = false
       const next = rawVal.replace(
-        /\b([A-Za-z0-9_.-]{1,48})=((?:\\"(?:\\.|[^"\\\r\n]){1,512}\\"|"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^;\r\n\s"',}\\]+))/gu,
+        /\b([A-Za-z0-9_.-]{1,48})=((?:\\{1,7}"(?:\\"|\\(?!\\*")|[^"\\\r\n]){1,512}\\{1,7}"|"[^"\r\n]{1,512}"|'[^'\r\n]{1,512}'|[^;\r\n\s"',}\\]+))/gu,
         (pair, k, v) => {
-          const cleanV = v.startsWith('\\"') && v.endsWith('\\"')
-            ? v.slice(2, -2)
-            : ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) ? v.slice(1, -1) : v
+          const cleanV = v.replace(/^\\{0,7}["']|\\{0,7}["']$/gu, '')
           if (cleanV === '[REDACTED]' || COOKIE_STANDARD_ATTRS.has(String(k).toLowerCase())) return pair
           const isSecretKey = /(?:session|sess|sid|auth|token|jwt|csrf|xsrf|key|secret|pwd|pass|cred)/iu.test(k)
           const isOpaque = cleanV.length >= 12 || (cleanV.length >= 8 && /[A-Za-z]/u.test(cleanV) && /[0-9]/u.test(cleanV))
@@ -299,7 +297,7 @@ const REDACTION_RULES = [
   ],
   // curl --oauth2-bearer / wget --(http-|proxy-)password / httpie -a|--auth（区分大小写 -a vs -A，支持无空格 -auser:pass 与多项重复）
   [
-    /\b(curl\b(?:\\\r?\n|[^\r\n]){0,1024}?--oauth2-bearer(?:[ \t]+|=)|wget\b[^\r\n]{0,512}?--(?:http-|proxy-)?password(?:[ \t]+|=)|https?(?:ie)?\b[^\r\n]{0,512}?[ \t]+(?:--auth(?:[ \t]+|=)|(?-i:-a)[ \t]*))(?:"([^":\r\n]{0,64}:)?((?:\\.|[^"\\\r\n]){4,256})"|'([^':\r\n]{0,64}:)?((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&:]{0,64}:)?([^\s"'`;|&]{4,256}))/gu,
+    /\b(curl\b(?:\\\r?\n|[^\r\n]){0,1024}?--oauth2-bearer(?:[ \t]+|=)|wget\b[^\r\n]{0,512}?--(?:http-|proxy-)?password(?:[ \t]+|=)|(?:https?(?:ie)?|HTTPS?(?:IE)?)\b[^\r\n]{0,512}?[ \t]+(?:--auth(?:[ \t]+|=)|(?-i:-a)[ \t]*))(?:"([^":\r\n]{0,64}:)?((?:\\.|[^"\\\r\n]){4,256})"|'([^':\r\n]{0,64}:)?((?:\\.|[^'\\\r\n]){4,256})'|([^\s"'`;|&:]{0,64}:)?([^\s"'`;|&]{4,256}))/gu,
     (match, prefix, dqU, dqP, sqU, sqP, bU, bP) => {
       const user = dqU ?? sqU ?? bU ?? ''
       const val = dqP ?? sqP ?? bP
@@ -393,12 +391,12 @@ const REDACTION_RULES = [
       return `${lhs}${eqPart}[REDACTED]`
     },
   ],
-  // 引号/反引号/中文弯引号/Rust r#""#/Go :=/TS&Py 类型注解包裹的秘密赋值
+  // 引号/反引号/中文弯引号/Rust r#""#/r##""##/Go const typed :=/TS&Py 联合类型注解包裹的秘密赋值
   [
-    new RegExp(`(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32}(?:["']?\\])?)["'“”‘’\`]?[ \\t]*(?::=|:[ \\t]*&?[A-Za-z_][A-Za-z0-9_<>.\\[\\]]*[ \\t]*=|[:=：＝]|是|为)[ \\t]*(?:r#"(.*?)"#|[brfuBRFU]{0,2}"((?:\\\\.|[^"\\\\\\r\\n]){4,512})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,512})'|\`([^\`\\r\\n]{4,512})\`|“([^”\\r\\n]{4,512})”|‘([^’\\r\\n]{4,512})’)`, 'giu'),
-    (match, name, rustRaw, dqVal, sqVal, btVal, cnDqVal, cnSqVal) => {
+    new RegExp(`(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}${SECRET_NAME}[A-Za-z0-9_-]{0,32}(?:["']?\\])?)["'“”‘’\`]?[ \\t]*(?::=|:[ \\t]*&?[A-Za-z_][A-Za-z0-9_<>.\\[\\]| ]{0,48}[ \\t]*=|[ \\t]+(?:string|str|bytes|&str|String|let|const)[ \\t]*=|[:=：＝\uFE55]|是|为)[ \\t]*(?:r(#{1,4})"(.*?)"\\2|[brfuBRFU]{0,2}(?:"""|''')([^\\r\\n]{4,512}?)(?:"""|''')|[brfuBRFU]{0,2}"((?:\\\\.|[^"\\\\\\r\\n]){4,512})"|'((?:\\\\.|[^'\\\\\\r\\n]){4,512})'|\`([^\`\\r\\n]{4,512})\`|“([^”\\r\\n]{4,512})”|‘([^’\\r\\n]{4,512})’)`, 'giu'),
+    (match, name, _hashes, rustRaw, tripleVal, dqVal, sqVal, btVal, cnDqVal, cnSqVal) => {
       if (SECRET_METADATA_SUFFIX_RE.test(name) || STRUCTURAL_TOKEN_KEY_RE.test(name)) return null
-      const value = rustRaw ?? dqVal ?? sqVal ?? btVal ?? cnDqVal ?? cnSqVal
+      const value = rustRaw ?? tripleVal ?? dqVal ?? sqVal ?? btVal ?? cnDqVal ?? cnSqVal
       if (!value || value.length < 4) return null
       const trimmed = value.trim()
       const isCamelTokenKeyIdent = /(?:Token|Key)$/u.test(name) && /^[a-z]/u.test(trimmed) && looksLikeIdentifier(trimmed)
@@ -512,7 +510,11 @@ function looksLikeBase64UrlSecret(candidate) {
   if (!/[-_]/u.test(candidate)) return false
   if (!(/[a-z]/u.test(candidate) && /[A-Z]/u.test(candidate) && /[0-9]/u.test(candidate))) return false
   const parts = candidate.split(/[-_]/u)
-  if (parts.some((part) => /^[a-z]{4,}$/u.test(part) || /^[0-9]{4,}$/u.test(part))) return false
+  if (parts.some((part) => /^[a-z]{4,}$/u.test(part) || /^[0-9]{4,}$/u.test(part))) {
+    // Do not exempt prefixed/dated tokens that still carry a >=24-char mixed-case+digit random segment.
+    const hasLongRandom = parts.some((part) => part.length >= 24 && /[a-z]/u.test(part) && /[A-Z]/u.test(part) && /[0-9]/u.test(part))
+    if (!hasLongRandom) return false
+  }
   // Skip PascalCase / camelCase code identifiers separated by `_` / `-` (e.g. Test_UserAuthFlow_V2_HandlesExpiredSession).
   const wordParts = parts.filter((part) => /^(?:[A-Z][a-z]{2,})+$/.test(part) || /^[a-z]+[A-Z][A-Za-z]+$/.test(part))
   if (wordParts.length >= 2 && candidate.replace(/[^a-z]/gu, '').length / candidate.length >= 0.55) return false
@@ -599,17 +601,18 @@ const YAML_K8S_FLOW_REV_RE = new RegExp(
   'giu',
 )
 const YAML_K8S_VALUE_BLOCK_RE = /^([ \t]*(?:-[ \t]+)?)["']?value["']?[ \t]*:[ \t]*[|>](?:[1-9][-+]?|[-+]?[1-9]?)?[ \t]*(?:#[^\r\n]*)?$/iu
-const SAFE_CMD_CHARS_RE = /^[A-Za-z0-9_.:/@ -]+$/u
+const SAFE_CMD_CHARS_RE = /^[A-Za-z0-9_.:/@ =-]+$/u
+const UNSAFE_EQ_FLAG_RE = /(?:^|\s)(?!--(?:grep|filter|test-name-pattern|testPathPattern|runInBand|bail|name)=)[A-Za-z0-9_-]*=/iu
 export const ABSOLUTE_PATH_RE = /^(?:[\\/~]|[A-Za-z]:[\\/])/u
 export const SAFE_TEST_CMD_ALLOW_RE = /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|lint|build|typecheck|verify)(?::(?:unit|e2e|lint|typecheck|check|build|all|ci|smoke))?(?:\s|$)|npx\s+(?:(?:jest|vitest|mocha|tsc|eslint)(?:\s|$)|playwright\s+test(?:\s|$))|(?:uv|poetry)\s+run\s+pytest(?:\s|$)|(?:jest|vitest|pytest|tsc|eslint|ruff|mypy|playwright\s+test)(?:\s|$)|python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)|go\s+test(?:\s|$)|cargo\s+(?:test|check)(?:\s|$)|dotnet\s+test(?:\s|$)|mvn\s+test(?:\s|$)|gradle\s+test(?:\s|$)|deno\s+test(?:\s|$)|swift\s+test(?:\s|$)|flutter\s+test(?:\s|$)|rspec(?:\s|$)|phpunit(?:\s|$)|ctest(?:\s|$)|node\s+--test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/iu
-export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod|toolexec|vettool|experimental-loader|test-reporter(?:-destination)?|userconfig|globalconfig|node-options|ignore-scripts|setupfiles|setupfilesafterenv|init-script|formatter|override-ini|confcutdir|allow-all|unstable-ffi|rulesdir|plugins?|eval|chmod|chown|curl|wget|bash|sh|pwsh|sudo|preload|global-?setup|global-?teardown|resolver|environment|test-?environment|output-?file|overlay|modfile|logger|test-adapter-path|env-?file|config-?file|cov-config|parser|reporters?|runner|transform|snapshot-?resolver|watch-?plugins|projects|pool|inspect(?:-[a-z-]+)?|openssl-config|manifest-path|settings-file|project-dir|include-build|gradle-user-home|global-settings|makefile|directory|rootdir|pyargs|import-map|fix-only|add-noqa|coverprofile|outputdir|tags|preset|testsequencer|testresultsprocessor|dependencyextractor|testrunner|python-executable|bootstrap|prepend|options|include-dir|root|log-file|junitxml|basetemp|redirect-warnings|toolchains|diag|scan|unsafe-fixes|gccgoflags|workspaces)(?![a-z0-9])|https?:|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix|-f|-p|-C|--dir|--cwd|--workspace|-w|--rule|--project|--settings|--build-file|-A|--allow-[a-z-]+|--file|--format|-I|-t|-o|-gs)(?:=|\s|$)|(?:^|\s)-[prcfIsbCZot]\S+|\bmvn\s+test\b[^\r\n]*\s-(?:s|f|l)\S*|\bgradle\s+test\b[^\r\n]*\s-(?:b|g)\S*|\bcargo\s+test\b[^\r\n]*\s-Z\S*|\bdotnet\s+test\b[^\r\n]*\s-[las]\b|\bunittest\s+discover\b[^\r\n]*\s-s\b|\b(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+test\s+@/iu
+export const UNSAFE_CMD_SUBCMD_RE = /(?<![a-z0-9])(?:publish|deploy|uninstall|rm|delete|push|merge|reset|exec|release|migrate|destroy|purge|drop|wipe|ship|rollback|revert|install|force|prod|toolexec|vettool|experimental-loader|test-reporter(?:-destination)?|userconfig|globalconfig|node-options|ignore-scripts|setupfiles|setupfilesafterenv|init-script|format|formatter|updateSnapshot|update-snapshots|override-ini|confcutdir|allow-all|unstable-ffi|rulesdir|plugins?|eval|chmod|chown|curl|wget|bash|sh|pwsh|sudo|preload|global-?setup|global-?teardown|resolver|environment|test-?environment|output-?file|overlay|modfile|logger|test-adapter-path|env-?file|config-?file|cov-config|parser|reporters?|runner|transform|snapshot-?resolver|watch-?plugins|projects|pool|inspect(?:-[a-z-]+)?|openssl-config|manifest-path|settings-file|project-dir|include-build|gradle-user-home|global-settings|makefile|directory|rootdir|pyargs|import-map|fix-only|add-noqa|coverprofile|outputdir|tags|preset|testsequencer|testresultsprocessor|dependencyextractor|testrunner|python-executable|bootstrap|prepend|options|include-dir|root|log-file|junitxml|basetemp|redirect-warnings|toolchains|diag|scan|unsafe-fixes|gccgoflags|workspaces)(?![a-z0-9])|https?:|(?:^|\s)(?:-e|--eval|-r|--require|--import|--loader|-c|--config|--fix|--script-shell|--prefix|-f|-p|-C|--dir|--cwd|--workspace|-w|--rule|--project|--settings|--build-file|-A|--allow-[a-z-]+|--file|--format|-I|-t|-o|-gs)(?:=|\s|$)|\b(?:vitest|jest)\b[^\r\n]*\s-u(?:\s|$)|(?:^|\s)-[prcfIsbCZot]\S+|\bmvn\s+test\b[^\r\n]*\s-(?:s|f|l)\S*|\bgradle\s+test\b[^\r\n]*\s-(?:b|g)\S*|\bcargo\s+test\b[^\r\n]*\s-Z\S*|\bdotnet\s+test\b[^\r\n]*\s-[las]\b|\bunittest\s+discover\b[^\r\n]*\s-s\b|\b(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+test\s+@/iu
 const PLACEHOLDER_VALUE_RE = /\[REDACTED(?:_[A-Z]+)?\]|\[USER\]/u
 export function isSafeCmdEntity(value) {
   if (typeof value !== 'string') return false
   const trimmed = value.trim()
   if (trimmed === '' || trimmed.length > 64) return false
   if (PLACEHOLDER_VALUE_RE.test(trimmed)) return false
-  if (trimmed.includes('..') || !SAFE_CMD_CHARS_RE.test(trimmed)) return false
+  if (trimmed.includes('..') || !SAFE_CMD_CHARS_RE.test(trimmed) || (trimmed.includes('=') && UNSAFE_EQ_FLAG_RE.test(trimmed))) return false
   // Check EVERY whitespace token against ABSOLUTE_PATH_RE so args like `-toolexec /tmp/x` are blocked.
   const tokens = trimmed.split(/\s+/u)
   for (let i = 0; i < tokens.length; i += 1) {
@@ -626,7 +629,7 @@ const REDACT_AUTH_COOKIE_FAST_RE = /authorization|cookie|bearer/iu
 const REDACT_CLI_FAST_RE = /@\{|\b(?:export|curl|wget|https?(?:ie)?|docker|mysql|redis-cli|sshpass|htpasswd|aws|convert(?:to|from)-securestring|pscredential|invoke-(?:restmethod|webrequest)|connect-(?:azaccount|mggraph|exchangeonline)|env)\b/iu
 const REDACT_JSON_VALUE_FAST_RE = /\\{0,7}"value\\{0,7}"/iu
 const REDACT_ENV_FALLBACK_FAST_RE = /environ|getenv|\.env|\b(?:config|env|settings|opts|options|props|params|ctx|defaults)\b/iu
-const REDACT_ASSIGN_SEP_FAST_RE = /[:=：＝是为]/u
+const REDACT_ASSIGN_SEP_FAST_RE = /[:=：＝\uFE55是为]/u
 const REDACT_ASSIGN_KW_FAST_RE = /key|secret|pass|pwd|cred|token|cookie|密码|口令|密钥|秘钥|令牌/iu
 const REDACT_EMAIL_OBF_FAST_RE = /＠|[\[\(\{]at[\]\)\}]/iu
 const REDACT_HOME_PATH_FAST_RE = /(?:users|\/home\/|documents and settings|wsl)/iu
@@ -731,7 +734,7 @@ function redactHeredocAndTripleBlocks(text) {
         const stripped = t.replace(/[ \t]+#.*$/u, '').replace(/[,);}\s]+$/u, '').trim()
         if (isHeredoc) {
           if (stripped === marker) { foundEnd = true; break }
-        } else if (!/[:=]/u.test(stripped) && (stripped === marker || stripped.endsWith(marker))) {
+        } else if ((stripped === marker || stripped.endsWith(marker)) && !/[:=]/u.test(stripped.slice(0, stripped.length - marker.length).replace(/={1,2}$/u, ''))) {
           foundEnd = true
           break
         }
@@ -1152,6 +1155,46 @@ function applyRedactionRange(output, start, end) {
 }
 
 /** 脱敏一段文本；返回清理后的文本与命中次数（Zero-leak SHA-256 LRU + 零漏报快速预筛）。 */
+const EXTRA_CLOUD_FAST_RE = /(?:pypi-|SG\.|GOCSPX-|dapi[0-9a-f]{24}|gldt-|AGE-SECRET-KEY-1|:AA[A-Za-z0-9_-]{30}|<password|<secret|<token|<api[_-]?key|<add\s|WITH\s+PASSWORD|IDENTIFIED\s+BY|\bARG\s+\S|\bvariable\s+"|env::var\(|\b[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40}\b)/iu
+const EXTRA_CLOUD_RULES = [
+  [/\bpypi-[A-Za-z0-9_-]{20,}\b/gu, '[REDACTED_TOKEN]'],
+  [/\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{20,}\b/gu, '[REDACTED_KEY]'],
+  [/\bGOCSPX-[A-Za-z0-9_-]{20,}\b/gu, '[REDACTED_SECRET]'],
+  [/\bdapi[0-9a-f]{32}\b/gu, '[REDACTED_TOKEN]'],
+  [/\bgldt-[A-Za-z0-9_-]{16,}\b/gu, '[REDACTED_TOKEN]'],
+  [/\bAGE-SECRET-KEY-1[0-9A-Z]{50,}\b/gu, '[REDACTED_KEY]'],
+  [/\b[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40}\b/gu, '[REDACTED_TOKEN]'],
+  [/\b\d{8,10}:AA[A-Za-z0-9_-]{30,40}\b/gu, '[REDACTED_TOKEN]'],
+  [/(<(?:password|secret|token|api[_-]?key)(?:\s[^>]*)?>)(?!\[REDACTED\])([^<\r\n]{4,256})(<\/(?:password|secret|token|api[_-]?key)>)/giu, '$1[REDACTED]$3'],
+  [/(<add\b[^>]*\bkey\s*=\s*"[^"]*(?:secret|password|token|key)[^"]*"[^>]*\bvalue\s*=\s*")(?!\[REDACTED\])([^"\r\n]{4,256})(")/giu, '$1[REDACTED]$3'],
+  [/(\b(?:WITH\s+PASSWORD|IDENTIFIED\s+BY)\s+')(?!\[REDACTED\])([^'\r\n]{4,256})(')/giu, '$1[REDACTED]$3'],
+  [new RegExp(`(^[ \\t]*ARG[ \\t]+[A-Za-z0-9_]{0,48}${SECRET_NAME}[A-Za-z0-9_]{0,32}(?:[ \\t]+|[ \\t]*=[ \\t]*))(?:"([^"\\r\\n]{4,256})"|'([^'\\r\\n]{4,256})'|([^\\s#\\r\\n]{4,256}))`, 'gimu'), (m, p, dq, sq, b) => ((dq ?? sq ?? b) === '[REDACTED]' ? m : `${p}[REDACTED]`)],
+  [new RegExp(`(variable[ \\t]+"[^"]{0,48}${SECRET_NAME}[^"]{0,32}"[ \\t]*\\{[^{}]{0,256}?\\bdefault[ \\t]*=[ \\t]*")(?!\\[REDACTED\\])([^"\\r\\n]{4,256})(")`, 'giu'), '$1[REDACTED]$3'],
+  [/(std::env::var\s*\(\s*"[^"]*(?:TOKEN|KEY|SECRET|PASS|PWD|CRED|AUTH)[^"]*"\s*\)\s*\.unwrap_or\s*\(\s*(?:String::from\s*\(\s*)?")(?!\[REDACTED\])([^"\r\n]{4,256})(")/giu, '$1[REDACTED]$3'],
+]
+function redactExtraCloudAndFormats(text) {
+  if (!EXTRA_CLOUD_FAST_RE.test(text)) return { text, redactions: 0 }
+  let out = text
+  let count = 0
+  for (let i = 0; i < EXTRA_CLOUD_RULES.length; i += 1) {
+    const [re, rep] = EXTRA_CLOUD_RULES[i]
+    re.lastIndex = 0
+    if (typeof rep === 'function') {
+      out = out.replace(re, (...args) => {
+        const next = rep(...args)
+        if (next !== args[0]) count += 1
+        return next
+      })
+    } else {
+      out = out.replace(re, (...args) => {
+        count += 1
+        return rep.replace(/\$(\d)/g, (_, d) => args[Number(d)] ?? '')
+      })
+    }
+  }
+  return { text: out, redactions: count }
+}
+
 export function redactSecrets(text) {
   if (typeof text !== 'string' || text === '') return { text: '', redactions: 0 }
   const useCache = text.length >= 64 && text.length <= 262_144
@@ -1165,8 +1208,9 @@ export function redactSecrets(text) {
   }
   const hdRes = redactHeredocAndTripleBlocks(text)
   const yamlRes = redactYamlMultilineBlocks(hdRes.text)
-  let output = yamlRes.text
-  let redactions = hdRes.redactions + yamlRes.redactions
+  const extraRes = redactExtraCloudAndFormats(yamlRes.text)
+  let output = extraRes.text
+  let redactions = hdRes.redactions + yamlRes.redactions + extraRes.redactions
   let res
   if (output.includes('PRIVATE KEY') || output.includes('PuTTY-User-Key-File-')) {
     res = applyRedactionRange(output, RULE_GROUP_PEM[0], RULE_GROUP_PEM[1]); output = res.text; redactions += res.redactions
@@ -2683,6 +2727,7 @@ export function summarizeTurn(events, turnNumber, options = {}) {
   let lastErrorKind = null
   let lastErrorOutcome = ''
   let lastErrorTool = ''
+  let lastErrorCmd = ''
   const callIds = new Set()
   const callMetaById = new Map()
   const liveResults = options.liveToolResults instanceof Map ? options.liveToolResults : null
@@ -2718,7 +2763,8 @@ export function summarizeTurn(events, turnNumber, options = {}) {
       if (isTest) testRuns += 1
       if (callId !== '') {
         callIds.add(callId)
-        callMetaById.set(callId, { name, isTest })
+        const cmdNorm = typeof data.arguments?.command === 'string' ? data.arguments.command.trim() : ''
+        callMetaById.set(callId, { name, isTest, cmd: cmdNorm })
       }
     } else if (event.type === 'tool/result') {
       const data = event.data !== null && typeof event.data === 'object' ? event.data : {}
@@ -2729,6 +2775,7 @@ export function summarizeTurn(events, turnNumber, options = {}) {
       const meta = callId !== '' ? callMetaById.get(callId) : undefined
       const isTestCall = meta?.isTest === true
       const toolName = meta?.name ?? ''
+      const toolCmd = meta?.cmd ?? ''
       const isError = msg.isError === true || data.error != null
       const errCode = typeof data.error?.code === 'string' ? data.error.code : ''
       // Only correlate live structured enum when committed callId matches current turn & branch!
@@ -2775,17 +2822,20 @@ export function summarizeTurn(events, turnNumber, options = {}) {
         lastErrorKind = isTestCall ? 'test' : 'tool'
         lastErrorOutcome = isTestCall ? 'test' : failOutcome
         lastErrorTool = toolName
+        lastErrorCmd = toolCmd
       } else if (cleanTestPass) {
         dirtyAfterLastTest = false
         lastErrorUnresolved = false
         lastErrorKind = null
         lastErrorOutcome = ''
         lastErrorTool = ''
-      } else if (cleanNonTestSuccess && lastErrorKind === 'tool' && lastErrorTool !== '' && toolName !== '' && toolName === lastErrorTool && (lastErrorOutcome === 'tool-error' || (lastFailWasExplicit && lastErrorOutcome === 'exit-nonzero'))) {
+        lastErrorCmd = ''
+      } else if (cleanNonTestSuccess && lastErrorKind === 'tool' && lastErrorTool !== '' && toolName !== '' && toolName === lastErrorTool && (lastErrorOutcome === 'tool-error' || (lastFailWasExplicit && lastErrorOutcome === 'exit-nonzero' && lastErrorCmd !== '' && toolCmd === lastErrorCmd))) {
         lastErrorUnresolved = false
         lastErrorKind = null
         lastErrorOutcome = ''
         lastErrorTool = ''
+        lastErrorCmd = ''
       }
     }
   }
@@ -3064,6 +3114,7 @@ export function createSessionContextReader(options) {
           const meta = callId !== '' && stats.callMetaById instanceof Map ? stats.callMetaById.get(callId) : undefined
           const isTestCall = meta?.isTest === true
           const toolName = meta?.name ?? ''
+      const toolCmd = meta?.cmd ?? ''
           const isError = msg.isError === true || data.error != null
           const errCode = typeof data.error?.code === 'string' ? data.error.code : ''
           const liveEnum = callId !== '' ? state.liveToolResults.get(callId) : undefined
@@ -3124,7 +3175,7 @@ export function createSessionContextReader(options) {
     if (isInvalidatingEvent(event)) {
       state.invalidatedAfter = true
       state.liveToolResults.clear()
-      if (/compact|revert|rewind|rollback|truncate|reset|clear|branch\//iu.test(event.type)) {
+      if (STRUCTURAL_REWRITE_RE.test(event.type)) {
         state.statsByTurn.clear()
         state.excerptPrefixAnchor = null
         state.lastVerifiedTestCmd = ''
@@ -3501,7 +3552,7 @@ export function createSessionContextReader(options) {
         for (let i = msgs.length - 1; i >= 0; i -= 1) {
           const txt = msgs[i]?.text ?? ''
           if (!txt.includes('`')) continue
-          const matches = [...txt.matchAll(/`([^`\r\n]{4,48})`/gu)]
+          const matches = [...txt.matchAll(/`([^`\r\n]{4,64})`/gu)]
           for (let m = matches.length - 1; m >= 0; m -= 1) {
             const cand = matches[m][1].trim()
             if (!PURE_PRINT_CMD_RE.test(cand) && isSafeCmdEntity(cand)) {
@@ -3546,10 +3597,18 @@ export function createSessionContextReader(options) {
             }
             let errCand = (errHit[1] ?? errHit[2] ?? '').trim()
             // Strip trailing :line(:col) or (line,col) from file error hits (e.g. FAIL src/a.ts:12:3)
-            const locMatch = /^([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?::\d+(?::\d+)?|\(\d+,\d+\))$/.exec(errCand)
+            const locMatch = /^([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?::\d+(?::\d+)?)$/.exec(errCand)
             if (locMatch !== null) {
-              if (recalledFileTarget === '' && !RECALL_SKIP_FILE_RE.test(locMatch[1])) recalledFileTarget = locMatch[1]
-              errCand = locMatch[1]
+              const safeLoc = locMatch[1]
+              if (
+                recalledFileTarget === '' &&
+                !safeLoc.includes('..') &&
+                !RECALL_SKIP_FILE_RE.test(safeLoc) &&
+                !ABSOLUTE_PATH_RE.test(safeLoc) &&
+                !PLACEHOLDER_VALUE_RE.test(safeLoc) &&
+                redactSecrets(safeLoc).redactions === 0
+              ) recalledFileTarget = safeLoc
+              errCand = safeLoc
             }
             const hasBadColon = errCand.includes(':') && (!errCand.includes('::') || /(?:^|[^:]):(?:[^:]|$)|:{3,}/u.test(errCand))
             if (
@@ -3648,7 +3707,7 @@ export function createSessionContextReader(options) {
     let errorClass = ''
     if (recalledErrorTarget !== '') {
       const errScan = (redacted.at(-1)?.text ?? '').slice(-600)
-      if (ERROR_CLASS_TYPE_RE.test(recalledErrorTarget)) errorClass = 'type'
+      if (ERROR_CLASS_TYPE_RE.test(recalledErrorTarget) || ERROR_CLASS_TYPE_RE.test(errScan)) errorClass = 'type'
       else if (ERROR_CLASS_LINT_RE.test(errScan)) errorClass = 'lint'
       else if (ERROR_CLASS_BUILD_RE.test(errScan)) errorClass = 'build'
       else if (recalledErrorFromFail || stats?.lastErrorKind === 'test' || ERROR_CLASS_TEST_RE.test(recalledErrorTarget) || ERROR_CLASS_TEST_RE.test(errScan)) errorClass = 'test'
@@ -3690,8 +3749,10 @@ export function createSessionContextReader(options) {
         const deniedOnly = (lastOutcome === 'denied') || (lastOutcome === '' && (struct?.denied ?? 0) > 0 && (struct?.exitNonZero ?? 0) === 0 && (struct?.toolErrors ?? 0) === 0 && (struct?.timedOut ?? 0) === 0 && (struct?.signaled ?? 0) === 0)
         const isTimedOut = lastOutcome !== '' ? lastOutcome === 'timed-out' : (struct?.timedOut ?? 0) > 0
         docsOnlyEdit = needsTest && recalledFileTarget !== '' && /\.(?:md|mdx|rst|txt)$/iu.test(recalledFileTarget) && !hasDocNonCode
-        testOnlyEdit = needsTest && !docsOnlyEdit && recalledFileTarget !== '' && (/\.(?:test|spec)\.[cm]?[jt]sx?$/iu.test(recalledFileTarget) || /^tests?\//iu.test(recalledFileTarget))
-        configOnlyEdit = needsTest && !docsOnlyEdit && !testOnlyEdit && recalledFileTarget !== '' && /(?:package\.json|tsconfig(?:\.\w+)?\.json|\.config\.[cm]?[jt]s|\.ya?ml|\.toml|\.eslintrc[\w.]*)$/iu.test(recalledFileTarget)
+        const hasNonTestCode = /(?:^|[\s`"'(])(?:(?:src|lib|app|packages|cmd|internal|pkg|server|api|client|host|web|ui|scripts|tools)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|css|scss|html|vue|svelte|c|cpp|h|rb|php|swift|kt))(?=$|[\s`"'),:;。，、；！？])/iu.test(lastAssistTxt)
+        const hasNonConfigCode = hasNonTestCode || /(?:^|[\s`"'(])(?:(?:test|tests|e2e)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|go|rs))(?=$|[\s`"'),:;。，、；！？])/iu.test(lastAssistTxt)
+        testOnlyEdit = needsTest && !docsOnlyEdit && recalledFileTarget !== '' && /\.(?:test|spec)\.[cm]?[jt]sx?$/iu.test(recalledFileTarget) && !hasNonTestCode
+        configOnlyEdit = needsTest && !docsOnlyEdit && !testOnlyEdit && recalledFileTarget !== '' && /(?:package\.json|tsconfig(?:\.\w+)?\.json|\.config\.[cm]?[jt]s|\.ya?ml|\.toml|\.eslintrc[\w.]*)$/iu.test(recalledFileTarget) && !hasNonConfigCode
         if (hasUnresolvedError) {
           if (deniedOnly) phaseCue = conversationLanguage === 'en' ? 'Phase: permission denied.' : '阶段：权限被拒绝。'
           else if (isTimedOut) phaseCue = conversationLanguage === 'en' ? 'Phase: command timed out.' : '阶段：命令超时。'
@@ -3704,6 +3765,10 @@ export function createSessionContextReader(options) {
           phaseCue = conversationLanguage === 'en' ? 'Phase: merge conflict.' : '阶段：存在合并冲突。'
         } else if (docsOnlyEdit) {
           phaseCue = conversationLanguage === 'en' ? 'Phase: docs edited.' : '阶段：已更新文档。'
+        } else if (testOnlyEdit) {
+          phaseCue = conversationLanguage === 'en' ? 'Phase: test file edited, untested.' : '阶段：已改测试文件未重跑。'
+        } else if (configOnlyEdit) {
+          phaseCue = conversationLanguage === 'en' ? 'Phase: config edited; verify build/typecheck.' : '阶段：已改配置，待验证构建或类型检查。'
         } else if (needsTest) {
           phaseCue = conversationLanguage === 'en' ? 'Phase: files edited, untested.' : '阶段：已改文件未跑测试。'
         } else if (stats.testRuns > 0 && ((struct?.exitZero ?? 0) > 0 || /\b(?:all\s+tests?\s+pass(?:ed)?|(\d+)\/\1\s+pass(?:ed)?)\b|全部通过|测试(?:已|全部)?通过/iu.test(lastAssistTxt)) && !/(?:fail(?:ed|ing)?|error|失败|报错)/iu.test(lastAssistTxt.replace(/\b(?:0|no|zero)\s+(?:errors?|failures?|failed)\b|无报错|无失败|0\s*(?:个)?(?:错误|报错|失败)/giu, ' '))) {
@@ -3732,7 +3797,7 @@ export function createSessionContextReader(options) {
         }
       }
       if (phaseCue !== '') {
-        const isErrorPhase = phaseCue.includes('报错') || phaseCue.includes('error')
+        const isErrorPhase = phaseCue.includes('报错') || phaseCue.includes('测试失败') || phaseCue.includes('error') || phaseCue.includes('failure')
         const isUntestedPhase = !isErrorPhase && (phaseCue.includes('未跑测试') || phaseCue.includes('尚未验证') || phaseCue.includes('untested'))
         if (isUntestedPhase) {
           if (recalledCmdGlobal !== '') {
